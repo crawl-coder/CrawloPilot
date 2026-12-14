@@ -148,6 +148,10 @@ class Settings(BaseSettings):
     # 生产环境务必配置绝对路径，如 /data/crawlopilot/uploads
     UPLOAD_DIR: str = "uploads"
 
+    # 后台任务总开关：False 时 lifespan 不做任务对账，不启动调度器、节点健康检查、
+    # 日志清理、数据治理、Redis、心跳 reaper、告警引擎。仅供进程内测试使用。
+    BACKGROUND_TASKS_ENABLED: bool = True
+
     # CORS
     CORS_ORIGINS: list = ["http://localhost:3000", "http://localhost:8080"]
     

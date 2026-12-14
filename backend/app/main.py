@@ -120,6 +120,14 @@ async def lifespan(app: FastAPI):
         logger.error(f"安全密钥校验失败: {e}")
         raise SystemExit(1)
 
+    # 测试开关：BACKGROUND_TASKS_ENABLED=false 时不做任务对账、不起任何后台循环、
+    # 不启动调度器 / Redis / 告警引擎，只保留建表与密钥校验。
+    # 供进程内测试（backend/tests）使用，生产不要关闭。
+    if not settings.BACKGROUND_TASKS_ENABLED:
+        logger.warning("BACKGROUND_TASKS_ENABLED=false：后台任务全部关闭（仅用于测试）")
+        yield
+        return
+
     # 启动任务对账：扫描遗留 PENDING/RUNNING 任务，收敛僵尸（A1+A2）
     try:
         from app.core.database import SessionLocal

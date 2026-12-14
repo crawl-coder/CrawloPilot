@@ -1,0 +1,5 @@
+# 开发与测试依赖（进程内测试：cd backend && python -m pytest -q）
+-r requirements.txt
+pytest==9.2.0
+httpx2==2.18.1
+pyflakes

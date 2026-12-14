@@ -7,10 +7,40 @@ on:
     branches: [ master, develop ]
 
 env:
-  PYTHON_VERSION: '3.10'
+  PYTHON_VERSION: '3.12'
   NODE_VERSION: '18'
 
 jobs:
+  # ==================== 后端进程内测试 ====================
+  # backend/tests：SQLite + TestClient，不需要 MySQL / Redis，也不需要启动服务。
+  # 失败即阻断（没有 `|| true`）。
+  backend-inprocess-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements-dev.txt
+
+      - name: Byte-compile
+        run: python -m compileall -q backend/app
+
+      - name: Run in-process tests
+        run: |
+          cd backend
+          python -m pytest -q
+
   # ==================== 后端测试 ====================
   backend-test:
     runs-on: ubuntu-latest
@@ -119,7 +149,7 @@ jobs:
 
   # ==================== Docker构建 ====================
   docker-build:
-    needs: [backend-test, frontend-test]
+    needs: [backend-inprocess-test, backend-test, frontend-test]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     # secrets 不能直接在 if 中引用，映射到 job 级 env 后用 env 判断
