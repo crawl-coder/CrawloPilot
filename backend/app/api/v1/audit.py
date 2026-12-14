@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import require_admin
 from app.core.pagination import clamp_pagination
 from app.models import User, AuditLog
 
@@ -26,9 +26,9 @@ async def list_audit_logs(
     skip: int = 0,
     limit: int = 50,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
-    """审计日志列表（可按用户/资源/操作类型筛选）"""
+    """审计日志列表（仅管理员；可按用户/资源/操作类型筛选）"""
     skip, limit = clamp_pagination(skip, limit, default_limit=50)
     q = db.query(AuditLog)
     if user_id:

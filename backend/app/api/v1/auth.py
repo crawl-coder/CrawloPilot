@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from datetime import timedelta
 from app.core.database import get_db
 from app.core.time_utils import cn_now
-from app.core.security import verify_password, get_password_hash, create_access_token
+from app.core.security import verify_password, get_password_hash, create_access_token, password_policy_error
 from app.core.config import settings
 from app.core.dependencies import get_current_user, get_current_user_optional
 from app.models import User, LoginLog
@@ -43,6 +43,18 @@ def _record_login(db: Session, user_id, username: str, ip: str, user_agent: str,
         db.rollback()
 
 
+def _mask_unknown_username(username: str) -> str:
+    """用户名不存在时只记录截断值：用户常把密码误填进用户名框，原样落库等于明文存密码"""
+    username = username or ""
+    return f"{username[:2]}***" if username else ""
+
+
+@router.get("/config")
+def auth_config():
+    """公开的认证配置（登录页据此决定是否显示注册入口）"""
+    return {"allow_register": bool(settings.ALLOW_OPEN_REGISTER)}
+
+
 @router.post("/login", response_model=Token)
 def login(
     request: Request,
@@ -55,7 +67,9 @@ def login(
     user = db.query(User).filter(User.username == form_data.username).first()
     if not user or not verify_password(form_data.password, user.password_hash):
         _record_login(
-            db, user.id if user else None, form_data.username, ip, user_agent,
+            db, user.id if user else None,
+            user.username if user else _mask_unknown_username(form_data.username),
+            ip, user_agent,
             success=False, detail="用户名或密码错误",
         )
         raise HTTPException(
@@ -67,8 +81,8 @@ def login(
     if not user.is_active:
         _record_login(db, user.id, user.username, ip, user_agent, success=False, detail="账号已停用")
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Inactive user"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="账号已停用"
         )
 
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
@@ -136,6 +150,10 @@ def register(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="平台未开放注册，请联系管理员创建账号"
             )
+
+    err = password_policy_error(user_data.password)
+    if err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err)
 
     # 用户名唯一性（必填项）
     existing_user = db.query(User).filter(User.username == user_data.username).first()

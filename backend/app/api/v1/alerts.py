@@ -189,7 +189,13 @@ async def list_channels(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return [_serialize_channel(ch) for ch in db.query(AlertChannel).order_by(AlertChannel.created_at.desc()).all()]
+    from app.core.access import is_admin
+    # webhook_url 常常自带访问令牌（钉钉 access_token、飞书 hook id 等），非管理员只看脱敏值
+    reveal = is_admin(current_user)
+    return [
+        _serialize_channel(ch, reveal_secret=reveal)
+        for ch in db.query(AlertChannel).order_by(AlertChannel.created_at.desc()).all()
+    ]
 
 
 @router.post("/channels", status_code=201)
@@ -269,11 +275,25 @@ def _serialize_record(rec: AlertRecord) -> dict:
     }
 
 
-def _serialize_channel(ch: AlertChannel) -> dict:
+def mask_webhook_url(url: Optional[str]) -> Optional[str]:
+    """只保留协议与主机，路径和查询串（含令牌）一律替换为 ***"""
+    if not url:
+        return url
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "***"
+    if not parts.scheme or not parts.hostname:
+        return "***"
+    return f"{parts.scheme}://{parts.hostname}/***"
+
+
+def _serialize_channel(ch: AlertChannel, reveal_secret: bool = True) -> dict:
     return {
         "id": ch.id, "name": ch.name,
         "channel_type": ch.channel_type.value if ch.channel_type else None,
-        "webhook_url": ch.webhook_url,
+        "webhook_url": ch.webhook_url if reveal_secret else mask_webhook_url(ch.webhook_url),
         "enabled": ch.enabled,
         "created_at": ch.created_at,
     }

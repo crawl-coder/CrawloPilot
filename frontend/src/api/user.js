@@ -34,11 +34,9 @@ export function deleteUser(id) {
   return request.delete(`/users/${id}`)
 }
 
-// 重置密码
+// 重置密码（新密码放请求体，不再放 URL query，避免进访问日志）
 export function resetPassword(id, newPassword) {
-  return request.post(`/users/${id}/reset-password`, null, {
-    params: { new_password: newPassword }
-  })
+  return request.post(`/users/${id}/reset-password`, { new_password: newPassword })
 }
 
 // 切换用户状态

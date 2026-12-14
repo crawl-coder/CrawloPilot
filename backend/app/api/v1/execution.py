@@ -16,6 +16,7 @@ from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models import TaskInstance, TaskStatus, Spider, User, DeployMode
 from app.schemas.task import TaskCreate, TaskResponse, TaskStatusResponse, TaskLogResponse
+from app.core.access import get_spider_for_user, get_task_for_user, get_schedule_for_user, scope_tasks
 
 router = APIRouter(prefix="/execution", tags=["execution"])
 
@@ -131,6 +132,7 @@ async def create_and_execute_task(
     """
     from app.services.task_service import create_and_run_task
 
+    get_spider_for_user(db, current_user, task_data.spider_id)
     try:
         result = create_and_run_task(
             db,
@@ -177,6 +179,7 @@ async def create_distributed_tasks(
 ):
     """模式 C：同时部署到多个节点，共享 Redis 队列（Crawlo Consumer Group 负载均衡）"""
     from app.services.task_service import create_distributed_task
+    get_spider_for_user(db, current_user, spider_id)
     try:
         result = create_distributed_task(
             db, spider_id, node_ids,
@@ -196,6 +199,7 @@ async def pause_task(
     current_user: User = Depends(get_current_user)
 ):
     """暂停任务"""
+    get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -226,6 +230,7 @@ async def resume_task(
     current_user: User = Depends(get_current_user)
 ):
     """恢复任务"""
+    get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -256,6 +261,7 @@ async def stop_task(
     current_user: User = Depends(get_current_user)
 ):
     """停止任务"""
+    get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -294,6 +300,7 @@ async def get_task_status(
     current_user: User = Depends(get_current_user)
 ):
     """获取任务状态"""
+    get_task_for_user(db, current_user, task_id)
     # 查询数据库
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
@@ -359,6 +366,7 @@ async def get_task_logs(
     - **level**: 按级别过滤（ERROR/WARN/INFO，对日志文本做关键词匹配）
     - **since**: 按时间过滤，如 `1h`（最近1小时）、`30m`、`1d`
     """
+    get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -406,7 +414,7 @@ async def list_tasks(
     """
     from app.core.pagination import clamp_pagination
     offset, limit = clamp_pagination(offset, limit, default_limit=50)
-    query = db.query(TaskInstance)
+    query = scope_tasks(db.query(TaskInstance), db, current_user)
 
     if spider_id:
         query = query.filter(TaskInstance.spider_id == spider_id)
@@ -449,7 +457,7 @@ async def get_running_tasks(
     current_user: User = Depends(get_current_user)
 ):
     """获取运行中的任务"""
-    tasks = db.query(TaskInstance).filter(
+    tasks = scope_tasks(db.query(TaskInstance), db, current_user).filter(
         TaskInstance.status.in_([TaskStatus.RUNNING, TaskStatus.PENDING])
     ).order_by(TaskInstance.created_at.desc()).all()
     return [_serialize_task(t) for t in tasks]
@@ -462,7 +470,7 @@ async def get_task_stats(
     current_user: User = Depends(get_current_user)
 ):
     """获取任务统计概览"""
-    query = db.query(TaskInstance)
+    query = scope_tasks(db.query(TaskInstance), db, current_user)
     if schedule_id:
         query = query.filter(TaskInstance.schedule_id == schedule_id)
 
@@ -493,7 +501,7 @@ async def get_recent_tasks(
     """获取最近的任务"""
     from app.core.pagination import clamp_pagination
     _, limit = clamp_pagination(0, limit, default_limit=100)
-    tasks = db.query(TaskInstance).order_by(
+    tasks = scope_tasks(db.query(TaskInstance), db, current_user).order_by(
         TaskInstance.created_at.desc()
     ).limit(limit).all()
     return [_serialize_task(t) for t in tasks]
@@ -509,6 +517,7 @@ async def get_tasks_by_schedule(
     """获取指定调度的任务"""
     from app.core.pagination import clamp_pagination
     _, limit = clamp_pagination(0, limit, default_limit=50)
+    get_schedule_for_user(db, current_user, schedule_id)
     tasks = db.query(TaskInstance).filter(
         TaskInstance.schedule_id == schedule_id
     ).order_by(TaskInstance.created_at.desc()).limit(limit).all()
@@ -530,7 +539,7 @@ async def get_tasks_by_status(
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的任务状态")
 
-    tasks = db.query(TaskInstance).filter(
+    tasks = scope_tasks(db.query(TaskInstance), db, current_user).filter(
         TaskInstance.status == task_status
     ).order_by(TaskInstance.created_at.desc()).limit(limit).all()
     return [_serialize_task(t) for t in tasks]
@@ -583,6 +592,7 @@ async def get_task_detail(
     current_user: User = Depends(get_current_user)
 ):
     """获取任务完整详情（供执行详情页使用）"""
+    get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -615,6 +625,7 @@ async def retry_task(
     走统一任务服务创建并分发，保留原任务的节点与部署模式
     （旧实现强制 local 重跑，docker/ssh 任务重试会降级，已修复）
     """
+    get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -648,6 +659,7 @@ async def delete_task(
     current_user: User = Depends(get_current_user)
 ):
     """删除任务记录"""
+    get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")

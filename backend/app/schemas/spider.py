@@ -84,6 +84,71 @@ class SpiderInDB(SpiderBase):
     
     created_at: datetime
     updated_at: datetime
-    
+
     class Config:
         from_attributes = True
+
+
+class SpiderOut(BaseModel):
+    """爬虫响应（脱敏）：不含 git_password / git_ssh_key / git_passphrase，改为 has_* 布尔"""
+    id: int
+    name: str
+    project_id: int
+    description: Optional[str] = None
+    spider_type: Optional[SpiderType] = None
+    status: Optional[SpiderStatus] = None
+    entry_file: Optional[str] = None
+    spider_name: Optional[str] = None
+    config: Optional[Dict[str, Any]] = None
+    max_concurrent: Optional[int] = None
+
+    git_url: Optional[str] = None
+    git_auth_type: Optional[str] = None
+    git_username: Optional[str] = None
+    git_branch: Optional[str] = None
+    git_credential_id: Optional[int] = None
+    has_git_password: bool = False
+    has_git_ssh_key: bool = False
+    has_git_passphrase: bool = False
+
+    code_path: Optional[str] = None
+    last_run_at: Optional[datetime] = None
+    last_run_status: Optional[str] = None
+    run_count: int = 0
+    success_count: int = 0
+    error_count: int = 0
+    deploy_nodes: List[Dict[str, Any]] = []
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    @classmethod
+    def from_spider(cls, spider, deploy_nodes: Optional[List[Dict[str, Any]]] = None) -> "SpiderOut":
+        return cls(
+            id=spider.id,
+            name=spider.name,
+            project_id=spider.project_id,
+            description=spider.description,
+            spider_type=spider.spider_type,
+            status=spider.status,
+            entry_file=spider.entry_file,
+            spider_name=spider.spider_name,
+            config=spider.config,
+            max_concurrent=spider.max_concurrent,
+            git_url=spider.git_url,
+            git_auth_type=spider.git_auth_type,
+            git_username=spider.git_username,
+            git_branch=spider.git_branch,
+            git_credential_id=spider.git_credential_id,
+            has_git_password=bool(spider.git_password),
+            has_git_ssh_key=bool(spider.git_ssh_key),
+            has_git_passphrase=bool(spider.git_passphrase),
+            code_path=spider.code_path,
+            last_run_at=spider.last_run_at,
+            last_run_status=spider.last_run_status,
+            run_count=spider.run_count or 0,
+            success_count=spider.success_count or 0,
+            error_count=spider.error_count or 0,
+            deploy_nodes=deploy_nodes or [],
+            created_at=spider.created_at,
+            updated_at=spider.updated_at,
+        )

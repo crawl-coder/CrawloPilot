@@ -6,8 +6,17 @@ from app.core.dependencies import get_current_user
 from app.models import User
 from app.models import Project, ProjectVersion, ProjectStatus
 from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectInDB, ProjectVersionCreate, ProjectVersionInDB
+from app.core.access import ensure_team_member, get_project_for_user, scope_projects
 
 router = APIRouter(prefix="/projects", tags=["projects"])
+
+
+def _check_git_url(url: str):
+    from app.services.git_service import validate_git_url
+    try:
+        validate_git_url(url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("")
@@ -21,6 +30,7 @@ def list_projects(
     from app.core.pagination import clamp_pagination
     skip, limit = clamp_pagination(skip, limit, default_limit=20)
     query = db.query(Project).filter(Project.status != ProjectStatus.DELETED)
+    query = scope_projects(query, db, current_user)
     total = query.count()
     projects = (
         query.order_by(Project.created_at.desc())
@@ -42,6 +52,10 @@ def create_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
+    # 调用者必须属于所选团队（管理员不限）
+    ensure_team_member(db, current_user, project_data.team_id)
+    if project_data.git_url:
+        _check_git_url(project_data.git_url)
     new_project = Project(**project_data.model_dump())
     db.add(new_project)
     db.commit()
@@ -58,12 +72,7 @@ def get_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Project not found"
-        )
+    project = get_project_for_user(db, current_user, project_id)
     return project
 
 
@@ -74,14 +83,11 @@ def update_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Project not found"
-        )
+    project = get_project_for_user(db, current_user, project_id)
     
     update_data = project_data.model_dump(exclude_unset=True)
+    if update_data.get("git_url"):
+        _check_git_url(update_data["git_url"])
     for key, value in update_data.items():
         setattr(project, key, value)
     
@@ -96,12 +102,7 @@ def delete_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Project not found"
-        )
+    project = get_project_for_user(db, current_user, project_id)
 
     project.status = ProjectStatus.DELETED
     db.commit()

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from app.core.time_utils import cn_now
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, require_admin
 from app.models import User
 import logging
 
@@ -40,6 +40,30 @@ async def get_health_status(
                 "status": "healthy" if db_healthy else "unhealthy"
             }
         }
+    }
+
+
+@router.get("/health/detail")
+async def get_health_detail(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """详细健康信息（仅管理员）：数据库异常文本、Redis 详情、密钥配置告警。
+    这些内容原先由公开的 /health 返回，P0 起移到这里。"""
+    from sqlalchemy import text
+    from app.core.config import settings
+    from app.core.redis import redis_health
+
+    database = {"status": "connected"}
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as e:
+        database = {"status": "error", "error": str(e)[:500]}
+    return {
+        "status": "healthy" if database["status"] == "connected" else "degraded",
+        "version": settings.APP_VERSION,
+        "services": {"database": database, "redis": redis_health()},
+        "warnings": settings.secret_warnings(),
     }
 
 

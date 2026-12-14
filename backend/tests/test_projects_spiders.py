@@ -132,7 +132,9 @@ def test_spider_inline_git_secret_is_encrypted_and_not_returned(client, admin_to
     assert stored.git_password and stored.git_password != "plain-secret"
 
     detail = client.get(f"{API}/spiders/{spider['id']}", headers=auth(admin_token)).json()
-    assert detail["git_password"] is None
+    # P0 脱敏：秘密字段不再出现在响应里，改为 has_* 布尔
+    assert "git_password" not in detail
+    assert detail["has_git_password"] is True
 
 
 def test_spider_upload_zip_lands_in_upload_dir(client, admin_token, make_spider, upload_dir):

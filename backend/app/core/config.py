@@ -31,6 +31,18 @@ def _resolve_env_file() -> Optional[str]:
     return None
 
 
+# 公开已知、不能用作密钥的值：源码默认值与 .env.example 中的示例值
+WEAK_SECRET_VALUES = frozenset({
+    "your-secret-key-change-in-production",
+    "change-me-jwt-secret-key",
+    "change-me-credential-key",
+    "change-me",
+    "changeme",
+    "secret",
+})
+SECRET_MIN_LENGTH = 32
+
+
 class Settings(BaseSettings):
     # App
     APP_NAME: str = "CrawloPilot"
@@ -83,43 +95,38 @@ class Settings(BaseSettings):
         """凭据加密密钥：优先 CREDENTIAL_ENCRYPTION_KEY，回退 SECRET_KEY"""
         return self.CREDENTIAL_ENCRYPTION_KEY or self.SECRET_KEY
 
+    def _secret_problems(self) -> list[str]:
+        """密钥配置中会阻断启动的问题（与 DEBUG 无关）"""
+        problems = []
+        for label, value in (("JWT 签名密钥", self.jwt_secret),
+                             ("凭据加密密钥", self.credential_secret)):
+            if not value or value.strip() in WEAK_SECRET_VALUES:
+                problems.append(f"{label}仍为源码默认值或 .env.example 中的示例值")
+            elif len(value) < SECRET_MIN_LENGTH:
+                problems.append(f"{label}长度不足 {SECRET_MIN_LENGTH} 个字符")
+        if self.jwt_secret and self.jwt_secret == self.credential_secret:
+            problems.append("JWT 签名密钥与凭据加密密钥相同（必须分别设置不同的随机值）")
+        return problems
+
     def validate_secrets(self) -> None:
-        """启动时校验安全密钥。
+        """启动时校验安全密钥（任何模式都执行，DEBUG=true 不再跳过）：
 
-        生产环境（DEBUG=False）要求：
-        1. JWT 签名密钥与凭据加密密钥均不得为源码默认值；
-        2. 两者必须不同（密钥分离），避免 JWT 与凭据加密共用同一密钥。
+        1. JWT 签名密钥与凭据加密密钥都不得为源码默认值或 .env.example 里的示例值；
+        2. 两者长度都不少于 32 个字符；
+        3. 两者必须不同（密钥分离）。
 
-        开发环境（DEBUG=True）：仅发 WARNING，不阻断启动。
+        生成方式：openssl rand -hex 32
         """
-        default = "your-secret-key-change-in-production"
-        jwt_key = self.jwt_secret
-        cred_key = self.credential_secret
-
-        if jwt_key == default or cred_key == default:
-            msg = ("安全密钥仍为默认值。生产环境必须设置 JWT_SECRET_KEY 与 "
-                   "CREDENTIAL_ENCRYPTION_KEY（openssl rand -hex 32）。")
-            if not self.DEBUG:
-                raise RuntimeError(msg)
-            logger.warning(f"[开发模式] {msg}")
-
-        if jwt_key == cred_key:
-            msg = ("JWT 签名密钥与凭据加密密钥相同（存在密钥共用风险），"
-                   "建议分别为两者设置不同随机值。")
-            if not self.DEBUG:
-                raise RuntimeError(msg)
-            logger.warning(f"[开发模式] {msg}")
+        problems = self._secret_problems()
+        if problems:
+            raise RuntimeError(
+                "安全密钥配置不合格：" + "；".join(problems)
+                + "。请设置 JWT_SECRET_KEY 与 CREDENTIAL_ENCRYPTION_KEY（openssl rand -hex 32）。"
+            )
 
     def secret_warnings(self) -> list[str]:
-        """返回当前密钥配置的警告列表（供 /health 等端点展示）"""
-        warnings = []
-        default = "your-secret-key-change-in-production"
-        if self.jwt_secret == default:
-            warnings.append("JWT_SECRET_KEY 仍为源码默认值")
-        if self.credential_secret == default:
-            warnings.append("CREDENTIAL_ENCRYPTION_KEY 仍为源码默认值")
-        if self.jwt_secret == self.credential_secret:
-            warnings.append("JWT 与凭据加密共用同一密钥（建议分离）")
+        """返回当前密钥配置的警告列表（供管理员健康详情接口展示）"""
+        warnings = self._secret_problems()
         if not self.JWT_SECRET_KEY:
             warnings.append("JWT_SECRET_KEY 未设置，回退 SECRET_KEY（建议独立设置）")
         if not self.CREDENTIAL_ENCRYPTION_KEY:
@@ -172,5 +179,5 @@ if _ENV_FILE:
 
 settings = Settings()
 
-# 生产环境安全校验（DEBUG=False 时拒绝默认密钥）
+# 安全密钥校验（任何模式都执行；DEBUG 只影响日志级别等，不再放宽密钥要求）
 settings.validate_secrets()

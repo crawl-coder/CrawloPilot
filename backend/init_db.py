@@ -2,12 +2,28 @@
 数据库初始化脚本 - 用于开发环境
 创建默认管理员账号和初始数据
 """
+import os
+import secrets
+
 from sqlalchemy.orm import Session
 from app.core.database import SessionLocal, engine
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, password_policy_error
 from app.models import User, Team, Role, Permission, UserRole
 from datetime import datetime
 from app.core.time_utils import cn_now
+
+
+def initial_admin_password() -> tuple[str, bool]:
+    """初始管理员口令：优先读环境变量 INITIAL_ADMIN_PASSWORD；未设置时随机生成。
+
+    返回 (口令, 是否随机生成)。不再使用固定的 admin123。"""
+    env_value = os.environ.get("INITIAL_ADMIN_PASSWORD")
+    if env_value:
+        err = password_policy_error(env_value)
+        if err:
+            raise ValueError(f"INITIAL_ADMIN_PASSWORD 不合格：{err}")
+        return env_value, False
+    return secrets.token_urlsafe(18), True
 
 
 def init_admin_user(db: Session):
@@ -18,11 +34,13 @@ def init_admin_user(db: Session):
         print("  ⚠️  管理员账号已存在，跳过创建")
         return existing_user
     
+    password, generated = initial_admin_password()
+
     # 创建管理员用户
     admin_user = User(
         username="admin",
         email="admin@crawlopilot.com",
-        password_hash=get_password_hash("admin123"),
+        password_hash=get_password_hash(password),
         full_name="系统管理员",
         is_active=True,
         created_at=cn_now()
@@ -32,7 +50,12 @@ def init_admin_user(db: Session):
     db.commit()
     db.refresh(admin_user)
     
-    print("  ✓ 创建管理员账号: admin / admin123")
+    if generated:
+        # 随机口令只在创建时打印这一次，之后无法再找回（忘记时由其他管理员重置）
+        print("  ✓ 创建管理员账号: admin")
+        print(f"    初始密码（随机生成，只显示这一次，请立即登录修改）: {password}")
+    else:
+        print("  ✓ 创建管理员账号: admin（密码取自环境变量 INITIAL_ADMIN_PASSWORD）")
     return admin_user
 
 
@@ -189,10 +212,7 @@ def init_database():
         print("\n" + "="*50)
         print("  ✓ 数据库初始化完成！")
         print("="*50)
-        print("\n默认管理员账号:")
-        print("  用户名: admin")
-        print("  密码: admin123")
-        print("  邮箱: admin@crawlopilot.com")
+        print("\n默认管理员账号: admin（初始密码见上方输出或 INITIAL_ADMIN_PASSWORD）")
         print("\n")
         
     except Exception as e:

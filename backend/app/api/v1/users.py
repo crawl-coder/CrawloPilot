@@ -1,16 +1,51 @@
 """
 用户管理 API 路由（全部端点仅 admin 可用）
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+import logging
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 from typing import List, Optional
 from app.core.database import get_db
 from app.core.dependencies import require_admin
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, password_policy_error
 from app.models import User, Role
 from app.schemas.user import UserCreate, UserUpdate, UserInDB, RoleSimple
 
 router = APIRouter(prefix="/users", tags=["用户管理"])
+
+logger = logging.getLogger(__name__)
+
+
+class ResetPasswordRequest(BaseModel):
+    new_password: str
+
+
+def _check_password(password: Optional[str]):
+    err = password_policy_error(password)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+
+
+def _has_admin_role(user: User) -> bool:
+    return any(r.name == "admin" for r in (user.roles or []))
+
+
+def _ensure_admin_remains(db: Session, target: User, will_be_active: bool, will_be_admin: bool):
+    """修改 target 后系统必须至少保留一个启用的管理员"""
+    if will_be_active and will_be_admin:
+        return
+    if not (target.is_active and _has_admin_role(target)):
+        return  # target 本来就不是启用的管理员，不影响
+    others = (
+        db.query(User)
+        .filter(User.id != target.id, User.is_active == True)  # noqa: E712
+        .filter(User.roles.any(Role.name == "admin"))
+        .count()
+    )
+    if others == 0:
+        raise HTTPException(status_code=400, detail="系统至少需要保留一个启用的管理员")
 
 
 # ==================== 角色管理 ====================
@@ -58,7 +93,12 @@ async def list_users(
         .limit(limit)
         .all()
     )
-    return {"total": total, "items": users, "skip": skip, "limit": limit}
+    return {
+        "total": total,
+        "items": [UserInDB.model_validate(u) for u in users],
+        "skip": skip,
+        "limit": limit,
+    }
 
 
 @router.get("/{user_id}", response_model=UserInDB)
@@ -81,6 +121,7 @@ async def create_user(
     current_user: User = Depends(require_admin)
 ):
     """创建用户"""
+    _check_password(user_data.password)
     # 检查用户名是否已存在
     existing_user = db.query(User).filter(User.username == user_data.username).first()
     if existing_user:
@@ -128,17 +169,32 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     
-    # 更新基本字段
     update_data = user_data.model_dump(exclude_unset=True, exclude={'role_ids'})
-    for key, value in update_data.items():
-        setattr(user, key, value)
-    
-    # 更新角色
+
+    new_roles = None
     if user_data.role_ids is not None:
-        roles = db.query(Role).filter(Role.id.in_(user_data.role_ids)).all()
-        if len(roles) != len(user_data.role_ids):
+        new_roles = db.query(Role).filter(Role.id.in_(user_data.role_ids)).all()
+        if len(new_roles) != len(user_data.role_ids):
             raise HTTPException(status_code=400, detail="部分角色不存在")
-        user.roles = roles
+
+    will_be_active = update_data["is_active"] if update_data.get("is_active") is not None else user.is_active
+    will_be_admin = any(r.name == "admin" for r in new_roles) if new_roles is not None else _has_admin_role(user)
+    if user.id == current_user.id:
+        if not will_be_active:
+            raise HTTPException(status_code=400, detail="不能停用自己的账号")
+        if not will_be_admin:
+            raise HTTPException(status_code=400, detail="不能移除自己的管理员角色")
+    _ensure_admin_remains(db, user, will_be_active, will_be_admin)
+
+    # 更新基本字段
+    for key, value in update_data.items():
+        if key == "is_active" and value is None:
+            continue
+        setattr(user, key, value)
+
+    # 更新角色
+    if new_roles is not None:
+        user.roles = new_roles
     
     db.commit()
     db.refresh(user)
@@ -160,7 +216,8 @@ async def delete_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
-    
+    _ensure_admin_remains(db, user, will_be_active=False, will_be_admin=_has_admin_role(user))
+
     # 软删除：设置为不活跃
     user.is_active = False
     db.commit()
@@ -171,17 +228,30 @@ async def delete_user(
 @router.post("/{user_id}/reset-password")
 async def reset_password(
     user_id: int,
-    new_password: str,
+    body: Optional[ResetPasswordRequest] = Body(None),
+    new_password: Optional[str] = Query(None, deprecated=True,
+                                        description="已弃用：请改用请求体 {\"new_password\": ...}"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin)
 ):
-    """重置用户密码"""
+    """重置用户密码（新密码放在请求体里：{"new_password": "..."}）
+
+    兼容：本版本仍接受 query 参数 new_password（会出现在访问日志与代理日志里），
+    下一个版本移除。"""
+    password = body.new_password if body else None
+    if password is None and new_password is not None:
+        logger.warning("reset-password 通过 query 参数传递新密码，该方式已弃用，请改用请求体（下个版本移除）")
+        password = new_password
+    if password is None:
+        raise HTTPException(status_code=422, detail="缺少 new_password")
+    _check_password(password)
+
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
-    
+
     # 更新密码
-    user.password_hash = get_password_hash(new_password)
+    user.password_hash = get_password_hash(password)
     db.commit()
     
     return {"message": "密码重置成功"}
@@ -201,7 +271,8 @@ async def toggle_user_status(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
-    
+    _ensure_admin_remains(db, user, will_be_active=not user.is_active, will_be_admin=_has_admin_role(user))
+
     user.is_active = not user.is_active
     db.commit()
     db.refresh(user)

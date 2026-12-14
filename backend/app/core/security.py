@@ -8,8 +8,26 @@ from jwt.exceptions import InvalidTokenError
 from app.core.config import settings
 
 
+PASSWORD_MIN_LENGTH = 8
+# bcrypt 只使用前 72 字节，新版 bcrypt 对超长输入直接抛 ValueError（此前表现为 500）
+PASSWORD_MAX_BYTES = 72
+
+
+def password_policy_error(password: Optional[str]) -> Optional[str]:
+    """密码策略校验：通过返回 None，否则返回可直接展示给用户的错误说明"""
+    if password is None or len(password) < PASSWORD_MIN_LENGTH:
+        return f"密码长度至少 {PASSWORD_MIN_LENGTH} 位"
+    if len(password.encode("utf-8")) > PASSWORD_MAX_BYTES:
+        return f"密码不能超过 {PASSWORD_MAX_BYTES} 字节（UTF-8 编码；一个汉字占 3 字节）"
+    return None
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
+    try:
+        return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
+    except ValueError:
+        # 超过 72 字节的输入或损坏的哈希：按校验失败处理，不抛 500
+        return False
 
 
 def get_password_hash(password: str) -> str:

@@ -32,6 +32,14 @@ EDITABLE_EXTENSIONS = {
 }
 
 
+def _nofollow_opener(path, flags):
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+
+
+def _nofollow_write_opener(path, flags):
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o644)
+
+
 class FileService:
     """文件管理服务"""
     
@@ -43,30 +51,57 @@ class FileService:
             base_path: 项目根目录路径
         """
         self.base_path = os.path.abspath(base_path)
-        
-        # 确保目录存在
-        if not os.path.exists(self.base_path):
+
+        # 确保目录存在（代码目录本身不能是符号链接）
+        if not os.path.isdir(self.base_path) or os.path.islink(self.base_path):
             raise ValueError(f"项目目录不存在: {self.base_path}")
-    
-    def _safe_path(self, relative_path: str) -> str:
+        self.real_base = os.path.realpath(self.base_path)
+
+    def _safe_path(self, relative_path: str, allow_root: bool = False) -> str:
         """
-        安全路径转换，防止路径穿越攻击
-        
+        安全路径转换（S5）
+
+        - realpath + commonpath 判断目标是否在代码目录内（不再用字符串前缀比较：
+          /x/spider_1 与 /x/spider_10 前缀相同）
+        - 拒绝空路径 / 根目录（allow_root=True 时除外，仅文件树浏览使用）
+        - 拒绝任何 .git 路径段（大小写不敏感：macOS 默认文件系统不区分大小写）
+        - 拒绝路径上任何一级是符号链接
+        - 拒绝空字节
+
         Args:
             relative_path: 相对路径
-            
+            allow_root: 是否允许指向代码目录本身
+
         Returns:
             绝对路径
         """
-        # 转换为绝对路径
-        full_path = os.path.abspath(os.path.join(self.base_path, relative_path))
-        
-        # 检查是否在base_path内
-        if not full_path.startswith(self.base_path):
+        rel = (relative_path or "").strip()
+        if "\x00" in rel:
             raise ValueError("非法路径访问")
-        
+        rel = rel.replace("\\", "/")
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        if any(p.lower() == ".git" for p in parts):
+            raise ValueError("不允许访问 .git 目录")
+        if os.path.isabs(rel) or any(p == ".." for p in parts):
+            raise ValueError("非法路径访问")
+        if not parts:
+            if allow_root:
+                return self.base_path
+            raise ValueError("路径不能为空，也不能是代码根目录")
+
+        # 逐级检查符号链接（存在的部分）
+        current = self.base_path
+        for part in parts:
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                raise ValueError("不允许访问符号链接")
+
+        full_path = os.path.join(self.base_path, *parts)
+        real = os.path.realpath(full_path)
+        if os.path.commonpath([self.real_base, real]) != self.real_base or real == self.real_base:
+            raise ValueError("非法路径访问")
         return full_path
-    
+
     def get_file_tree(self, relative_path: str = "", max_depth: int = 3) -> Dict:
         """
         获取文件树结构
@@ -79,8 +114,8 @@ class FileService:
             文件树结构
         """
         try:
-            target_path = self._safe_path(relative_path)
-            
+            target_path = self._safe_path(relative_path, allow_root=True)
+
             if not os.path.exists(target_path):
                 return {"error": "路径不存在"}
             
@@ -104,7 +139,11 @@ class FileService:
         """
         name = os.path.basename(path)
         relative_path = os.path.relpath(path, base_path)
-        
+
+        # 不跟随符号链接（指向目录外的链接会把宿主机目录列出来）
+        if os.path.islink(path) and current_depth > 0:
+            return None
+
         # 跳过隐藏文件和常见忽略目录
         if name.startswith('.') and name not in ['.env', '.gitignore']:
             return None
@@ -137,8 +176,10 @@ class FileService:
                 try:
                     items = sorted(os.listdir(path))
                     # 目录排在前面，文件排在后面
-                    dirs = [i for i in items if os.path.isdir(os.path.join(path, i))]
-                    files = [i for i in items if os.path.isfile(os.path.join(path, i))]
+                    def _is_link(i):
+                        return os.path.islink(os.path.join(path, i))
+                    dirs = [i for i in items if not _is_link(i) and os.path.isdir(os.path.join(path, i))]
+                    files = [i for i in items if not _is_link(i) and os.path.isfile(os.path.join(path, i))]
                     for item in dirs + files:
                         child_path = os.path.join(path, item)
                         child_node = self._build_tree(
@@ -204,10 +245,11 @@ class FileService:
             content = None
             used_encoding = 'utf-8'
             
+            with open(target_path, 'rb', opener=_nofollow_opener) as f:
+                raw = f.read()
             for encoding in encodings:
                 try:
-                    with open(target_path, 'r', encoding=encoding) as f:
-                        content = f.read()
+                    content = raw.decode(encoding)
                     used_encoding = encoding
                     break
                 except (UnicodeDecodeError, LookupError):
@@ -253,11 +295,14 @@ class FileService:
             if extension and extension not in EDITABLE_EXTENSIONS:
                 return {"success": False, "message": f"不支持编辑 {extension} 文件"}
             
+            if os.path.isdir(target_path):
+                return {"success": False, "message": "目标是目录"}
+
             # 确保父目录存在
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            
-            # 写入文件
-            with open(target_path, 'w', encoding='utf-8') as f:
+
+            # 写入文件（不跟随符号链接）
+            with open(target_path, 'w', encoding='utf-8', opener=_nofollow_write_opener) as f:
                 f.write(content)
             
             return {
@@ -284,7 +329,7 @@ class FileService:
         try:
             target_path = self._safe_path(relative_path)
             
-            if os.path.exists(target_path):
+            if os.path.lexists(target_path):
                 return {"success": False, "message": "文件/目录已存在"}
             
             if is_directory:
@@ -313,10 +358,10 @@ class FileService:
         try:
             target_path = self._safe_path(relative_path)
             
-            if not os.path.exists(target_path):
+            if not os.path.lexists(target_path):
                 return {"success": False, "message": "文件/目录不存在"}
-            
-            if os.path.isdir(target_path):
+
+            if os.path.isdir(target_path) and not os.path.islink(target_path):
                 import shutil
                 shutil.rmtree(target_path)
             else:
@@ -341,15 +386,18 @@ class FileService:
         """
         try:
             old_path = self._safe_path(old_relative_path)
-            
+
             if not os.path.exists(old_path):
                 return {"success": False, "message": "文件/目录不存在"}
-            
-            # 新路径
-            parent_dir = os.path.dirname(old_path)
-            new_path = os.path.join(parent_dir, new_name)
-            
-            if os.path.exists(new_path):
+
+            # 新名字只能是单个路径段，并且同样经过 _safe_path 校验
+            new_name = (new_name or "").strip()
+            if not new_name or "/" in new_name or "\\" in new_name or new_name in (".", ".."):
+                return {"success": False, "message": "新名称非法"}
+            old_rel_parent = os.path.dirname(os.path.relpath(old_path, self.base_path))
+            new_path = self._safe_path(os.path.join(old_rel_parent, new_name))
+
+            if os.path.lexists(new_path):
                 return {"success": False, "message": "目标名称已存在"}
             
             os.rename(old_path, new_path)

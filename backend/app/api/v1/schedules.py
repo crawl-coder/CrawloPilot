@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models import Node, Schedule, ScheduleType, Spider, TaskInstance, User
+from app.core.access import get_schedule_for_user, get_spider_for_user, scope_schedules
 
 router = APIRouter(prefix="/schedules", tags=["定时任务"])
 
@@ -238,7 +239,7 @@ async def list_schedules(
     """调度列表（可按项目/爬虫/状态筛选；默认不显示已软删除的调度）"""
     from app.core.pagination import clamp_pagination
     skip, limit = clamp_pagination(skip, limit, default_limit=50)
-    query = db.query(Schedule)
+    query = scope_schedules(db.query(Schedule), db, current_user)
     if not include_deleted:
         query = query.filter(Schedule.deleted_at.is_(None))
     if project_id:
@@ -301,6 +302,7 @@ async def create_schedule(
     current_user: User = Depends(get_current_user),
 ):
     """创建调度（一爬虫可多条，始终新增；修改走 PUT /schedules/{id}）"""
+    get_spider_for_user(db, current_user, data.spider_id)
     spider = db.query(Spider).filter(Spider.id == data.spider_id).first()
     if not spider:
         raise HTTPException(status_code=404, detail="爬虫不存在")
@@ -349,6 +351,7 @@ async def get_schedule(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    get_schedule_for_user(db, current_user, schedule_id)
     return _serialize(_get_schedule_or_404(db, schedule_id))
 
 
@@ -359,6 +362,7 @@ async def update_schedule(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    get_schedule_for_user(db, current_user, schedule_id)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可修改")
@@ -402,6 +406,7 @@ async def delete_schedule(
     current_user: User = Depends(get_current_user),
 ):
     """软删除调度（设置 deleted_at，保留任务历史关联，不删行）"""
+    get_schedule_for_user(db, current_user, schedule_id)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除")
@@ -424,6 +429,7 @@ async def enable_schedule(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    get_schedule_for_user(db, current_user, schedule_id)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可启停")
@@ -441,6 +447,7 @@ async def disable_schedule(
     current_user: User = Depends(get_current_user),
 ):
     """停用：保留行、置 enabled=false、移除 job（不删配置）"""
+    get_schedule_for_user(db, current_user, schedule_id)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可启停")
@@ -460,6 +467,7 @@ async def run_schedule_now(
     current_user: User = Depends(get_current_user),
 ):
     """立即执行一次（不改变周期）"""
+    get_schedule_for_user(db, current_user, schedule_id)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可运行")
@@ -478,6 +486,7 @@ async def schedule_history(
     """该调度的运行历史（任务列表）"""
     from app.core.pagination import clamp_pagination
     _, limit = clamp_pagination(0, limit, default_limit=20)
+    get_schedule_for_user(db, current_user, schedule_id)
     _get_schedule_or_404(db, schedule_id)
     tasks = (
         db.query(TaskInstance)

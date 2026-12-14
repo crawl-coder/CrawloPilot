@@ -7,8 +7,13 @@ status / branches / commit / push / pull / checkout
 安全约束:
 - 凭据不持久化: 密码/Token 仅在单次 push/pull 时拼入 URL，SSH 私钥写临时文件用完即删
 - 所有命令有超时控制，超时杀整个进程组
+- 所有 git 调用禁用 hooks 与 fsmonitor（-c core.hooksPath=/dev/null -c core.fsmonitor=false），
+  只允许 https / ssh 传输（GIT_ALLOW_PROTOCOL），禁止交互式口令提示
+- 远程地址统一经 validate_git_url 校验，命令行中 URL 前一律加 `--`
+- 回显给前端的错误信息做凭据脱敏（redact_git_output）
 """
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -25,8 +30,119 @@ class GitOperationError(Exception):
     pass
 
 
+# 每次 git 调用都带上的安全配置：仓库内 .git/config 不能借 hooks / fsmonitor 执行命令；
+# credential.helper 置空（清掉继承的 helper 列表）；core.sshCommand 固定为 ssh
+# （需要私钥时由 GIT_SSH_COMMAND 环境变量覆盖，环境变量优先级高于配置）
+GIT_SAFE_CONFIG = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "credential.helper=",
+    "-c", "core.sshCommand=ssh",
+]
+
+
+def git_base_cmd() -> List[str]:
+    """带安全配置的 git 命令前缀"""
+    return ["git", *GIT_SAFE_CONFIG]
+
+
+def git_env(extra: dict = None) -> dict:
+    """git 子进程环境：只允许 https/ssh 传输，禁止终端口令提示"""
+    env = dict(os.environ)
+    env["GIT_ALLOW_PROTOCOL"] = "https:ssh"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.pop("GIT_SSH", None)  # 防止外部环境指定的 ssh 包装程序
+    if extra:
+        env.update(extra)
+    return env
+
+
+# ==================== URL 校验与脱敏 ====================
+
+# 严格的 scp 风格：user@host:path（user / host 只允许常见字符，且不得以 - 开头）
+_SCP_RE = re.compile(r"^(?P<user>[A-Za-z0-9_][A-Za-z0-9._~-]*)@(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*):(?P<path>[^\s]+)$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9\[][A-Za-z0-9.:\[\]-]*$")
+
+
+def validate_git_url(url: str) -> str:
+    """校验 Git 远程地址，合法时返回去掉首尾空白的地址，否则抛 ValueError。
+
+    只允许：
+    - https://host/path
+    - ssh://[user@]host[:port]/path
+    - 严格的 scp 风格 user@host:path
+    拒绝：前导 -、file://、ext::、git://、http://、本地路径及其他任何形式。
+    """
+    if url is None:
+        raise ValueError("Git 地址不能为空")
+    url = str(url).strip()
+    if not url:
+        raise ValueError("Git 地址不能为空")
+    if len(url) > 512:
+        raise ValueError("Git 地址过长")
+    if url.startswith("-"):
+        raise ValueError("Git 地址不能以 - 开头")
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in url):
+        raise ValueError("Git 地址不能包含空白或控制字符")
+
+    if "://" in url:
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("https", "ssh"):
+            raise ValueError("不支持的 Git 地址协议，仅支持 https://、ssh:// 与 user@host:path")
+        host = parsed.hostname or ""
+        if not host or host.startswith("-") or not _HOST_RE.match(host):
+            raise ValueError("Git 地址缺少合法的主机名")
+        try:
+            parsed.port  # 端口非法时抛 ValueError
+        except ValueError:
+            raise ValueError("Git 地址端口非法")
+        if not parsed.path or parsed.path == "/":
+            raise ValueError("Git 地址缺少仓库路径")
+        return url
+
+    m = _SCP_RE.match(url)
+    if not m:
+        raise ValueError("不支持的 Git 地址格式，仅支持 https://、ssh:// 与 user@host:path")
+    path = m.group("path")
+    if path.startswith("-") or path.startswith("//"):
+        raise ValueError("Git 地址的仓库路径非法")
+    return url
+
+
+def validate_branch_name(branch: str) -> str:
+    """分支名基本校验：不能为空、不能以 - 开头、不能含空白/控制字符或 .."""
+    branch = (branch or "").strip()
+    if not branch:
+        raise ValueError("分支名不能为空")
+    if branch.startswith("-") or ".." in branch or len(branch) > 200:
+        raise ValueError("分支名非法")
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f or c in "~^:?*[\\" for c in branch):
+        raise ValueError("分支名非法")
+    return branch
+
+
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@")
+
+
+def redact_git_output(text: str, secrets: Optional[List[str]] = None) -> str:
+    """回显前脱敏：URL 中的 user:password@ 与已知的凭据原文、URL 编码值一律替换为 ***"""
+    if not text:
+        return text
+    text = _URL_USERINFO_RE.sub(r"\1***@", text)
+    for secret in secrets or []:
+        if not secret:
+            continue
+        for variant in {secret, quote(secret, safe="")}:
+            if len(variant) >= 3:
+                text = text.replace(variant, "***")
+    return text
+
+
 def _run_git(cmd: List[str], cwd: str, env: dict = None, timeout: int = 120) -> Tuple[int, str, str]:
     """运行 git 命令，返回 (returncode, stdout, stderr)；超时杀进程组"""
+    if env is None:
+        env = git_env()
     proc = subprocess.Popen(
         cmd, cwd=cwd,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -57,10 +173,17 @@ class GitService:
         return os.path.isdir(os.path.join(self.code_dir, ".git"))
 
     def _git(self, args: List[str], timeout: int = 120, env_extra: dict = None) -> Tuple[int, str, str]:
-        env = dict(os.environ)
-        if env_extra:
-            env.update(env_extra)
-        return _run_git(["git"] + args, cwd=self.code_dir, env=env, timeout=timeout)
+        return _run_git(git_base_cmd() + args, cwd=self.code_dir, env=git_env(env_extra), timeout=timeout)
+
+    def _secrets(self) -> List[str]:
+        return [
+            getattr(self.spider, "git_password", None),
+            getattr(self.spider, "git_passphrase", None),
+            getattr(self.spider, "git_username", None) if getattr(self.spider, "git_password", None) else None,
+        ]
+
+    def _redact(self, text: str) -> str:
+        return redact_git_output(text, self._secrets())
 
     def _require_repo(self):
         if not self.is_repo():
@@ -90,7 +213,10 @@ class GitService:
         - SSH: 私钥写临时文件 + GIT_SSH_COMMAND，返回清理函数
         """
         spider = self.spider
-        clean_url = spider.git_url or ""
+        try:
+            clean_url = validate_git_url(spider.git_url or "")
+        except ValueError as e:
+            raise GitOperationError(str(e))
 
         if spider.git_auth_type == "password" and (spider.git_username or spider.git_password):
             parsed = urlparse(clean_url)
@@ -243,7 +369,7 @@ class GitService:
         url, env_extra, cleanup = self._auth_context()
         try:
             rc, out, err = self._git(
-                ["push", "-u", url, f"HEAD:{branch}"],
+                ["push", "-u", "--", url, f"HEAD:{branch}"],
                 timeout=180, env_extra=env_extra,
             )
         finally:
@@ -251,8 +377,8 @@ class GitService:
                 cleanup()
 
         if rc != 0:
-            raise GitOperationError(err or "推送失败")
-        return {"message": f"已推送到远程分支 {branch}", "branch": branch, "output": out or err}
+            raise GitOperationError(self._redact(err) or "推送失败")
+        return {"message": f"已推送到远程分支 {branch}", "branch": branch, "output": self._redact(out or err)}
 
     def pull(self) -> Dict[str, Any]:
         """从远程拉取当前分支"""
@@ -268,7 +394,7 @@ class GitService:
         url, env_extra, cleanup = self._auth_context()
         try:
             rc, out, err = self._git(
-                ["pull", "--no-rebase", url, branch],
+                ["pull", "--no-rebase", "--", url, branch],
                 timeout=180, env_extra=env_extra,
             )
         finally:
@@ -276,18 +402,19 @@ class GitService:
                 cleanup()
 
         if rc != 0:
-            detail = err or out or "拉取失败"
+            detail = self._redact(err or out) or "拉取失败"
             if "CONFLICT" in detail or "conflict" in detail.lower():
                 raise GitOperationError("拉取产生冲突，请在服务器上手动处理后再试")
             raise GitOperationError(detail)
-        return {"message": "拉取完成", "branch": branch, "output": out}
+        return {"message": "拉取完成", "branch": branch, "output": self._redact(out)}
 
     def checkout(self, branch: str, create: bool = False) -> Dict[str, Any]:
         """切换分支; create=True 时基于当前分支新建"""
         self._require_repo()
-        branch = (branch or "").strip()
-        if not branch:
-            raise GitOperationError("分支名不能为空")
+        try:
+            branch = validate_branch_name(branch)
+        except ValueError as e:
+            raise GitOperationError(str(e))
 
         # 有未提交改动时禁止切换，避免工作区被覆盖
         status = self.status()
@@ -298,13 +425,13 @@ class GitService:
         if create:
             if branch in info["local"]:
                 raise GitOperationError(f"分支 {branch} 已存在")
-            rc, out, err = self._git(["checkout", "-b", branch])
+            rc, out, err = self._git(["checkout", "-b", branch, "--"])
         else:
             if branch in info["local"]:
-                rc, out, err = self._git(["checkout", branch])
+                rc, out, err = self._git(["checkout", branch, "--"])
             elif f"origin/{branch}" in info["remote"]:
                 # 远程分支: 建立本地跟踪分支
-                rc, out, err = self._git(["checkout", "-b", branch, "--track", f"origin/{branch}"])
+                rc, out, err = self._git(["checkout", "-b", branch, "--track", f"origin/{branch}", "--"])
             else:
                 raise GitOperationError(f"分支 {branch} 不存在（本地和远程都没有）")
 
@@ -319,10 +446,11 @@ def sanitize_remote_url(code_dir: str, clean_url: str):
     """克隆后重置 remote URL 为无凭据版本，避免凭据落盘到 .git/config"""
     if not clean_url:
         return
-    _run_git(["git", "remote", "set-url", "origin", clean_url], cwd=code_dir, timeout=30)
+    clean_url = validate_git_url(clean_url)
+    _run_git(git_base_cmd() + ["remote", "set-url", "--", "origin", clean_url], cwd=code_dir, timeout=30)
 
 
 def set_repo_identity(code_dir: str, name: str, email: str):
     """克隆后写入仓库级提交身份"""
-    _run_git(["git", "config", "user.name", name or "CrawloPilot"], cwd=code_dir, timeout=30)
-    _run_git(["git", "config", "user.email", email or "bot@crawlo.local"], cwd=code_dir, timeout=30)
+    _run_git(git_base_cmd() + ["config", "user.name", name or "CrawloPilot"], cwd=code_dir, timeout=30)
+    _run_git(git_base_cmd() + ["config", "user.email", email or "bot@crawlo.local"], cwd=code_dir, timeout=30)

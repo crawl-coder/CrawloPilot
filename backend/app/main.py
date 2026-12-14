@@ -318,7 +318,10 @@ app.mount("/metrics", metrics_app)
 
 @app.get("/health")
 async def health_check():
-    """详细的健康检查端点"""
+    """公开的健康检查（供负载均衡 / compose 探活）。
+
+    不返回密钥配置告警与数据库异常文本（会泄露部署细节）；
+    详细信息见需要管理员的 GET {API_PREFIX}/monitoring/health/detail。"""
     from sqlalchemy import text
 
     health_info = {
@@ -331,21 +334,20 @@ async def health_check():
     from app.core.database import SessionLocal
     try:
         db = SessionLocal()
-        db.execute(text("SELECT 1"))
-        db.close()
+        try:
+            db.execute(text("SELECT 1"))
+        finally:
+            db.close()
         health_info["services"]["database"] = "connected"
-    except Exception as e:
-        health_info["services"]["database"] = f"error: {str(e)}"
+    except Exception:
+        logger.warning("健康检查：数据库连接失败", exc_info=True)
+        health_info["services"]["database"] = "error"
         health_info["status"] = "degraded"
 
     # 检查 Redis（Wave D）
     from app.core.redis import redis_health
-    health_info["services"]["redis"] = redis_health()
-
-    # 密钥配置体检（A4）
-    secret_warns = settings.secret_warnings()
-    if secret_warns:
-        health_info["warnings"] = secret_warns
+    redis_state = redis_health()
+    health_info["services"]["redis"] = redis_state.get("status") if isinstance(redis_state, dict) else redis_state
 
     return health_info
 

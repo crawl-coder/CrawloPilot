@@ -31,7 +31,7 @@ def test_login_inactive_user(login, db_session, seed):
     from app.models import User
     db_session.query(User).filter(User.id == seed["alice"]).update({"is_active": False})
     db_session.commit()
-    assert login(USER_A["username"], USER_A["password"]).status_code == 400
+    assert login(USER_A["username"], USER_A["password"]).status_code == 403   # P0：停用用户返回 403
 
 
 def test_login_writes_login_log(login, db_session):

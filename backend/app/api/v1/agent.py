@@ -13,6 +13,7 @@ Agent 节点控制端 API
 认证方式：node_id + token（agent 专用，不依赖用户 JWT）
 """
 
+import hmac
 import io
 import os
 import tarfile
@@ -31,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db, SessionLocal
 from app.models import Node, NodeStatus, TaskInstance, TaskStatus, Spider, DeployMode
-from app.services.upload_service import UploadService
+from app.services.code_dir import existing_spider_code_dir
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +83,22 @@ class AgentLogs(BaseModel):
 
 # ==================== 工具 ====================
 
+def _token_equal(expected: Optional[str], given: Optional[str]) -> bool:
+    """常量时间比较令牌；任一方为空都视为不匹配"""
+    if not expected or not given:
+        return False
+    return hmac.compare_digest(expected.encode("utf-8"), given.encode("utf-8"))
+
+
 def _get_node_by_token(db: Session, token: str) -> Optional[Node]:
-    return db.query(Node).filter(Node.agent_token == token).first()
+    """按令牌找 Agent 节点：逐个常量时间比较，不用 SQL 等值查询（避免基于耗时的猜测）"""
+    if not token:
+        return None
+    matched = None
+    for node in db.query(Node).filter(Node.connect_type == "agent", Node.agent_token.isnot(None)).all():
+        if _token_equal(node.agent_token, token):
+            matched = node
+    return matched
 
 
 def _extract_token(request: Request) -> Optional[str]:
@@ -100,9 +115,21 @@ def _extract_token(request: Request) -> Optional[str]:
 
 def _validate_agent(db: Session, node_id: int, token: str) -> Node:
     node = db.query(Node).filter(Node.id == node_id).first()
-    if not node or node.connect_type != "agent" or node.agent_token != token:
+    if not node or node.connect_type != "agent" or not _token_equal(node.agent_token, token):
         raise HTTPException(status_code=401, detail="Agent 认证失败")
     return node
+
+
+def _get_node_task(db: Session, node: Node, task_id: int) -> TaskInstance:
+    """任务级接口的归属校验（S6）：任务必须分配给当前 Agent 节点。
+    不属于本节点与不存在一样返回 404，不泄露其他节点的任务。"""
+    task = db.query(TaskInstance).filter(
+        TaskInstance.id == task_id,
+        TaskInstance.node_id == node.id,
+    ).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task
 
 
 def _task_log_path(task_id) -> Path:
@@ -299,8 +326,8 @@ async def agent_get_tasks(
                     "args": (task.stats or {}).get("args"),
                     "env": (task.stats or {}).get("env"),
                     "code_digest": _code_digest(
-                        UploadService().get_spider_code_dir(task.spider.project_id, task.spider_id)
-                        or ""
+                        existing_spider_code_dir(task.spider.project_id, task.spider_id)
+                        if task.spider else ""
                     ),
                 }
             }
@@ -319,10 +346,8 @@ async def agent_get_task_status(
 ):
     """查询任务状态（Agent 运行中轮询，检测停止标记）"""
     token = _extract_token(request)
-    _validate_agent(db, node_id, token or "")
-    task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
+    node = _validate_agent(db, node_id, token or "")
+    task = _get_node_task(db, node, task_id)
     stats = task.stats or {}
     return {
         "status": task.status.value if hasattr(task.status, "value") else task.status,
@@ -339,18 +364,17 @@ async def agent_get_task_code(
 ):
     """下载爬虫代码包（tar.gz）"""
     token = _extract_token(request)
-    _validate_agent(db, node_id, token or "")
-    task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
-    if not task or not task.spider_id:
+    node = _validate_agent(db, node_id, token or "")
+    task = _get_node_task(db, node, task_id)
+    if not task.spider_id:
         raise HTTPException(status_code=404, detail="任务或爬虫不存在")
 
     spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
     if not spider:
         raise HTTPException(status_code=404, detail="爬虫不存在")
 
-    upload_service = UploadService()
-    code_dir = upload_service.get_spider_code_dir(spider.project_id, spider.id)
-    if not code_dir or not Path(code_dir).exists():
+    code_dir = existing_spider_code_dir(spider.project_id, spider.id)
+    if not code_dir:
         raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
 
     buf = io.BytesIO()
@@ -385,7 +409,8 @@ async def agent_upload_logs(
 ):
     """实时上报日志（追加写入，Bearer header）"""
     token = _extract_token(request)
-    _validate_agent(db, data.node_id, token or "")
+    node = _validate_agent(db, data.node_id, token or "")
+    _get_node_task(db, node, task_id)
     _append_task_logs(task_id, data.logs)
     return {"ok": True}
 
@@ -399,10 +424,8 @@ async def agent_report_task(
 ):
     """回报任务终态（Bearer header）"""
     token = _extract_token(request)
-    _validate_agent(db, data.node_id, token or "")
-    task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
+    node = _validate_agent(db, data.node_id, token or "")
+    task = _get_node_task(db, node, task_id)
 
     try:
         status = TaskStatus(data.status)

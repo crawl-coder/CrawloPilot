@@ -77,11 +77,8 @@ async def task_websocket(websocket: WebSocket, task_id: str):
     3. 周期性推送状态更新
     4. 可发送控制命令 (暂停/恢复/停止)
     """
-    # WebSocket 鉴权：从 query 参数读取 token，无效则拒绝连接
-    from app.core.security import decode_access_token
-    token = websocket.query_params.get("token")
-    payload = decode_access_token(token) if token else None
-    if not payload or not payload.get("sub"):
+    # WebSocket 鉴权（连接时完整校验）：token 有效 + 用户存在且启用 + 任务归属
+    if not _authorize_task_socket(websocket.query_params.get("token"), task_id):
         await websocket.close(code=4401, reason="未授权")
         return
 
@@ -229,6 +226,31 @@ async def task_websocket(websocket: WebSocket, task_id: str):
     finally:
         broadcaster.unsubscribe(task_id, log_queue)
         manager.disconnect(task_id, websocket)
+
+
+def _authorize_task_socket(token, task_id: str) -> bool:
+    """校验 WebSocket 连接：token 有效、用户存在且启用、任务存在且当前用户有权访问。
+
+    任务不存在与无权访问不做区分（都按未授权关闭），不泄露任务是否存在。"""
+    from app.core.security import decode_access_token
+    from app.core.access import can_access_task
+    from app.models import User
+
+    payload = decode_access_token(token) if token else None
+    if not payload:
+        return False
+    try:
+        user_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
+        return False
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if user is None or not user.is_active:
+            return False
+        return can_access_task(db, user, _get_task(db, task_id))
+    finally:
+        db.close()
 
 
 def _get_task(db, task_id: str):

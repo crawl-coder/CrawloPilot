@@ -78,7 +78,7 @@ class NodeResponse(BaseModel):
     protocol_version: Optional[int] = None
     agent_compatible: Optional[bool] = None  # A7：协议版本是否兼容（protocol_version >= REQUIRED）
     agent_status: str = "offline"
-    agent_token: Optional[str] = None
+    # 不含 agent_token（S6）：令牌只在创建 Agent 节点 / 轮换令牌时对管理员返回一次
     public_ip: Optional[str] = None
     private_ip: Optional[str] = None
     container_count: int
@@ -88,6 +88,16 @@ class NodeResponse(BaseModel):
     
     class Config:
         from_attributes = True
+
+
+class NodeCreatedResponse(NodeResponse):
+    """创建节点的响应：Agent 节点附带一次性展示的注册令牌"""
+    agent_token: Optional[str] = None
+
+
+class AgentTokenResponse(BaseModel):
+    node_id: int
+    agent_token: str
 
 
 class NodeTestResult(BaseModel):
@@ -100,7 +110,7 @@ class NodeTestResult(BaseModel):
 
 # ==================== API Endpoints ====================
 
-@router.post("", response_model=NodeResponse)
+@router.post("", response_model=NodeCreatedResponse)
 async def create_node(
     node_data: NodeCreate,
     db: Session = Depends(get_db),
@@ -132,7 +142,10 @@ async def create_node(
             public_ip=node_data.public_ip,
             private_ip=node_data.private_ip
         )
-        return node
+        # 仅此一次对管理员返回 Agent 令牌，之后任何接口都不再返回
+        data = NodeResponse.model_validate(node).model_dump()
+        data["agent_token"] = node.agent_token if node.connect_type == "agent" else None
+        return NodeCreatedResponse(**data)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -202,7 +215,6 @@ async def list_nodes(
         # 列表不暴露令牌；计算版本兼容性
         from app.services.agent_service import REQUIRED_PROTOCOL_VERSION
         for n in nodes:
-            n.agent_token = None
             if n.connect_type == "agent" and n.protocol_version is not None:
                 n.agent_compatible = n.protocol_version >= REQUIRED_PROTOCOL_VERSION
         return nodes
@@ -231,6 +243,27 @@ async def get_node(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取节点详情失败: {str(e)}")
+
+
+@router.post("/{node_id}/agent-token/rotate", response_model=AgentTokenResponse)
+async def rotate_agent_token(
+    node_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin)
+):
+    """轮换 Agent 注册令牌（仅管理员）：新令牌只在本次响应中返回一次，旧令牌立即失效。
+    用于令牌遗失后重新生成安装命令。"""
+    import secrets
+    node = db.query(Node).filter(Node.id == node_id).first()
+    if not node or node.connect_type != "agent":
+        raise HTTPException(status_code=404, detail="Agent 节点不存在")
+    node.agent_token = secrets.token_hex(32)
+    db.commit()
+    from app.services.audit_service import record_audit
+    record_audit("POST", f"/nodes/{node_id}/agent-token/rotate", user_id=current_user.id,
+                 username=current_user.username, resource_type="node",
+                 resource_id=str(node_id), resource_name=node.name)
+    return AgentTokenResponse(node_id=node.id, agent_token=node.agent_token)
 
 
 @router.post("/{node_id}/test", response_model=NodeTestResult)
