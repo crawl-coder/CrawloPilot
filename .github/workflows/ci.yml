@@ -41,6 +41,50 @@ jobs:
           cd backend
           python -m pytest -q
 
+  # ==================== 迁移检查（MySQL） ====================
+  # tests/test_migrations.py：空库 alembic upgrade head、upgrade 后与模型无差异（alembic check 等价）、
+  # scripts/migrate.py 的存量库切换。SQLite 部分已在 backend-inprocess-test 里跑；
+  # 这里设置 CRAWLOPILOT_MIGRATION_MYSQL_URL，对 MySQL 8 再跑一遍。失败即阻断。
+  migration-check-mysql:
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root123
+          MYSQL_DATABASE: crawlopilot_migration
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -uroot -proot123"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements-dev.txt
+
+      - name: Migration tests (SQLite + MySQL)
+        env:
+          CRAWLOPILOT_MIGRATION_MYSQL_URL: mysql+pymysql://root:root123@127.0.0.1:3306/crawlopilot_migration
+        run: |
+          cd backend
+          python -m pytest -q tests/test_migrations.py
+
   # ==================== 后端测试 ====================
   backend-test:
     runs-on: ubuntu-latest
@@ -149,7 +193,7 @@ jobs:
 
   # ==================== Docker构建 ====================
   docker-build:
-    needs: [backend-inprocess-test, backend-test, frontend-test]
+    needs: [backend-inprocess-test, migration-check-mysql, backend-test, frontend-test]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     # secrets 不能直接在 if 中引用，映射到 job 级 env 后用 env 判断

@@ -43,17 +43,20 @@ docker compose ps            # migrate 应为 exited (0)，其余 healthy
 用 `admin` 与 `INITIAL_ADMIN_PASSWORD` 登录 `http://A:8080`。升级：`git pull && docker compose up -d --build`
 （源码不挂载进容器，必须重新 build；`migrate` 每次都会幂等执行）。
 
-### 0.3 迁移（P0 做法）
+### 0.3 迁移（V3 P1 起）
 
-alembic 目前有两个 head，空库执行 `alembic upgrade head` 会失败（V3 计划附录 A.3 R10）。
+迁移链为单一 head（基线 `v3_baseline`；旧链归档在 `backend/alembic/versions_legacy/`）。
 `backend/scripts/migrate.py`：
 
-1. 空库：`create_all` 按模型建表 → `alembic stamp heads`；
-2. 已有库：`alembic upgrade heads` → `create_all` 补建缺失的表（不改已有表）；
+1. 空库 / 已在新链上：`alembic upgrade head`；
+2. 停在旧链上的存量库：先与基线对比结构，补齐能安全补齐的差异，再把 `alembic_version` 改记为
+   `v3_baseline` 并 `upgrade head`；有无法自动处理的差异时打印清单、不做任何修改、以 1 退出
+   （先用 `python scripts/migrate.py --check` 查看）；
 3. 幂等运行 `init_db.py`（默认团队、角色、管理员）。
 
 任何一步失败都以非 0 退出，`api-server` 不会启动；用 `docker compose logs migrate` 查看原因。
-V3 P1 会合并 head、重建迁移基线。
+`api-server` 启动时不再 `create_all`，迁移版本不是当前 head 时只打 WARNING。
+详见 [docs/guides/migrations.md](../guides/migrations.md)。
 
 ### 0.4 nginx
 

@@ -35,9 +35,10 @@ cd backend && /tmp/pilot-venv/bin/python -m pytest -q
 | 开发者的 `.env` | `CRAWLOPILOT_ENV_FILE` 指向一个空文件。`config.py` 加载 `.env` 时会覆盖环境变量，不这样做测试会读到本机 `.env` 里的 MySQL 配置 |
 | BigInteger 主键 | SQLite 只有 `INTEGER PRIMARY KEY` 会自增。conftest 里用 `@compiles(BigInteger, "sqlite")` 把它编译成 `INTEGER`，只在测试进程生效，模型和迁移不变 |
 | 密钥 | 设置互不相同的 `JWT_SECRET_KEY`、`CREDENTIAL_ENCRYPTION_KEY`，`DEBUG=false`，走生产模式的启动校验 |
-| 后台任务 | `BACKGROUND_TASKS_ENABLED=false`：`app/main.py` 的 lifespan 只建表和校验密钥，不做任务对账，不启动调度器、节点健康检查、日志清理、数据治理、Redis、心跳 reaper、告警引擎 |
+| 后台任务 | `BACKGROUND_TASKS_ENABLED=false`：`app/main.py` 的 lifespan 只检查迁移版本（只告警）和校验密钥，不做任务对账，不启动调度器、节点健康检查、日志清理、数据治理、Redis、心跳 reaper、告警引擎 |
 | 上传目录 | `UPLOAD_DIR` 指向临时目录，会话结束后整个临时目录删除 |
-| 用例之间 | 每个用例前建表并写入种子数据，用例后删表 |
+| 用例之间 | 每个用例前 `create_all` 建表并写入种子数据，用例后删表。不用 `alembic upgrade head` 是为了速度；二者等价由 `tests/test_migrations.py` 保证 |
+| 迁移 | `tests/test_migrations.py`：单一 head、空库 `upgrade head` 后与模型无差异（等价 `alembic check`，改了模型没写迁移会失败）、`scripts/migrate.py` 的存量库切换。设置 `CRAWLOPILOT_MIGRATION_MYSQL_URL` 时对 MySQL 也跑（CI 的 `migration-check-mysql`）。见 [迁移指南](../guides/migrations.md) |
 
 ### 可用的 fixtures
 

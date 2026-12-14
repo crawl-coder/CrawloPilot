@@ -92,6 +92,31 @@ def _run_maintenance():
     cleanup_docker_images()
 
 
+def _warn_if_schema_outdated():
+    """库的 alembic_version 不是当前代码的 head 时告警（未运行 scripts/migrate.py）。"""
+    try:
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+        from sqlalchemy import inspect, text
+        from app.core.database import engine
+
+        backend_dir = Path(__file__).resolve().parents[1]
+        cfg = Config(str(backend_dir / "alembic.ini"))
+        cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+        head = ScriptDirectory.from_config(cfg).get_current_head()
+        with engine.connect() as conn:
+            current = []
+            if inspect(conn).has_table("alembic_version"):
+                current = [r[0] for r in conn.execute(text("SELECT version_num FROM alembic_version"))]
+        if current != [head]:
+            logger.warning(
+                f"数据库迁移版本 {current or '（无）'} 不是当前代码的 {head}，"
+                f"请先运行 `python scripts/migrate.py`（docs/guides/migrations.md）"
+            )
+    except Exception as e:
+        logger.warning(f"数据库迁移版本检查失败: {e}")
+
+
 async def _maintenance_loop():
     """数据治理：每天执行一次（任务记录保留、镜像 GC）"""
     while True:
@@ -105,13 +130,10 @@ async def _maintenance_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用启动和关闭时的生命周期管理"""
-    # 建表：仅创建缺失的表（如 login_log），不修改存量表、不影响 alembic 历史
-    try:
-        from app.core.database import Base, engine
-        import app.models  # noqa: F401  注册全部模型
-        Base.metadata.create_all(bind=engine)
-    except Exception as e:
-        logger.warning(f"启动建表检查失败: {e}")
+    # V3 P1：启动时不再 create_all（它会掩盖模型与迁移之间的漂移）。
+    # 建表与升级只由 scripts/migrate.py（compose 的 migrate 服务 / start-dev.sh）负责；
+    # 这里只检查库是否已迁移到当前代码的 head，没有就告警（不阻断启动）。
+    _warn_if_schema_outdated()
 
     # 密钥配置体检（A4）：开发模式 WARNING，生产模式硬拒绝
     try:

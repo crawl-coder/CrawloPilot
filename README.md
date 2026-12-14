@@ -131,9 +131,10 @@ docker compose up -d --build
   `REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/0` 后执行 `docker compose --profile distributed up -d`；
 - **本地执行器默认关闭**（`LOCAL_EXECUTOR_ENABLED=false`）：它在控制面主机上直接运行用户代码，只建议单机自用时开启。
 
-> **迁移说明（P0）**：alembic 目前有两个 head，空库执行 `alembic upgrade head` 会失败。
-> `backend/scripts/migrate.py` 的做法是：空库 `create_all` + `alembic stamp heads`，已有库 `alembic upgrade heads`，
-> 然后幂等运行 `init_db.py`。V3 P1 会重建迁移基线。
+> **迁移说明（V3 P1）**：迁移链已重建为单一 head（基线 `v3_baseline`，旧链归档在 `backend/alembic/versions_legacy/`）。
+> `backend/scripts/migrate.py`：空库与新链 `alembic upgrade head`；停在旧链上的存量库先对比结构、补齐可安全补齐的差异，
+> 再改记到新基线（有无法自动处理的差异时不做任何修改并以非 0 退出），然后幂等运行 `init_db.py`。
+> 应用启动时不再 `create_all`。详见 [docs/guides/migrations.md](docs/guides/migrations.md)。
 
 完整说明见 [docs/designs/production-deployment.md](docs/designs/production-deployment.md)。
 

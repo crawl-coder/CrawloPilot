@@ -238,7 +238,7 @@ echo -e "${GREEN}  ✓ 前端依赖就绪${NC}"
 # 4. 数据库初始化
 echo -e "${BLUE}[4/7]${NC} 初始化数据库..."
 cd ../backend
-# scripts/migrate.py：空库 create_all + alembic stamp heads，已有库 alembic upgrade heads，
+# scripts/migrate.py：alembic upgrade head（停在旧迁移链上的存量库先对比补齐、再改记到新基线），
 # 然后幂等运行 init_db.py。任何一步失败都直接退出，不再吞掉错误。
 if ! python scripts/migrate.py; then
     echo -e "  ${RED}✗ 数据库迁移 / 初始化失败（见上方输出）${NC}"

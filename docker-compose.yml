@@ -58,10 +58,11 @@ services:
       start_period: 30s
 
   # 一次性迁移与初始化（成功后退出，api-server 等它成功完成才启动）
-  # P0 做法（V3 P1 重建迁移基线后改为单纯的 alembic upgrade head）：
-  #   alembic 当前有两个 head，空库执行 upgrade head 会失败，因此 scripts/migrate.py：
-  #   - 空库：create_all 按模型建表，再 alembic stamp heads；
-  #   - 已有库：alembic upgrade heads，再 create_all 补建缺失的表；
+  # scripts/migrate.py（V3 P1，docs/guides/migrations.md）：
+  #   - 空库 / 已在新迁移链上：alembic upgrade head；
+  #   - 停在旧迁移链上的存量库：对比结构、补齐可安全补齐的差异后改记到新基线 v3_baseline，
+  #     有无法自动处理的差异时不做任何修改并以 1 退出（先用 `docker compose run --rm migrate
+  #     python scripts/migrate.py --check` 查看清单）；
   #   - 最后幂等地运行 init_db.py（默认团队、角色、管理员；管理员口令取 INITIAL_ADMIN_PASSWORD）。
   #   任何一步失败都以非 0 退出，api-server 不会启动。
   migrate:

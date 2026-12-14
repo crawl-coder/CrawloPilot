@@ -11,7 +11,9 @@
    保证接口拿到的会话一定来自测试 engine。
 3. CRAWLOPILOT_ENV_FILE 指向一个空文件：config.py 用 load_dotenv(override=True)
    加载仓库根目录的 .env，会覆盖这里设置的环境变量；指向空文件后就读不到开发者的 .env。
-4. 每个用例前建表、用例后删表，互不影响。
+4. 每个用例前建表、用例后删表，互不影响。建表用 Base.metadata.create_all 而不是
+   `alembic upgrade head`：每个用例都要重建，走 alembic 会明显变慢；两者等价由
+   tests/test_migrations.py 保证（upgrade head 后与模型对比无差异，否则测试失败）。
 """
 import os
 import shutil
@@ -190,7 +192,7 @@ def upload_dir():
 
 @pytest.fixture
 def client(seed):
-    """FastAPI TestClient。进入上下文会执行 lifespan（建表 + 密钥校验，后台任务已关闭）。"""
+    """FastAPI TestClient。进入上下文会执行 lifespan（迁移版本检查 + 密钥校验，后台任务已关闭）。"""
     from fastapi.testclient import TestClient
 
     with TestClient(fastapi_app) as c:
