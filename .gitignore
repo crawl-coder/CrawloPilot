@@ -64,3 +64,6 @@ backend/uploads/*
 uploads/
 tests/reports/*
 backend/note.txt
+
+# 备份产物（scripts/backup_database.sh）
+backups/

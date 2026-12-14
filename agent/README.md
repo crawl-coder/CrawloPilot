@@ -48,7 +48,9 @@
 **方式 B：手动部署（单台或无法复用 SSH 时）**
 
 ```bash
-python crawlo_agent.py --server http://<管理服务器IP>:18000 --token <注册令牌>
+python crawlo_agent.py --server http://<管理服务器IP>:8080 --token <注册令牌>
+# docker compose 部署走 nginx 端口（默认 8080，启用 HTTPS 后用 https://<域名>）；
+# 本地开发直连后端时为 http://<IP>:18000
 ```
 
 可选参数：

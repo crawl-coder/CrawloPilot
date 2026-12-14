@@ -8,7 +8,7 @@ on:
 
 env:
   PYTHON_VERSION: '3.12'
-  NODE_VERSION: '18'
+  NODE_VERSION: '22'
 
 jobs:
   # ==================== 后端进程内测试 ====================
@@ -175,7 +175,9 @@ jobs:
         if: ${{ env.DOCKER_USERNAME != '' && env.DOCKER_PASSWORD != '' }}
         uses: docker/build-push-action@v5
         with:
-          context: ./backend
+          # 上下文为仓库根目录：镜像需要 agent/crawlo_agent.py（见 backend/Dockerfile）
+          context: .
+          file: backend/Dockerfile
           push: true
           tags: |
             ${{ env.DOCKER_USERNAME }}/crawlopilot-backend:latest

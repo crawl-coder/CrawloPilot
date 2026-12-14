@@ -202,6 +202,7 @@
 import { ref, reactive, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Refresh } from '@element-plus/icons-vue'
 import { listTasks, stopTask, pauseTask, resumeTask, deleteTask, getTaskLogs, retryTask, getTaskStats } from '@/api/execution'
 import { getSpiders } from '@/api/spider'
@@ -263,7 +264,7 @@ const loadTasks = async () => {
     taskList.value = Array.isArray(res) ? res : (res.items || [])
     pagination.total = res.total || (Array.isArray(res) ? res.length : 0)
   } catch (error) {
-    ElMessage.error('加载任务列表失败')
+    notifyError(error, '加载任务列表失败')
   } finally {
     loading.value = false
   }
@@ -299,7 +300,7 @@ const handlePause = async (row) => {
     ElMessage.success('任务已暂停')
     loadTasks()
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error('暂停失败')
+    if (error !== 'cancel') notifyError(error, '暂停失败')
   } finally {
     actionLoading.value = ''
   }
@@ -314,7 +315,7 @@ const handleResume = async (row) => {
     ElMessage.success('任务已恢复')
     loadTasks()
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error('恢复失败')
+    if (error !== 'cancel') notifyError(error, '恢复失败')
   } finally {
     actionLoading.value = ''
   }
@@ -333,7 +334,7 @@ const handleStopTask = async (row) => {
     ElMessage.success('任务停止请求已发送')
     loadTasks()
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error('停止任务失败')
+    if (error !== 'cancel') notifyError(error, '停止任务失败')
   } finally {
     actionLoading.value = ''
   }
@@ -348,7 +349,7 @@ const handleRetry = async (row) => {
     ElMessage.success('重试请求已提交')
     setTimeout(() => loadTasks(), 1000)
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error('重试失败')
+    if (error !== 'cancel') notifyError(error, '重试失败')
   } finally {
     actionLoading.value = ''
   }
@@ -367,7 +368,7 @@ const handleDeleteTask = async (row) => {
     ElMessage.success('任务删除成功')
     loadTasks()
   } catch (error) {
-    if (error !== 'cancel') ElMessage.error('删除任务失败')
+    if (error !== 'cancel') notifyError(error, '删除任务失败')
   } finally {
     actionLoading.value = ''
   }

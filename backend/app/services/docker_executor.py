@@ -48,7 +48,6 @@ PIP_INDEX_URL = os.environ.get("PIP_INDEX_URL", "https://pypi.tuna.tsinghua.edu.
 # 可复用基础镜像（crawlo 运行环境，构建一次后任务镜像秒级叠加）
 BASE_IMAGE_TAG = f"crawlopilot/base:{CRAWLO_VERSION}"
 # 备用基础镜像（无 wheel 且构建失败时兜底）
-BASE_IMAGE_FALLBACK_TAG = "crawlopilot/spider-runner:latest"
 
 # 日志目录（与本地执行器共用，容器清理后仍可读日志）
 LOGS_DIR = Path(settings.UPLOAD_DIR) / "_task_logs"
@@ -237,7 +236,7 @@ def _ensure_base_image(docker: DockerService) -> str:
     """
     确保节点上存在 crawlo 基础镜像，返回实际使用的基础镜像 tag
     - 优先 crawlopilot/base:1.7.2（wheel 安装，快）
-    - 缺失时构建；构建失败则回退 crawlopilot/spider-runner:latest
+    - 缺失时构建；构建失败直接报错（不再静默回退到从未发布过的镜像）
     """
     images = docker.list_images()
     for img in images:
@@ -250,8 +249,7 @@ def _ensure_base_image(docker: DockerService) -> str:
         docker.build_image_from_tar(_build_base_context_tar(), BASE_IMAGE_TAG)
         return BASE_IMAGE_TAG
     except Exception as e:
-        logger.warning(f"基础镜像构建失败: {e}，回退使用 {BASE_IMAGE_FALLBACK_TAG}")
-        return BASE_IMAGE_FALLBACK_TAG
+        raise RuntimeError(f"基础镜像 {BASE_IMAGE_TAG} 构建失败: {e}") from e
 
 
 def parse_crawler_metrics(log_text: str) -> tuple:

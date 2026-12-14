@@ -64,7 +64,7 @@
             </el-descriptions-item>
             <el-descriptions-item label="所属项目">{{ task?.project_name || '-' }}</el-descriptions-item>
             <el-descriptions-item label="部署模式">{{ modeText }}</el-descriptions-item>
-            <el-descriptions-item v-if="task?.distribution_mode !== 'standalone'" label="分布式模式">
+            <el-descriptions-item v-if="task?.distribution_mode && task.distribution_mode !== 'standalone'" label="分布式模式">
               {{ distModeText }}
               <span v-if="task?.worker_count > 1">（{{ task.worker_count }} Worker）</span>
               <span v-if="task?.redis_namespace" style="color:#999; margin-left:8px">ns: {{ task.redis_namespace }}</span>
@@ -106,7 +106,8 @@
       <template #header>
         <div class="card-header">
           <span>实时日志
-            <el-tag v-if="wsConnected" type="success" size="small" effect="plain" style="margin-left: 8px">WebSocket 已连接</el-tag>
+            <el-tag v-if="wsConnected && wsLogsLive" type="success" size="small" effect="plain" style="margin-left: 8px">实时推送</el-tag>
+            <el-tag v-else-if="wsConnected" type="success" size="small" effect="plain" style="margin-left: 8px">WebSocket 已连接 · 日志轮询</el-tag>
             <el-tag v-else type="info" size="small" effect="plain" style="margin-left: 8px">轮询模式</el-tag>
           </span>
           <div>
@@ -153,12 +154,19 @@ const logs = ref('')
 const logLoading = ref(false)
 const autoScroll = ref(true)
 const logContainerRef = ref(null)
+// 连接状态以 onopen / onclose 为准
 const wsConnected = ref(false)
+// WS 是否真的在推日志：目前只有本地执行器推送日志，SSH / Docker / Agent 任务连上 WS 也收不到日志，
+// 因此只有收到过 WS 日志后才停止日志轮询
+const wsLogsLive = ref(false)
 
 const liveStatus = ref(null)
 let ws = null
 let pollTimer = null
 let scrollTimer = null
+let finalLogsFetched = false
+
+const TERMINAL = ['success', 'failed', 'cancelled', 'timeout']
 
 const status = computed(() => liveStatus.value?.status || task.value?.status || 'pending')
 const statusType = computed(() => getStatusType(status.value))
@@ -180,15 +188,17 @@ const distModeText = computed(() => {
   }
   return map[task.value?.distribution_mode] || task.value?.distribution_mode || '-'
 })
+const isTerminal = computed(() => TERMINAL.includes(status.value))
 const durationText = computed(() => {
-  const d = task.value?.duration ?? liveStatus.value?.duration
+  const d = liveStatus.value?.duration ?? task.value?.duration
   if (d === null || d === undefined) return '-'
   return `${Number(d).toFixed(1)}s`
 })
+// 指标优先取实时状态（WS 推送 / 状态轮询），没有时再用详情接口的值
 const metrics = computed(() => ({
-  pages: task.value?.pages_crawled ?? liveStatus.value?.pages_crawled ?? 0,
-  items: task.value?.items_scraped ?? liveStatus.value?.items_scraped ?? 0,
-  errors: task.value?.errors_count ?? liveStatus.value?.errors_count ?? 0
+  pages: liveStatus.value?.pages_crawled ?? task.value?.pages_crawled ?? 0,
+  items: liveStatus.value?.items_scraped ?? task.value?.items_scraped ?? 0,
+  errors: liveStatus.value?.errors_count ?? task.value?.errors_count ?? 0
 }))
 
 const loadDetail = async () => {
@@ -196,7 +206,7 @@ const loadDetail = async () => {
   try {
     task.value = await getTaskDetail(taskId)
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '加载任务详情失败')
+    /* 错误提示由请求拦截器统一给出 */
   } finally {
     loading.value = false
   }
@@ -204,7 +214,7 @@ const loadDetail = async () => {
 
 const refreshStatus = async () => {
   try {
-    const res = await getTaskStatus(taskId)
+    const res = await getTaskStatus(taskId, { silent: true })
     liveStatus.value = {
       status: res.db_status,
       pages_crawled: res.pages_crawled,
@@ -220,7 +230,7 @@ const refreshStatus = async () => {
 const refreshLogs = async () => {
   logLoading.value = true
   try {
-    const res = await getTaskLogs(taskId, 500)
+    const res = await getTaskLogs(taskId, 500, { silent: true })
     logs.value = res.logs || '暂无日志'
     scrollToBottom()
   } catch (error) {
@@ -249,24 +259,24 @@ const appendLog = (line) => {
 }
 
 const connectWs = () => {
-  try {
-    ws = new TaskWebSocket(taskId, {
-      onLog: appendLog,
-      onStatus: (data) => {
-        liveStatus.value = data
-        if (data.status) {
-          // 同步任务详情中的状态
-          task.value = { ...(task.value || {}), status: data.status, duration: data.duration }
-        }
-      },
-      onError: () => { wsConnected.value = false }
-    })
-    ws.connect()
-    wsConnected.value = true
-  } catch (error) {
-    console.error('WebSocket 连接失败，切换到轮询模式:', error)
-    wsConnected.value = false
-  }
+  ws = new TaskWebSocket(taskId, {
+    onOpen: () => { wsConnected.value = true },
+    onClose: () => {
+      wsConnected.value = false
+      wsLogsLive.value = false
+    },
+    onLog: (line) => {
+      wsLogsLive.value = true
+      appendLog(line)
+    },
+    onStatus: (data) => {
+      liveStatus.value = { ...(liveStatus.value || {}), ...data }
+      if (data.status) {
+        task.value = { ...(task.value || {}), status: data.status, duration: data.duration }
+      }
+    }
+  })
+  ws.connect()
 }
 
 const runAction = async (fn, successMsg) => {
@@ -276,7 +286,7 @@ const runAction = async (fn, successMsg) => {
     ElMessage.success(successMsg)
     await Promise.all([loadDetail(), refreshStatus(), refreshLogs()])
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '操作失败')
+    /* 错误提示由请求拦截器统一给出 */
   } finally {
     actionLoading.value = false
   }
@@ -301,12 +311,19 @@ onMounted(async () => {
   await Promise.all([refreshStatus(), refreshLogs()])
   connectWs()
 
-  // 轮询兜底（WebSocket 不可用时也保证状态/日志更新）
+  // 轮询兜底：
+  // - 状态：WS 未连接或任务未结束时轮询；
+  // - 日志：WS 没有在推日志（未连接，或远程任务）时轮询；任务结束后再取一次完整日志即停止。
   pollTimer = setInterval(async () => {
-    if (!wsConnected.value || isRunning.value || isPending.value || isPaused.value) {
-      await refreshStatus()
+    if (isTerminal.value) {
+      if (!finalLogsFetched) {
+        finalLogsFetched = true
+        await Promise.all([refreshStatus(), refreshLogs(), loadDetail()])
+      }
+      return
     }
-    if (!wsConnected.value) {
+    await refreshStatus()
+    if (!wsLogsLive.value) {
       await refreshLogs()
     }
   }, 3000)

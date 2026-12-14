@@ -1,12 +1,22 @@
 import logging
 import os
-from sqlalchemy import create_engine, event
+from sqlalchemy import BigInteger, create_engine, event
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import OperationalError
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+@compiles(BigInteger, "sqlite")
+def _bigint_as_integer_on_sqlite(type_, compiler, **kw):
+    """SQLite 只有 `INTEGER PRIMARY KEY` 才会自增；模型主键都是 BigInteger，
+    编译成 BIGINT 时插入的 id 为 NULL。SQLite 的 INTEGER 本身就是 64 位，
+    这里只对 sqlite 方言生效（本地开发 start-dev.sh --local 与测试），MySQL 不受影响。"""
+    return "INTEGER"
+
 
 # SQLite 需要特殊配置 (check_same_thread=False)
 if settings.DATABASE_TYPE == "sqlite":

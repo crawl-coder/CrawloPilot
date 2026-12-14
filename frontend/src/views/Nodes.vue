@@ -201,7 +201,6 @@
 
             <div class="node-actions">
               <el-button size="small" @click="testConnection(node)">测试</el-button>
-              <el-button size="small" v-if="node.connect_type === 'docker'" @click="viewContainers(node)">容器</el-button>
               <el-button size="small" type="warning" plain v-if="node.connect_type === 'agent'" @click="showAgentToken(node)">令牌</el-button>
               <el-button size="small" type="primary" plain @click="openEditDialog(node)">编辑</el-button>
               <el-button v-if="node.status !== 'online'" size="small" type="success" plain
@@ -431,30 +430,6 @@
       </template>
     </el-dialog>
 
-    <!-- 容器列表对话框 -->
-    <el-dialog v-model="showContainersDialog" :title="`容器列表 - ${currentNode?.name}`" width="900px">
-      <el-table :data="containers" v-loading="loadingContainers">
-        <el-table-column prop="container_id" label="容器 ID" width="200">
-          <template #default="{ row }">
-            {{ row.container_id?.substring(0, 12) }}
-          </template>
-        </el-table-column>
-        <el-table-column prop="name" label="名称" width="250" />
-        <el-table-column prop="image" label="镜像" width="200" />
-        <el-table-column prop="status" label="状态" width="120">
-          <template #default="{ row }">
-            <el-tag v-if="row.status === 'running'" type="success" size="small">运行中</el-tag>
-            <el-tag v-else-if="row.status === 'exited'" type="info" size="small">已停止</el-tag>
-            <el-tag v-else type="warning" size="small">{{ row.status }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="created_at" label="创建时间">
-          <template #default="{ row }">
-            {{ formatDate(row.created_at) }}
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-dialog>
   </div>
 </template>
 
@@ -462,6 +437,7 @@
 import { ref, reactive, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Plus, Refresh, Search, Monitor, Promotion } from '@element-plus/icons-vue'
 import {
   getServers, createServer, deleteServer, probeServer, createServerNode, batchDeployAgent
@@ -475,25 +451,20 @@ import {
   drainNode,
   activateNode,
   deleteNode,
-  getNodeContainers,
   updateNode
 } from '@/api/node'
 import { showAgentTokenDialog } from '@/utils/agentToken'
 
-// Agent 启动命令里的管理服务器地址（默认取当前站点域名 + 18000）
-const agentServerUrl = () => `http://${window.location.hostname}:18000`
+// Agent 启动命令里的管理服务器地址：取当前站点（nginx / vite 都会把 /api/ 转发到后端）
+const agentServerUrl = () => window.location.origin
 
 const nodes = ref([])
 const router = useRouter()
-const containers = ref([])
 const loading = ref(false)
-const loadingContainers = ref(false)
 const adding = ref(false)
 const editing = ref(false)
 const showAddDialog = ref(false)
 const showEditDialog = ref(false)
-const showContainersDialog = ref(false)
-const currentNode = ref(null)
 const healthChecking = ref(false)
 
 const showDeployDialog = ref(false)
@@ -574,7 +545,7 @@ const loadServers = async () => {
     const res = await getServers({ limit: 100 })
     servers.value = res.items || []
   } catch (error) {
-    ElMessage.error('加载服务器列表失败')
+    notifyError(error, '加载服务器列表失败')
   } finally {
     serverLoading.value = false
   }
@@ -623,7 +594,7 @@ const handleAddServer = async () => {
       ElMessage.info(`探测完成: SSH ${res.probe.ports?.ssh ? '通' : '不通'} / Docker ${res.probe.ports?.docker ? '通' : '不通'}`)
     }
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '添加服务器失败')
+    notifyError(error, '添加服务器失败')
   } finally {
     addingServer.value = false
   }
@@ -635,7 +606,7 @@ const probeServerCard = async (sv) => {
     ElMessage.success(`探测完成: ${res.status}`)
     loadServers()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '探测失败')
+    notifyError(error, '探测失败')
   }
 }
 
@@ -646,7 +617,7 @@ const deleteServerCard = async (sv) => {
     ElMessage.success('服务器已删除')
     loadServers()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '删除失败')
+    notifyError(error, '删除失败')
   }
 }
 
@@ -739,12 +710,6 @@ const formatTime = (timeStr) => {
   return time.toLocaleString('zh-CN')
 }
 
-const formatDate = (dateStr) => {
-  const d = parseDate(dateStr)
-  if (!d || isNaN(d.getTime())) return '-'
-  return d.toLocaleString('zh-CN')
-}
-
 const usageStatus = (value) => {
   const v = Number(value)
   if (v >= 90) return 'exception'
@@ -800,7 +765,7 @@ const loadNodes = async () => {
     const data = await getNodes()
     nodes.value = data
   } catch (error) {
-    ElMessage.error('加载节点列表失败')
+    notifyError(error, '加载节点列表失败')
   } finally {
     loading.value = false
   }
@@ -856,7 +821,7 @@ const handleAddNode = async () => {
       }
     }
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '添加节点失败')
+    notifyError(error, '添加节点失败')
   } finally {
     adding.value = false
   }
@@ -876,7 +841,7 @@ const showAgentToken = async (node) => {
       nodeId: detail.id
     })
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '获取令牌失败')
+    notifyError(error, '获取令牌失败')
   }
 }
 
@@ -903,7 +868,7 @@ const handleEditNode = async () => {
     showEditDialog.value = false
     loadNodes()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '更新节点失败')
+    notifyError(error, '更新节点失败')
   } finally {
     editing.value = false
   }
@@ -912,10 +877,15 @@ const handleEditNode = async () => {
 const testConnection = async (node) => {
   try {
     const result = await testNodeConnection(node.id)
-    ElMessage.success(result.message || '连接测试成功')
+    // 接口在连接失败时也返回 200，需按 status 区分
+    if (result?.status === 'connected') {
+      ElMessage.success(result.message || '连接测试成功')
+    } else {
+      ElMessage.error(result?.error ? `连接测试失败：${result.error}` : (result?.message || '连接测试失败'))
+    }
     loadNodes()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '连接测试失败')
+    notifyError(error, '连接测试失败')
   }
 }
 
@@ -926,7 +896,7 @@ const handleHealthCheck = async () => {
     ElMessage.success('健康检查完成')
     loadNodes()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '健康检查失败')
+    notifyError(error, '健康检查失败')
   } finally {
     healthChecking.value = false
   }
@@ -961,7 +931,7 @@ const handleBatchDeploy = async () => {
       ElMessage.warning(`部署完成：成功 ${ok}/${deployResults.value.length}`)
     }
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '批量部署失败')
+    notifyError(error, '批量部署失败')
   } finally {
     deploying.value = false
   }
@@ -996,24 +966,8 @@ const handleNodeAction = async (action, node) => {
     loadNodes()
   } catch (error) {
     if (error !== 'cancel') {
-      ElMessage.error(error.response?.data?.detail || '操作失败')
+      notifyError(error, '操作失败')
     }
-  }
-}
-
-const viewContainers = async (node) => {
-  currentNode.value = node
-  showContainersDialog.value = true
-  loadingContainers.value = true
-  
-  try {
-    const data = await getNodeContainers(node.id)
-    containers.value = data.containers || []
-  } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '加载容器列表失败')
-    containers.value = []
-  } finally {
-    loadingContainers.value = false
   }
 }
 

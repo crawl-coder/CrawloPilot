@@ -397,6 +397,7 @@
 import { ref, reactive, onMounted, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Refresh, Folder, Document, More, Back, VideoPlay, Delete, Edit, View, Check, Share, ArrowDown, EditPen, Top, Bottom } from '@element-plus/icons-vue'
 import { getSpider, runSpider, deleteSpider, getSpiderFileTree, getSpiderFileContent, saveSpiderFileContent, createSpiderFileOrDir, deleteSpiderFileOrDir, getGitStatus, getGitBranches, gitCommit, gitPush, gitPull, gitCheckout } from '@/api/spider'
 import SpiderFormDialog from '@/components/SpiderFormDialog.vue'
@@ -404,8 +405,34 @@ import { listTasks, retryTask } from '@/api/execution'
 import { getSpiderStatusType as getStatusType, getSpiderStatusText as getStatusText, getSpiderTypeColor, formatDateTime as formatDate } from '@/utils/common'
 import { getTaskStatusType, getTaskStatusText } from '@/utils/common'
 import { getNodes } from '@/api/node'
-import hljs from 'highlight.js'
+// highlight.js 按需注册：只打包爬虫项目里常见的语言（全量引入约 900 KB）
+import hljs from 'highlight.js/lib/core'
+import hljsPython from 'highlight.js/lib/languages/python'
+import hljsJson from 'highlight.js/lib/languages/json'
+import hljsIni from 'highlight.js/lib/languages/ini'
+import hljsBash from 'highlight.js/lib/languages/bash'
+import hljsYaml from 'highlight.js/lib/languages/yaml'
+import hljsXml from 'highlight.js/lib/languages/xml'
+import hljsJavascript from 'highlight.js/lib/languages/javascript'
+import hljsTypescript from 'highlight.js/lib/languages/typescript'
+import hljsCss from 'highlight.js/lib/languages/css'
+import hljsMarkdown from 'highlight.js/lib/languages/markdown'
+import hljsSql from 'highlight.js/lib/languages/sql'
+import hljsPlaintext from 'highlight.js/lib/languages/plaintext'
 import 'highlight.js/styles/github.css'
+
+hljs.registerLanguage('python', hljsPython)
+hljs.registerLanguage('json', hljsJson)
+hljs.registerLanguage('ini', hljsIni)       // 含 toml 别名；cfg / conf 也映射到 ini
+hljs.registerLanguage('bash', hljsBash)
+hljs.registerLanguage('yaml', hljsYaml)
+hljs.registerLanguage('xml', hljsXml)       // 含 html 别名
+hljs.registerLanguage('javascript', hljsJavascript)
+hljs.registerLanguage('typescript', hljsTypescript)
+hljs.registerLanguage('css', hljsCss)
+hljs.registerLanguage('markdown', hljsMarkdown)
+hljs.registerLanguage('sql', hljsSql)
+hljs.registerLanguage('plaintext', hljsPlaintext) // 含 text 别名
 
 const route = useRoute()
 const router = useRouter()
@@ -448,7 +475,7 @@ const loadRecentRuns = async () => {
     runs.value = res.items || []
     runsTotal.value = res.total || 0
   } catch (error) {
-    ElMessage.error('加载运行记录失败')
+    notifyError(error, '加载运行记录失败')
   } finally {
     runsLoading.value = false
   }
@@ -464,7 +491,7 @@ const handleRetryRun = async (row) => {
     ElMessage.success(`重试已提交: 新任务 #${res.task_id}`)
     loadRecentRuns()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '重试失败')
+    notifyError(error, '重试失败')
   }
 }
 
@@ -601,7 +628,7 @@ const openBranchDialog = async () => {
   try {
     gitBranches.value = await getGitBranches(spiderId)
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '读取分支失败')
+    notifyError(e, '读取分支失败')
   }
 }
 
@@ -613,7 +640,7 @@ const runGitOp = async (op, fn, successMsg) => {
     await Promise.all([loadGitStatus(), loadFileTree()])
     return true
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || '操作失败')
+    notifyError(e, '操作失败')
     return false
   } finally {
     gitOperating.value = ''
@@ -645,7 +672,7 @@ const loadSpider = async () => {
   try {
     spider.value = await getSpider(spiderId)
   } catch (error) {
-    ElMessage.error('加载爬虫信息失败')
+    notifyError(error, '加载爬虫信息失败')
   }
 }
 
@@ -668,7 +695,7 @@ const loadFileTree = async () => {
       }
     }
   } catch (error) {
-    ElMessage.error('加载文件树失败')
+    notifyError(error, '加载文件树失败')
   } finally {
     fileLoading.value = false
   }
@@ -689,7 +716,7 @@ const handleNodeClick = async (data) => {
         fileContent.value = result.content
       }
     } catch (error) {
-      ElMessage.error('加载文件内容失败')
+      notifyError(error, '加载文件内容失败')
     } finally {
       fileLoading.value = false
     }
@@ -714,7 +741,7 @@ const saveFile = async () => {
     ElMessage.success('保存成功')
     loadGitStatus() // 保存后刷新改动数
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '保存失败')
+    notifyError(error, '保存失败')
   } finally {
     saving.value = false
   }
@@ -738,7 +765,7 @@ const handleCreate = async () => {
     showCreateFileDialog.value = false
     loadFileTree()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '创建失败')
+    notifyError(error, '创建失败')
   }
 }
 
@@ -760,7 +787,7 @@ const handleFileAction = async (command, data) => {
       loadFileTree()
     } catch (error) {
       if (error !== 'cancel') {
-        ElMessage.error(error.response?.data?.detail || '删除失败')
+        notifyError(error, '删除失败')
       }
     }
   }
@@ -835,7 +862,7 @@ const confirmRun = async () => {
     }
   } catch (error) {
     if (error !== 'cancel') {
-      ElMessage.error(error.response?.data?.detail || '运行失败')
+      notifyError(error, '运行失败')
     }
   } finally {
     running.value = false
@@ -853,7 +880,7 @@ const handleDelete = async () => {
     router.push('/spiders')
   } catch (error) {
     if (error !== 'cancel') {
-      ElMessage.error('删除失败')
+      notifyError(error, '删除失败')
     }
   }
 }

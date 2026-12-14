@@ -12,7 +12,7 @@ from app.core.time_utils import cn_now
 
 from sqlalchemy.orm import Session
 
-from app.models import Server, ServerStatus, Node, NodeStatus, Container, ContainerStatus
+from app.models import Server, ServerStatus, Node, NodeStatus
 
 logger = logging.getLogger(__name__)
 

@@ -3,58 +3,58 @@
 > Crawlo 爬虫框架的管理部署平台 —— 本地 / SSH / Docker / Agent 跨节点分发，项目、爬虫、代码、调度、日志一站式管理。
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
-![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
+![Python](https://img.shields.io/badge/Python-3.12-blue.svg)
 ![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688.svg)
 ![Vue 3](https://img.shields.io/badge/Frontend-Vue3-4FC08D.svg)
-![Crawlo](https://img.shields.io/badge/Crawlo-1.7.3-purple.svg)
+![Crawlo](https://img.shields.io/badge/Crawlo-%E2%89%A51.7.5%EF%BC%88%E6%8E%A8%E8%8D%90%201.8%EF%BC%89-purple.svg)
 
 CrawloPilot 是围绕 [Crawlo](https://github.com/crawl-coder/Crawlo) 爬虫框架构建的管理部署平台，
-支持本地 / SSH / Docker / Agent 四种执行模式跨节点分发爬虫任务。在 Web 界面上完成
-项目与爬虫管理、代码克隆/上传/在线编辑、定时调度、任务全生命周期管控，
-并实时查看任务状态、日志与运行指标。
+支持本地 / SSH / Docker / Agent 四种执行模式分发爬虫任务。在 Web 界面上完成
+项目与爬虫管理、代码克隆 / 上传 / 在线编辑、定时调度、任务管控，并查看任务状态、日志与运行指标。
 
-> **Crawlo 版本要求**：`crawlo >= 1.7.3`。1.7.3 完成了核心架构重构（包结构重组、
-> 初始化系统子包化），分布式组件（Redis Stream / Failover / Cluster）在该版本后才
-> 完全稳定；1.7.2 存在已知的配置路径问题。依赖已按此要求声明（`backend/requirements.txt`）。
+> **Crawlo 版本要求**：`crawlo ≥ 1.7.5`，**推荐 1.8**。平台后端本身不依赖 crawlo，
+> crawlo 只安装在执行环境里（Agent 的任务 venv、Docker 任务镜像、SSH 节点的解释器）。
+
+> **⚠️ 当前状态（V3 重构中）**：本版本是 V3 重构的 **P0 止血版**，已修复严重的安全问题并让
+> compose 部署可用，但仍**不适合让不可信用户登录**。已知问题、逐功能现状与重构计划见
+> **[docs/v3-refactor-plan.md](docs/v3-refactor-plan.md)**。
 
 ## 目录
 
 - [特性](#-特性)
 - [架构](#-架构)
-- [快速开始](#-快速开始)
-- [详细部署](#-详细部署)
+- [快速开始（本地开发）](#-快速开始本地开发)
+- [生产部署（Docker Compose）](#-生产部署docker-compose)
+- [备份与恢复](#-备份与恢复)
 - [爬虫部署流程](#-爬虫部署流程)
 - [测试](#-测试)
 - [文档导航](#-文档导航)
 - [项目结构](#-项目结构)
-- [路线图](#-路线图)
 
 ## ✨ 特性
 
-- **认证与权限**：JWT + RBAC，用户 / 角色 / 团队
-- **项目管理**：项目 CRUD、版本、代码文件上传与在线编辑
-- **爬虫管理**：爬虫 CRUD、代码文件树/编辑、运行与停止
-- **代码来源**：Git 仓库克隆（保留完整仓库）/ ZIP·TAR 上传 / 空模板
+- **认证**：JWT 登录；用户管理；登录日志。权限目前只区分"管理员 / 普通用户"（团队与细粒度 RBAC 见 V3 计划）
+- **项目与爬虫**：项目 / 爬虫 CRUD，爬虫代码文件树与在线编辑，运行与停止
+- **代码来源**：Git 仓库克隆 / ZIP·TAR 上传（上限 100 MB）
 - **Git 工作流**：提交 / 推送 / 拉取 / 切换分支，凭据单次注入不落盘
-- **Git 凭据体系**：个人凭据（Fernet 加密存储、创建爬虫自动填充）+ 团队机器人凭据池
+- **Git 凭据**：个人凭据（加密存储、创建爬虫时自动填充）+ 管理员维护的共享凭据
 - **定时调度**：cron / 间隔 / 一次性触发，并发守卫与触发幂等，启停 / 立即执行 / 运行预览
-- **四种执行模式**：本地进程 / SSH 远程 / Docker 直连 / Agent 节点，执行器可插拔
-- **任务全生命周期**：状态机、实时日志（WebSocket）、暂停 / 恢复 / 停止 / 重试 / 删除
-- **Server 实体**：真实服务器 × SSH/Docker/Agent 三种执行通道统一管理
-- **运行统计**：自动解析爬虫指标（pages / items / errors），回写爬虫运行记录
+- **四种执行模式**：本地进程（默认关闭）/ SSH 远程 / Docker 直连 / Agent 节点
+- **任务管控**：状态、日志、停止 / 重试 / 删除；本地执行器支持实时日志推送（WebSocket）与暂停 / 恢复
+- **服务器与节点**：真实服务器 × SSH / Docker / Agent 执行通道，支持批量部署 Agent
 - **仪表盘**：项目 / 爬虫 / 任务 / 节点概览
 
 ## 🏗️ 架构
 
 ```mermaid
 flowchart TB
-    UI["Web UI (Vue3)"] --> API[FastAPI 控制面]
+    UI["Web UI (Vue3 + nginx)"] --> API[FastAPI 控制面]
     API --> DB[(MySQL)]
-    API --> FS[uploads/ 代码与日志]
+    API --> FS[uploads 卷：代码与日志]
     SCH[APScheduler 调度器<br/>进程内] --> API
 
     subgraph 执行面
-        LOCAL[LocalExecutor<br/>本机子进程]
+        LOCAL[LocalExecutor<br/>本机子进程，默认关闭]
         SSH[SSH 节点<br/>SshExecutor]
         DOCKER[Docker 节点<br/>DockerExecutor]
         AGENT[Agent 节点<br/>crawlo_agent.py]
@@ -66,305 +66,165 @@ flowchart TB
     API -- 任务领取/回报 --> AGENT
 ```
 
-核心思想：**控制面只做编排，执行面负责真正运行**。四种执行方式实现同一套执行器契约
-（`execute_task / get_task_status / get_task_logs / stop_task`），业务层按任务
-`deploy_mode` 分发，新增执行方式无需改编排逻辑。定时调度器与手动运行共用同一条
-任务创建/分发链路（`task_service.create_and_run_task`）。
+控制面只做编排，执行面负责运行。四种执行方式实现同一套执行器契约，业务层按任务 `deploy_mode`
+分发；定时调度与手动运行共用同一条任务创建链路（`task_service.create_and_run_task`）。
+V3 的目标架构（服务器为唯一运行目标、Agent 为唯一执行通道）见 [V3 计划第 3 节](docs/v3-refactor-plan.md#3-目标架构)。
 
-## 🚀 快速开始
+## 🚀 快速开始（本地开发）
 
-> **🖥️ 在线演示**：http://117.72.16.51:3000/dashboard
-> 演示账号：`demo` / `demo123456`（普通用户角色，非管理员，可体验项目管理、爬虫运行与日志；数据随时可能重置）
-
-前置：Python 3.10+、Node.js 18+、本机或 Docker 版 MySQL 8.0+。
+前置：Python 3.12、Node.js 20.19+（推荐 22）、MySQL 8.0+（或用 `--local` 走 SQLite）。
 
 ```bash
 git clone git@github.com:crawl-coder/CrawloPilot.git
 cd CrawloPilot
-cp .env.example .env        # 按需修改数据库地址
-./start-dev.sh              # 初始化依赖与数据库，启动前后端
+./start-dev.sh              # 首次运行从 .env.example 生成 .env（自动填入随机密钥），迁移并启动前后端
+./start-dev.sh --local      # 同上，但首次生成的 .env 使用本机 SQLite，无需 MySQL
+./start-dev.sh --restart    # 重启
+./start-dev.sh --stop       # 停止
 ```
 
-启动后访问：
-
-- 前端界面：http://localhost:3000（默认账号 `admin / admin123`）
+- 前端：http://localhost:3000（账号 `admin`，口令见 `.env` 中的 `INITIAL_ADMIN_PASSWORD`）
 - API 文档：http://localhost:18000/docs
 - 健康检查：http://localhost:18000/health
 
-## 📦 详细部署
+脚本只停止自己启动（记录在 `logs/*.pid`）的进程；18000 / 3000 端口被其他进程占用时直接报错退出，
+不会按端口强杀。迁移或初始化失败也会直接退出并显示错误。
 
-### 1. 环境要求
-
-| 组件 | 要求 | 说明 |
-|------|------|------|
-| Python | 3.10+ | 后端运行环境 |
-| Node.js | 18+ | 前端构建与开发 |
-| MySQL | 8.0+ | 业务数据库（本机或 Docker 均可） |
-| Docker | 可选 | 仅「Docker 直连」执行模式与 Compose 部署需要 |
-
-### 2. 准备数据库
-
-**方式 A：本机 MySQL（推荐本地开发）**
-
-创建数据库与账号（以 `.env` 默认配置为例，请按需修改）：
-
-```sql
-CREATE DATABASE IF NOT EXISTS crawlo_pilot DEFAULT CHARACTER SET utf8mb4;
-CREATE USER IF NOT EXISTS 'crawlopilot'@'%' IDENTIFIED BY 'crawlopilot123';
-GRANT ALL PRIVILEGES ON crawlo_pilot.* TO 'crawlopilot'@'%';
-FLUSH PRIVILEGES;
-```
-
-**方式 B：Docker Compose 启动依赖**
+手动启动：
 
 ```bash
-docker-compose up -d mysql
+cd backend
+pip install -r requirements.txt
+python scripts/migrate.py                  # 迁移 + 初始化（幂等，可重复运行）
+uvicorn app.main:app --host 0.0.0.0 --port 18000 --reload --reload-dir app
+
+cd ../frontend
+npm ci
+npm run dev                                # vite 已代理 /api 与 /ws
 ```
 
-### 3. 配置环境变量
+## 📦 生产部署（Docker Compose）
+
+要求 Docker Compose v2.20+。
 
 ```bash
 cp .env.example .env
+# 编辑 .env，至少填写以下必填项（为空时 compose 会直接报错）：
+#   JWT_SECRET_KEY、CREDENTIAL_ENCRYPTION_KEY（两者不同，分别用下面的命令生成）
+#     python -c "import secrets; print(secrets.token_urlsafe(48))"
+#   MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、INITIAL_ADMIN_PASSWORD
+docker compose up -d --build
 ```
 
-关键配置项（项目根目录 `.env`，**不要提交到 Git**）：
+启动顺序：`mysql`（健康）→ `migrate`（一次性迁移与初始化，成功后退出）→ `api-server`（健康）→ `frontend`。
+浏览器打开 http://<主机>:8080（端口可用 `FRONTEND_PORT` 修改），用 `admin` 与 `INITIAL_ADMIN_PASSWORD` 登录。
 
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `MYSQL_HOST` / `MYSQL_PORT` | `127.0.0.1` / `3306` | MySQL 地址 |
-| `MYSQL_USER` / `MYSQL_PASSWORD` | `crawlopilot` / `crawlopilot123` | MySQL 账号 |
-| `MYSQL_DATABASE` | `crawlopilot` | 业务库名 |
-| `SECRET_KEY` | 示例值 | 全局 fallback 密钥，**生产必须更换**（`openssl rand -hex 32`） |
-| `JWT_SECRET_KEY` | 空（回退 `SECRET_KEY`） | JWT 签名专用密钥，**生产必须独立设置** |
-| `CREDENTIAL_ENCRYPTION_KEY` | 空（回退 `SECRET_KEY`） | Git/SSH 凭据对称加密专用密钥，**生产必须独立设置且长期固定** |
-| `ALLOW_OPEN_REGISTER` | `false` | 开放注册开关；`false` 时注册仅 admin 可用（内部平台建议保持关闭） |
-| `CRAWLOPILOT_ENV_FILE` | 空 | 显式指定 .env 路径（默认自动探测：仓库根 → CWD） |
-| `DEBUG` | `true` | 开发模式；生产改为 `false` |
-| `API_PREFIX` | `/api/v1` | API 前缀 |
-| `DOCKER_HOST` | `unix:///var/run/docker.sock` | 控制面默认 Docker 连接 |
-| `UPLOAD_DIR` | `uploads`（相对 backend 工作目录） | 代码/上传/任务日志根目录，**生产必须改为绝对路径** |
-| `TASK_LOG_RETENTION_DAYS` | `30` | 任务日志保留天数，`0` 表示不清理 |
-| `TASK_RETENTION_DAYS` | `90` | 终态任务记录保留天数，`0` 表示不清理 |
-| `DOCKER_IMAGE_KEEP` | `5` | 每个项目保留的 Docker 任务镜像数，`0` 表示不清理 |
-| `ALERT_WEBHOOK_URL` | 空 | 任务失败/超时告警 Webhook（钉钉/企微/飞书/Slack 自定义机器人，POST JSON） |
+要点：
 
-> 注意：`CREDENTIAL_ENCRYPTION_KEY` 用于 Git 凭据的对称加密，一旦启用后**不可变更**，更换会导致历史密文无法解密。建议首次部署时使用 `openssl rand -hex 32` 生成并固定。
+- **MySQL / Redis 不映射宿主机端口**，只在 compose 内部网络可达；
+- **源码不挂载进容器**，升级时 `git pull && docker compose up -d --build`；`migrate` 每次启动都会幂等执行；
+- **uploads 为命名卷**（容器内 `/data/uploads`），存放爬虫代码与任务日志；
+- **后端以非 root 用户运行**，健康检查不依赖 curl；
+- **nginx**：上传上限 120 MB，`/ws/` 已配置 WebSocket 升级，`/api/` 关闭缓冲并放宽超时（Agent 长轮询）；
+  HTTPS 配置示例见 `frontend/nginx.conf` 文末；
+- **Redis 可选**：只有 Crawlo 分布式模式需要。在 `.env` 设置 `REDIS_PASSWORD` 与
+  `REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/0` 后执行 `docker compose --profile distributed up -d`；
+- **本地执行器默认关闭**（`LOCAL_EXECUTOR_ENABLED=false`）：它在控制面主机上直接运行用户代码，只建议单机自用时开启。
 
-### 4. 一键启动（推荐）
+> **迁移说明（P0）**：alembic 目前有两个 head，空库执行 `alembic upgrade head` 会失败。
+> `backend/scripts/migrate.py` 的做法是：空库 `create_all` + `alembic stamp heads`，已有库 `alembic upgrade heads`，
+> 然后幂等运行 `init_db.py`。V3 P1 会重建迁移基线。
+
+完整说明见 [docs/designs/production-deployment.md](docs/designs/production-deployment.md)。
+
+### 关键配置
+
+| 变量 | 说明 |
+|------|------|
+| `JWT_SECRET_KEY` | 登录令牌签名密钥，**必须设置**；更换后所有用户需重新登录 |
+| `CREDENTIAL_ENCRYPTION_KEY` | Git / SSH 凭据加密密钥，**必须设置且长期固定**。**密钥丢失 = 凭据不可恢复** |
+| `INITIAL_ADMIN_PASSWORD` | 首次初始化时 admin 的口令，**必须设置** |
+| `MYSQL_PASSWORD` / `MYSQL_ROOT_PASSWORD` | 数据库口令，**必须设置** |
+| `MYSQL_DATABASE` | 库名，默认 `crawlopilot` |
+| `DEBUG` | 生产必须为 `false`；`true` 会让密钥等启动校验退化为只打 WARNING |
+| `ALLOW_OPEN_REGISTER` | 开放注册，默认 `false`（只有管理员能建账号）；登录页按此显示注册入口 |
+| `LOCAL_EXECUTOR_ENABLED` | 本地执行器开关，默认 `false` |
+| `DEFAULT_TASK_TIMEOUT_SECONDS` | 任务默认超时（秒） |
+| `UPLOAD_DIR` | 代码 / 日志根目录；compose 中固定为 `/data/uploads` |
+| `TASK_LOG_RETENTION_DAYS` / `TASK_RETENTION_DAYS` | 任务日志 / 任务记录保留天数 |
+| `REDIS_URL` | 可选，Crawlo 分布式模式使用 |
+| `ALERT_WEBHOOK_URL` | 可选，任务失败 / 超时告警 Webhook |
+
+## 💾 备份与恢复
 
 ```bash
-./start-dev.sh            # 启动前后端（默认读取 .env）
-./start-dev.sh --restart  # 重启
-./start-dev.sh --stop     # 停止
+BACKUP_MODE=compose ./scripts/backup_database.sh   # compose 部署
+./scripts/backup_database.sh                       # 本机 MySQL（DB_HOST / DB_USER / DB_PASS）
 ```
 
-脚本自动完成：创建 `.env`（如缺失）→ 安装后端依赖 → 数据库迁移与初始化
-（`alembic upgrade head` + `init_db.py`）→ 清理 18000 / 3000 端口旧进程 →
-启动后端（uvicorn 热重载）→ 启动前端。
+每次备份生成三份文件：数据库 `*.sql.gz`、uploads `*_uploads.tar.gz`、凭据加密密钥指纹
+`*_key_fingerprint.txt`（SHA-256 前 8 位，不含密钥本身）。
 
-日志位置：`logs/backend.log`、`logs/frontend.log`。
+> **密钥丢失 = 凭据不可恢复。** 库里的 Git / SSH 凭据用 `CREDENTIAL_ENCRYPTION_KEY` 加密，
+> 只恢复数据库而没有同一把密钥，全部凭据都解不开。请把密钥与备份**分开**妥善保存，
+> 恢复时用指纹核对手上的密钥是否就是备份时那一把。
 
-### 5. 手动启动（不依赖脚本）
-
-```bash
-# 后端
-conda activate crawlo_pilot
-cd backend
-pip install -r requirements.txt
-python init_db.py                         # 初始化表结构与默认账号（首次）
-uvicorn app.main:app --host 0.0.0.0 --port 18000
-
-# 前端（另开终端）
-cd ../frontend
-npm install
-npm run dev
-```
-
-> 开发模式下 uvicorn 会热重载 `app/` 下的代码；爬虫代码目录 `uploads/` 已排除在
-> 重载监控之外（`--reload-exclude <绝对路径>/uploads`），避免编辑爬虫代码导致后端重启、
-> 杀掉运行中任务的监控线程。
-
-### 6. Docker Compose 全栈部署
-
-```bash
-docker-compose up -d
-```
-
-Compose 包含 V1 必需服务：`api-server`（FastAPI）、`frontend`（Nginx 端口 8080）、
-`mysql:8.0`，服务间通过内部网络互连，带健康检查与自动重启。
-
-### 7. 验证部署
-
-1. `curl http://localhost:18000/health` 返回正常；
-2. 浏览器打开 http://localhost:3000，用 `admin / admin123` 登录；
-3. 左侧「项目管理」创建一个项目 →「爬虫管理」创建爬虫 → 上传代码 → 运行，确认有任务记录与日志。
-
-### 8. 生产环境的存储规划
-
-默认所有运行时数据（爬虫代码、上传包、任务日志）都存放在 `UPLOAD_DIR`（默认
-`backend/uploads/`）下，目录结构为：
-
-```text
-{UPLOAD_DIR}/
-├── project_{id}/            # 每个项目一个目录
-│   └── spider_{id}/         # 每个爬虫的代码（Git 来源含完整 .git）
-└── _task_logs/              # 所有任务的日志 task_{id}.log
-```
-
-生产建议：
-
-- **`UPLOAD_DIR` 配置为独立数据盘绝对路径**（如 `/data/crawlopilot/uploads`），
-  不要放在应用代码目录里，避免部署更新/镜像重建时数据丢失；
-- **多实例控制面**需把 `UPLOAD_DIR` 指向共享存储（NFS / EFS / 云盘），保证代码与日志一致；
-- **日志治理**：`TASK_LOG_RETENTION_DAYS` 默认保留 30 天，后台每天自动清理过期日志；
-- **备份**：Git 来源的代码可随时重新克隆重建；本地上传的 ZIP 是唯一代码来源，
-  建议对 `UPLOAD_DIR` 做定期备份。
-
-爬虫代码通常只有几百 KB ~ 几 MB，万级爬虫占用也在几十 GB 量级；真正需要治理的是
-任务日志，保留策略 + 定期清理即可。
-
-### 9. 常见问题
-
-- **端口被占**：18000 / 3000 被旧进程占用时，先 `./start-dev.sh --stop` 或
-  `lsof -ti:18000 -ti:3000 | xargs kill -9` 再启动。
-- **数据库连接失败**：确认 MySQL 用户对 `crawlo_pilot` 库有权限，且 `.env` 指向的地址可达。
-- **环境变量干扰**：若 shell 中导出了 `MYSQL_HOST` 等旧变量，请先 `unset`
-  （平台只读取项目根目录 `.env`，但避免歧义）。
-- **SQL 日志过多**：`DEBUG=true` 时默认关闭 SQL echo；排查需要时设 `SQL_ECHO=true`。
+恢复数据库用 `scripts/restore_database.sh`；uploads 用 `tar xzf <备份>_uploads.tar.gz -C <UPLOAD_DIR>` 恢复。
 
 ## 🔁 爬虫部署流程
 
-### 1. 总体流程
-
 ```mermaid
 flowchart LR
-    A[创建项目] --> B[创建爬虫<br/>crawlo 框架]
-    B --> C["代码来源：Git 克隆 / 上传 / 空模板<br/>uploads/project_{id}/spider_{id}/"]
+    A[创建项目] --> B[创建爬虫]
+    B --> C["代码来源：Git 克隆 / 压缩包上传<br/>uploads/project_{id}/spider_{id}/"]
     C --> D{触发方式}
     D -->|手动运行| R[创建任务]
-    D -->|定时调度<br/>cron/interval/once| R
+    D -->|定时调度| R
     R --> E{节点类型}
-    E -->|无节点| L[本地进程<br/>LocalExecutor]
-    E -->|ssh 节点| S[SSH 上传 + 远程运行<br/>SshExecutor]
-    E -->|docker 节点| K[构建镜像 + 容器运行<br/>DockerExecutor]
-    E -->|agent 节点| G[Agent 领取任务并执行<br/>AgentTaskService]
-    L --> F[状态 / 实时日志 / 指标 / 停止 / 重试]
-    S --> F
-    K --> F
-    G --> F
+    E -->|无节点| L[本地进程（需开启）]
+    E -->|ssh| S[SSH 上传 + 远程运行]
+    E -->|docker| K[构建镜像 + 容器运行]
+    E -->|agent| G[Agent 领取任务并执行]
 ```
 
-### 2. 代码从哪来（代码即配置）
+- **代码**：一个爬虫对应一个 Crawlo 项目目录（根目录有 `crawlo.cfg`），存放在 `uploads/project_{id}/spider_{id}/`。
+  最小示例与打包上传步骤见 [examples/README.md](examples/README.md)。
+- **启动命令**：入口文件留空（推荐）时执行 `crawlo run <爬虫名>`；填写入口文件时执行 `python <入口文件>`。
+- **依赖**：代码目录下的 `requirements.txt` 会在运行前安装。
+- **超时**：爬虫表单中的"超时时间"作为任务超时。
+- **日志**：统一落盘 `uploads/_task_logs/task_{id}.log`。实时推送目前只有本地执行器支持；
+  SSH / Docker / Agent 任务在详情页通过轮询刷新日志。
+- **Git 凭据**：只在单次命令执行时注入，不写回 `.git/config`。
 
-- 三种来源：**Git 仓库克隆**（完整仓库，支持后续提交/推送）、**ZIP/TAR 上传**、**空模板**；
-  创建后均可通过「文件管理 / 在线编辑器」继续修改。
-- 代码统一存放在 `backend/uploads/project_{id}/spider_{id}/`。
-- 项目遵循固定目录规范：`crawlo.cfg`（指定 settings 模块）+ 入口文件 + `spiders/`（爬虫包）。
-- 运行、SSH 上传、Docker 镜像构建、Agent 代码包下载都从该目录取代码。
-
-### 3. Git 工作流与凭据
-
-- Git 来源的爬虫保留完整 `.git`，详情页可直接提交、推送、拉取、切换分支；
-- 认证凭据仅在单次命令执行时注入（密码拼 URL / SSH 私钥临时文件），**不写回 `.git/config`**；
-- 凭据两级管理：**个人凭据**（个人中心配置，Fernet 加密，创建爬虫自动填充）与
-  **团队机器人凭据池**（管理员维护，爬虫按 ID 引用，轮换一处生效）。
-
-### 4. 四种执行模式对比
-
-| 模式 | 执行器 | 适用场景 | 特点 |
-|------|--------|----------|------|
-| 本地 | `LocalExecutor` | 单机开发 / 验收 | 子进程运行，零外部依赖，可暂停/恢复 |
-| SSH | `SshExecutor` | 已有云服务器 | 控制面 SSH 上传代码后 `nohup` 运行，按 PID 轮询存活 |
-| Docker | `DockerExecutor` | 有 Docker 的服务器 | 直连节点 Docker API，构建任务镜像后运行容器 |
-| Agent | `AgentTaskService` | NAT 之后 / 横向扩展 | 节点 agent 反向连接控制面领取任务，无需入站端口 |
-
-> 📘 各模式的接入步骤、验证方法与排错表见 **[执行模式使用指南](docs/guides/execution-modes.md)**。
-
-### 5. 定时调度
-
-- 在爬虫创建/编辑表单中配置，支持 **cron / 固定间隔 / 一次性**三种触发；
-- 进程内 APScheduler 驱动，`schedule` 表持久化，重启自动恢复并做错跑检测；
-- 并发守卫（同调度最大并发数）+ 触发幂等（唯一索引兜底），一次触发最多一个任务；
-- 支持启停（保留配置）、立即执行、下次运行预览与运行历史。
-
-详细设计见 [docs/designs/scheduling.md](docs/designs/scheduling.md)。
-
-### 6. 节点与真实服务器的关系
-
-- **Server（真实服务器）**：物理/云主机，如 `192.0.2.10:22`，先添加并登记。
-- **节点（Node）**：服务器上的一种**执行通道**，一台服务器可以挂多个节点：
-  - `ssh` 节点：控制面持有 SSH 凭据，直接远程执行；
-  - `docker` 节点：暴露 Docker API（`tcp://host:2375`）后直连；
-  - `agent` 节点：在服务器上运行 `agent/crawlo_agent.py`，反向注册并领取任务。
-- 节点需要先「测试连接」再「激活」，状态为 `online` 才能被任务选择。
-- 节点多时可用「批量部署 Agent」一键下发：复用各服务器的 SSH 通道自动
-  上传 agent 脚本并以 systemd 托管（开机自启 + 崩溃自动重启），逐台报告结果。
-
-详细设计见 [docs/modules/05-nodes.md](docs/modules/05-nodes.md) 与
-[docs/designs/server-management.md](docs/designs/server-management.md)。
-
-### 7. 依赖与 Dockerfile 处理
-
-- **requirements.txt**：四种模式运行前都会检测代码目录下的 `requirements.txt`，
-  存在则自动安装，避免运行到一半缺库。
-- **项目 Dockerfile（仅 Docker 模式）**：构建策略为「项目 Dockerfile 优先，缺失回退内置模板」：
-  - 代码目录存在 `Dockerfile` → 以项目 Dockerfile 构建镜像（`FROM/COPY/CMD` 全由项目决定），
-    构建失败自动回退；
-  - 没有 Dockerfile → 内置模板（`FROM crawlopilot/base:1.7.3` + COPY 代码 + 装 requirements）；
-  - 镜像按 `crawlo-project-{project_id}-{内容摘要}` 缓存，代码不变则秒级复用。
-- **启动命令**：配置了 `entry_file` 就精确执行 `python <entry_file>`；
-  否则尊重镜像 `ENTRYPOINT/CMD`；内置模板默认 `python run.py`。
-
-### 8. 任务执行与可观测性
-
-- 状态机：`pending → running → success / failed / timeout / cancelled`（本地模式含 `paused`）。
-- 日志：执行器统一落盘 `uploads/_task_logs/task_{id}.log`，容器/Agent 清理后仍可查询；
-  执行详情页通过 WebSocket 实时推送日志与状态。
-- 指标：自动从日志解析 `pages / items / errors`（兼容 crawlo 1.6/1.7 统计格式），
-  任务结束后回写爬虫运行记录。
-- 控制：运行中可停止 / 重试，全部按 `deploy_mode` 分发到对应执行器。
-
-执行细节见 [docs/modules/04-execution.md](docs/modules/04-execution.md)。
+各执行模式的接入步骤见 [执行模式使用指南](docs/guides/execution-modes.md)；调度设计见
+[docs/designs/scheduling.md](docs/designs/scheduling.md)；节点与服务器见
+[docs/modules/05-nodes.md](docs/modules/05-nodes.md)。
 
 ## ✅ 测试
 
 ```bash
-# 部署流程验收（18 项）
-python tests/test_deployment_flow.py
+# 后端进程内测试（SQLite + TestClient，不需要外部服务）
+cd backend && python -m pytest -q
 
-# 前后端全流程联调（41 项，覆盖 13 个页面接口）
-python tests/full_flow_test.py
-
-# 定时调度端到端（35 项，含真实触发，约 4 分钟）
-python tests/schedule_test.py
-
-# Git 凭据体系端到端（34 项）
-python tests/git_credentials_test.py
-
-# Agent 模式端到端（26 项，真实拉起 agent 子进程，约 2 分钟）
-python tests/agent_flow_test.py
+# 前端构建
+cd frontend && npm ci && npm run build
 ```
 
-完整测试说明见 [docs/modules/08-testing.md](docs/modules/08-testing.md)。
+`tests/` 下另有需要运行中实例的端到端脚本（`full_flow_test.py`、`git_credentials_test.py`、
+`agent_flow_test.py` 等），说明见 [docs/modules/08-testing.md](docs/modules/08-testing.md)。
 
 ## 📚 文档导航
 
-README 覆盖部署与使用主线；设计、实现与运维细节在 `docs/` 中按模块展开：
-
 | 文档 | 说明 |
 |------|------|
-| [文档索引](docs/README.md) | 全部文档入口与推荐阅读顺序 |
-| [变更记录](CHANGELOG.md) | 版本变更记录（Keep a Changelog） |
-| [设计哲学](docs/design-philosophy.md) | 为什么这样设计、核心决策 |
-| [产品设计](docs/product-design.md) | 产品定位、功能模块、技术方案 |
-| [部署执行](docs/modules/04-execution.md) | 四种执行器流程、Docker 构建策略、指标解析 |
-| [节点管理](docs/modules/05-nodes.md) | 真实服务器 × SSH/Docker/Agent 通道设计 |
-| [Server 管理设计](docs/designs/server-management.md) | 真实服务器实体管理方案 |
-| [任务管理](docs/modules/06-tasks.md) | 任务状态机、实时日志、定时调度 |
-| [定时调度设计](docs/designs/scheduling.md) | 方案 A：模型 / 引擎 / 幂等 / 生命周期同步 |
-| [爬虫管理](docs/modules/03-spiders.md) | 代码目录规范、文件管理、运行控制 |
-| [测试](docs/modules/08-testing.md) | 部署流程验收与自动化测试 |
+| [V3 重构计划](docs/v3-refactor-plan.md) | **现状评估、已知问题与分阶段计划（以此为准）** |
+| [文档索引](docs/README.md) | 全部文档入口 |
+| [变更记录](CHANGELOG.md) | 版本变更记录 |
+| [生产部署](docs/designs/production-deployment.md) | compose 部署、迁移、备份 |
+| [执行模式使用指南](docs/guides/execution-modes.md) | 四种执行模式的接入与排错 |
+| [模块文档](docs/modules/README.md) | 各模块实现说明（状态标注以 V3 计划为准） |
 | [Agent 使用说明](agent/README.md) | 节点 Agent 部署手册 |
+| [示例项目](examples/README.md) | 最小 Crawlo 1.8 项目与打包上传 |
 
 ## 📁 项目结构
 
@@ -372,31 +232,21 @@ README 覆盖部署与使用主线；设计、实现与运维细节在 `docs/` �
 CrawloPilot/
 ├── backend/            # FastAPI 后端（API / 服务 / 模型 / 执行器）
 │   ├── app/
-│   │   ├── api/v1/     # 路由：认证/项目/爬虫/调度/执行/节点/服务器/凭据/Agent
-│   │   ├── services/   # 业务与执行器（local/ssh/docker/agent/scheduler/git）
-│   │   └── models/     # SQLAlchemy 模型
-│   └── uploads/        # 爬虫代码与任务日志（运行时数据，不入库）
-├── frontend/           # Vue3 前端
+│   ├── alembic/        # 数据库迁移
+│   └── scripts/        # migrate.py（迁移 + 初始化）、维护脚本
+├── frontend/           # Vue3 前端（nginx.conf 为部署用配置）
 ├── agent/              # 节点 Agent 程序（纯标准库）
-├── spider-runner/      # 兜底 Docker 基础镜像构建目录（非主链路，主链路由本地 wheel 构建）
-├── docker/             # Docker 配置（mysql 初始化等）
-├── docs/               # 设计哲学 / 产品设计 / 模块文档
-├── examples/           # 示例爬虫（ofweek_standalone）
-├── tests/              # 端到端与单元测试
+├── docker/             # 数据库索引优化 SQL 等
+├── scripts/            # 备份 / 恢复脚本
+├── docs/               # V3 计划、设计与模块文档
+├── examples/           # 最小示例爬虫（hello_crawlo）
+├── tests/              # 端到端脚本（需运行中实例）
 └── docker-compose.yml
 ```
 
-## 🗺️ 路线图
-
-**V1（已完成）**：项目 / 爬虫 / 四种执行模式 / 任务与日志 / Server 实体 / 定时调度 / Git 工作流与凭据体系
-
-**V2（已完成）**：任务状态对账 / 僵尸任务治理 / 密钥体检 / Agent 并发扩展 / Agent venv 缓存与代码分发优化 / 版本握手 / 爬虫级并发守卫 / 调度软删除 / 告警规则引擎（6 类规则 + 多通道通知 + 前端页面）/ Redis 基础设施 / TaskStateStore / CrawloDistributedAdapter（三种分布模式）/ 多机联合深爬 / 调度器多实例 DB 选主锁
-
-详见 [docs/v2-development-plan.md](docs/v2-development-plan.md)。
-
 ## 🤝 贡献
 
-欢迎提交 Issue 和 Pull Request。开发前请先阅读 [docs/](docs/README.md) 下的设计哲学与模块文档。
+欢迎提交 Issue 和 Pull Request。开发前请先阅读 [V3 重构计划](docs/v3-refactor-plan.md)。
 
 ## 📄 License
 

@@ -4,7 +4,7 @@ import pymysql
 conn = pymysql.connect(
     host='127.0.0.1', port=3306,
     user='crawlo', password='<mysql-password>',
-    database='crawlo_pilot'
+    database='crawlopilot'
 )
 cur = conn.cursor()
 

@@ -1,188 +1,164 @@
 #!/bin/bash
 #===============================================================================
-# CrawloPilot 数据库备份脚本
-# Phase 7: 灾备方案
+# CrawloPilot 备份脚本：数据库 + uploads（爬虫代码与任务日志）+ 凭据加密密钥指纹
+#
+# 用法：
+#   # docker compose 部署（MySQL 不映射宿主机端口，通过容器执行）
+#   BACKUP_MODE=compose ./scripts/backup_database.sh
+#   # 本机 / 外部 MySQL
+#   DB_HOST=127.0.0.1 DB_USER=crawlopilot DB_PASS=... ./scripts/backup_database.sh
+#
+# 重要：库里的 Git / SSH 凭据用 CREDENTIAL_ENCRYPTION_KEY 加密。
+#   密钥丢失 = 凭据不可恢复；只恢复数据库而没有同一把密钥，全部凭据都解不开。
+#   本脚本不会把密钥（或含密钥的 .env）放进备份目录，只记录密钥的 SHA-256 指纹（前 8 位），
+#   恢复时用它核对手上的密钥是否就是备份时那一把。密钥请另行妥善保存。
 #===============================================================================
 
-set -e  # 遇到错误立即退出
+set -euo pipefail
+
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # 配置
-BACKUP_DIR="${BACKUP_DIR:-./backups}"
+BACKUP_MODE="${BACKUP_MODE:-host}"            # host | compose
+BACKUP_DIR="${BACKUP_DIR:-$PROJECT_ROOT/backups}"
+ENV_FILE="${ENV_FILE:-$PROJECT_ROOT/.env}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-DB_NAME="${DB_NAME:-crawlo_pilot}"
-DB_USER="${DB_USER:-root}"
+DB_NAME="${DB_NAME:-crawlopilot}"
+DB_USER="${DB_USER:-crawlopilot}"
 DB_PASS="${DB_PASS:-}"
-DB_HOST="${DB_HOST:-localhost}"
+DB_HOST="${DB_HOST:-127.0.0.1}"
 DB_PORT="${DB_PORT:-3306}"
+# host 模式下的 uploads 目录（与后端 UPLOAD_DIR 一致；默认是 backend 工作目录下的 uploads）
+UPLOAD_DIR="${UPLOAD_DIR:-$PROJECT_ROOT/backend/uploads}"
+RETENTION_DAYS="${RETENTION_DAYS:-30}"
 
-# 备份文件名
-BACKUP_FILE="$BACKUP_DIR/${DB_NAME}_${TIMESTAMP}.sql.gz"
-CONFIG_BACKUP_FILE="$BACKUP_DIR/${DB_NAME}_config_${TIMESTAMP}.tar.gz"
+PREFIX="$BACKUP_DIR/${DB_NAME}_${TIMESTAMP}"
+BACKUP_FILE="${PREFIX}.sql.gz"
+UPLOADS_FILE="${PREFIX}_uploads.tar.gz"
+FINGERPRINT_FILE="${PREFIX}_key_fingerprint.txt"
 
-# 颜色输出
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-log_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
+log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
+log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
+
+compose() {
+    (cd "$PROJECT_ROOT" && docker compose "$@")
 }
 
-log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
-}
-
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-# 检查依赖
 check_dependencies() {
-    log_info "检查依赖..."
-    
-    if ! command -v mysqldump &> /dev/null; then
-        log_error "mysqldump 未安装"
-        exit 1
+    log_info "检查依赖（模式: ${BACKUP_MODE}）..."
+    command -v gzip >/dev/null || { log_error "gzip 未安装"; exit 1; }
+    if [ "$BACKUP_MODE" = "compose" ]; then
+        command -v docker >/dev/null || { log_error "docker 未安装"; exit 1; }
+    else
+        command -v mysqldump >/dev/null || { log_error "mysqldump 未安装"; exit 1; }
     fi
-    
-    if ! command -v gzip &> /dev/null; then
-        log_error "gzip 未安装"
-        exit 1
-    fi
-    
-    log_info "依赖检查完成"
 }
 
-# 创建备份目录
-create_backup_dir() {
-    log_info "创建备份目录..."
-    mkdir -p "$BACKUP_DIR"
-    log_info "备份目录: $BACKUP_DIR"
-}
-
-# 备份数据库
 backup_database() {
-    log_info "开始备份数据库..."
-    
-    if [ -n "$DB_PASS" ]; then
-        export MYSQL_PWD="$DB_PASS"
-        mysqldump -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" | gzip > "$BACKUP_FILE"
+    log_info "备份数据库 $DB_NAME ..."
+    if [ "$BACKUP_MODE" = "compose" ]; then
+        # 在 mysql 容器内用 root 导出；口令取容器自身的环境变量，不经过宿主机命令行
+        compose exec -T mysql sh -c \
+            'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysqldump -uroot --single-transaction --routines --triggers "$MYSQL_DATABASE"' \
+            | gzip > "$BACKUP_FILE"
     else
-        mysqldump -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" | gzip > "$BACKUP_FILE"
+        MYSQL_PWD="$DB_PASS" mysqldump -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" \
+            --single-transaction --routines --triggers "$DB_NAME" | gzip > "$BACKUP_FILE"
     fi
-    
-    if [ -f "$BACKUP_FILE" ]; then
-        SIZE=$(du -h "$BACKUP_FILE" | cut -f1)
-        log_info "数据库备份完成: $BACKUP_FILE (大小: $SIZE)"
-    else
-        log_error "数据库备份失败"
-        exit 1
-    fi
+    gzip -t "$BACKUP_FILE" || { log_error "数据库备份文件损坏"; exit 1; }
+    log_info "数据库备份完成: $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
 }
 
-# 备份配置文件
-backup_config() {
-    log_info "备份配置文件..."
-    
-    # 备份 .env 文件
-    if [ -f "../.env" ]; then
-        cp ../.env "$BACKUP_DIR/.env.$TIMESTAMP"
-        log_info "配置文件已备份"
+backup_uploads() {
+    log_info "备份 uploads（爬虫代码与任务日志）..."
+    if [ "$BACKUP_MODE" = "compose" ]; then
+        compose exec -T api-server tar czf - -C /data/uploads . > "$UPLOADS_FILE"
     else
-        log_warn ".env 文件不存在，跳过"
-    fi
-    
-    # 备份 docker-compose.yml
-    if [ -f "../docker-compose.yml" ]; then
-        cp ../docker-compose.yml "$BACKUP_DIR/docker-compose.yml.$TIMESTAMP"
-        log_info "Docker 配置已备份"
-    fi
-}
-
-# 清理旧备份
-cleanup_old_backups() {
-    log_info "清理超过 30 天的备份..."
-    find "$BACKUP_DIR" -name "*.sql.gz" -mtime +30 -delete
-    find "$BACKUP_DIR" -name "*.tar.gz" -mtime +30 -delete
-    log_info "旧备份清理完成"
-}
-
-# 验证备份
-verify_backup() {
-    log_info "验证备份文件..."
-    
-    if [ -f "$BACKUP_FILE" ]; then
-        # 检查 gzip 文件是否有效
-        if gzip -t "$BACKUP_FILE" 2>/dev/null; then
-            log_info "备份文件验证通过"
-            return 0
-        else
-            log_error "备份文件损坏"
-            return 1
+        if [ ! -d "$UPLOAD_DIR" ]; then
+            log_warn "uploads 目录不存在，跳过: $UPLOAD_DIR"
+            return
         fi
-    else
-        log_error "备份文件不存在"
-        return 1
+        tar czf "$UPLOADS_FILE" -C "$UPLOAD_DIR" .
     fi
+    gzip -t "$UPLOADS_FILE" || { log_error "uploads 备份文件损坏"; exit 1; }
+    log_info "uploads 备份完成: $UPLOADS_FILE ($(du -h "$UPLOADS_FILE" | cut -f1))"
 }
 
-# 上传到远程存储（可选）
+# 读取凭据加密密钥：优先环境变量，其次 .env；与后端一致，未设置时回退 SECRET_KEY
+read_env_value() {
+    local key=$1
+    [ -f "$ENV_FILE" ] || return 0
+    grep -E "^${key}=" "$ENV_FILE" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+record_key_fingerprint() {
+    local key="${CREDENTIAL_ENCRYPTION_KEY:-}"
+    [ -n "$key" ] || key="$(read_env_value CREDENTIAL_ENCRYPTION_KEY)"
+    [ -n "$key" ] || key="${SECRET_KEY:-$(read_env_value SECRET_KEY)}"
+    if [ -z "$key" ]; then
+        log_warn "未找到 CREDENTIAL_ENCRYPTION_KEY（环境变量或 ${ENV_FILE}），无法记录密钥指纹"
+        return
+    fi
+    local digest
+    if command -v sha256sum >/dev/null; then
+        digest=$(printf '%s' "$key" | sha256sum | cut -c1-8)
+    else
+        digest=$(printf '%s' "$key" | shasum -a 256 | cut -c1-8)
+    fi
+    {
+        echo "backup: $(basename "$BACKUP_FILE")"
+        echo "created_at: $(date '+%Y-%m-%d %H:%M:%S')"
+        echo "credential_key_sha256_prefix: $digest"
+        echo "说明：恢复时用同一命令计算手上密钥的指纹，一致才能解密库中的凭据。"
+        echo "  printf '%s' \"\$CREDENTIAL_ENCRYPTION_KEY\" | shasum -a 256 | cut -c1-8"
+    } > "$FINGERPRINT_FILE"
+    log_info "凭据加密密钥指纹（SHA-256 前 8 位）: $digest  → $FINGERPRINT_FILE"
+    log_warn "密钥本身未备份。密钥丢失 = 凭据不可恢复，请另行妥善保存。"
+}
+
+cleanup_old_backups() {
+    log_info "清理超过 ${RETENTION_DAYS} 天的备份..."
+    find "$BACKUP_DIR" -name "*.sql.gz" -mtime +"$RETENTION_DAYS" -delete
+    find "$BACKUP_DIR" -name "*_uploads.tar.gz" -mtime +"$RETENTION_DAYS" -delete
+    find "$BACKUP_DIR" -name "*_key_fingerprint.txt" -mtime +"$RETENTION_DAYS" -delete
+}
+
 upload_to_remote() {
-    if [ -n "$S3_BUCKET" ]; then
-        log_info "上传备份到 S3..."
-        if command -v aws &> /dev/null; then
-            aws s3 cp "$BACKUP_FILE" "s3://$S3_BUCKET/mysql/"
-            log_info "上传完成"
+    if [ -n "${S3_BUCKET:-}" ]; then
+        if command -v aws >/dev/null; then
+            log_info "上传备份到 S3..."
+            aws s3 cp "$BACKUP_FILE" "s3://$S3_BUCKET/crawlopilot/"
+            [ -f "$UPLOADS_FILE" ] && aws s3 cp "$UPLOADS_FILE" "s3://$S3_BUCKET/crawlopilot/"
+            [ -f "$FINGERPRINT_FILE" ] && aws s3 cp "$FINGERPRINT_FILE" "s3://$S3_BUCKET/crawlopilot/"
         else
             log_warn "AWS CLI 未安装，跳过上传"
         fi
     fi
 }
 
-# 显示备份统计
-show_backup_stats() {
-    log_info "备份统计..."
-    
-    # 备份文件数量
-    COUNT=$(find "$BACKUP_DIR" -name "*.sql.gz" | wc -l)
-    log_info "数据库备份文件数量: $COUNT"
-    
-    # 备份总大小
-    TOTAL_SIZE=$(du -sh "$BACKUP_DIR" | cut -f1)
-    log_info "备份目录总大小: $TOTAL_SIZE"
-}
-
-# 主函数
 main() {
     echo "========================================"
-    echo "  CrawloPilot 数据库备份"
+    echo "  CrawloPilot 备份"
     echo "========================================"
-    echo ""
-    
     log_info "开始时间: $(date '+%Y-%m-%d %H:%M:%S')"
-    echo ""
-    
+
     check_dependencies
-    create_backup_dir
+    mkdir -p "$BACKUP_DIR"
+    chmod 700 "$BACKUP_DIR" 2>/dev/null || true
     backup_database
-    backup_config
+    backup_uploads
+    record_key_fingerprint
     cleanup_old_backups
-    
-    if verify_backup; then
-        upload_to_remote
-        show_backup_stats
-        echo ""
-        log_info "备份完成！"
-        log_info "备份文件: $BACKUP_FILE"
-    else
-        log_error "备份验证失败"
-        exit 1
-    fi
-    
-    echo ""
+    upload_to_remote
+
+    log_info "备份完成，目录: $BACKUP_DIR"
     log_info "结束时间: $(date '+%Y-%m-%d %H:%M:%S')"
 }
 
-# 运行主函数
 main

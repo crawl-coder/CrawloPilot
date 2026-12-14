@@ -96,6 +96,7 @@
 import { ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { getProject } from '@/api/project'
 import { getSpiders, runSpider } from '@/api/spider'
 import { getSpiderStatusType as getStatusType, getSpiderStatusText as getStatusText, formatDateTime as formatDate } from '@/utils/common'
@@ -117,7 +118,7 @@ const loadProject = async () => {
   try {
     project.value = await getProject(projectId)
   } catch (error) {
-    ElMessage.error('加载项目信息失败')
+    notifyError(error, '加载项目信息失败')
   }
 }
 
@@ -128,7 +129,7 @@ const loadSpiders = async () => {
     // 后端返回 { total, items } 分页结构，el-table 需要纯数组
     spiders.value = Array.isArray(res) ? res : (res.items || [])
   } catch (error) {
-    ElMessage.error('加载爬虫列表失败')
+    notifyError(error, '加载爬虫列表失败')
   } finally {
     loading.value = false
   }
@@ -150,7 +151,7 @@ const handleRun = async (spider) => {
       router.push(`/tasks/${res.task_id}`)
     }
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '运行失败')
+    notifyError(error, '运行失败')
   }
 }
 </script>

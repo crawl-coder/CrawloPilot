@@ -207,29 +207,6 @@
             </el-upload>
           </el-form-item>
         </div>
-
-        <!-- 空爬虫 -->
-        <div v-show="spiderForm.code_source === 'empty'">
-          <el-alert
-            title="创建空爬虫"
-            type="success"
-            :closable="false"
-            show-icon
-          >
-            <template #default>
-              <div style="font-size: 13px">
-                系统将创建基础目录结构和模板文件。您可以在创建后通过代码编辑器编写爬虫逻辑。
-                <br/><br/>
-                <strong>自动生成的文件:</strong>
-                <ul style="margin: 5px 0; padding-left: 20px">
-                  <li>main.py - 爬虫入口文件</li>
-                  <li>config.json - 配置文件</li>
-                  <li>README.md - 说明文档</li>
-                </ul>
-              </div>
-            </template>
-          </el-alert>
-        </div>
       </div>
 
       <!-- 步骤3: 运行配置（编辑模式下与基本信息同屏显示） -->
@@ -242,7 +219,7 @@
         <el-form-item label="入口文件" prop="entry_file">
           <el-input
             v-model="spiderForm.entry_file"
-            placeholder="例如: run.py，留空则使用 crawlo run"
+            placeholder="留空 = 执行 crawlo run <爬虫名>（推荐）"
           />
         </el-form-item>
 
@@ -268,8 +245,8 @@
         >
           <template #default>
             <div style="font-size: 13px; line-height: 1.8">
-              填写入口文件 → 执行 <code>python {{ spiderForm.entry_file || 'run.py' }}</code><br/>
-              未填写入口文件 → 执行 <code>crawlo run {{ spiderForm.spider_name || spiderForm.name || 'spider_name' }}</code>
+              入口文件留空（推荐）→ 执行 <code>crawlo run {{ spiderForm.spider_name || spiderForm.name || 'spider_name' }}</code><br/>
+              填写入口文件 → 执行 <code>python {{ spiderForm.entry_file || '入口文件' }}</code>（仅用于自定义启动脚本）
             </div>
           </template>
         </el-alert>
@@ -331,12 +308,6 @@
           </span>
         </el-form-item>
 
-        <el-form-item label="重试次数">
-          <el-input-number v-model="spiderForm.retry_count" :min="0" :max="10" />
-          <span style="margin-left: 10px; color: var(--cp-text-secondary); font-size: 13px">
-            失败后自动重试
-          </span>
-        </el-form-item>
       </div>
 
     </el-form>
@@ -358,7 +329,8 @@
 import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { UploadFilled, Link, FolderAdd } from '@element-plus/icons-vue'
+import { notifyError } from '@/api/request'
+import { UploadFilled, Link } from '@element-plus/icons-vue'
 import { createSpider, updateSpider, cloneSpiderGit, uploadSpiderCode } from '@/api/spider'
 import { getProjects } from '@/api/project'
 import { getSchedules, createSchedule, disableSchedule } from '@/api/schedule'
@@ -404,7 +376,7 @@ const spiderForm = reactive({
   git_password: '',
   git_ssh_key: '',
   git_branch: 'main',
-  entry_file: 'run.py',
+  entry_file: '',
   spider_name: '',
   schedule_enabled: false,
   schedule_type: 'cron',
@@ -414,7 +386,6 @@ const spiderForm = reactive({
   schedule_args: '',
   schedule_env: '',
   timeout_seconds: 3600,
-  retry_count: 3,
   status: 'active'
 })
 
@@ -469,8 +440,8 @@ const spiderTypeOptions = [
 
 const codeSourceOptions = [
   { value: 'git', title: 'Git 仓库', desc: '克隆远程仓库代码', icon: Link },
-  { value: 'upload', title: '本地上传', desc: '上传 ZIP/TAR 代码包', icon: UploadFilled },
-  { value: 'empty', title: '空爬虫', desc: '生成基础模板文件', icon: FolderAdd }
+  { value: 'upload', title: '本地上传', desc: '上传 ZIP/TAR 代码包', icon: UploadFilled }
+  // "空爬虫 / 空模板"选项已隐藏：后端从未生成模板文件（V3 P0）
 ]
 
 // 运行名称自动跟随爬虫名称（仅创建模式；用户手动改过则不再跟随）
@@ -588,7 +559,7 @@ const initForm = () => {
       entry_file: row.entry_file,
       status: row.status,
       spider_name: row.spider_name || '',
-      code_source: row.git_url ? 'git' : 'empty',
+      code_source: row.git_url ? 'git' : 'upload',
       git_url: row.git_url || '',
       cred_source: 'manual',
       git_credential_id: row.git_credential_id || null,
@@ -598,7 +569,6 @@ const initForm = () => {
       git_ssh_key: '',
       git_branch: row.git_branch || 'main',
       timeout_seconds: row.config?.timeout_seconds ?? 3600,
-      retry_count: row.config?.retry_count ?? 3,
       schedule_enabled: false,
       schedule_type: 'cron',
       cron_expr: '0 * * * *',
@@ -624,7 +594,7 @@ const initForm = () => {
       git_password: '',
       git_ssh_key: '',
       git_branch: 'main',
-      entry_file: 'run.py',
+      entry_file: '',
       spider_name: '',
       schedule_enabled: false,
       schedule_type: 'cron',
@@ -634,7 +604,6 @@ const initForm = () => {
       schedule_args: '',
       schedule_env: '',
       timeout_seconds: 3600,
-      retry_count: 3,
       status: 'active'
     })
   }
@@ -770,8 +739,7 @@ const nextStep = async () => {
 // 组装运行配置（调度已迁移到独立 Schedule 表，不再写 spider.schedule_config）
 const buildConfigPayload = () => ({
   config: {
-    timeout_seconds: spiderForm.timeout_seconds,
-    retry_count: spiderForm.retry_count
+    timeout_seconds: spiderForm.timeout_seconds
   }
 })
 
@@ -837,7 +805,7 @@ const handleSubmit = async () => {
           await cloneSpiderGit(newSpider.id)
           ElMessage.success('Git 仓库克隆成功')
         } catch (error) {
-          ElMessage.error(error.response?.data?.detail || 'Git 仓库克隆失败')
+          notifyError(error, 'Git 仓库克隆失败')
         }
       } else if (spiderForm.code_source === 'upload' && uploadFile.value) {
         ElMessage.success('爬虫创建成功，开始上传代码...')
@@ -845,7 +813,7 @@ const handleSubmit = async () => {
           await uploadSpiderCode(newSpider.id, uploadFile.value)
           ElMessage.success('代码上传成功')
         } catch (error) {
-          ElMessage.error(error.response?.data?.detail || '代码上传失败')
+          notifyError(error, '代码上传失败')
         }
       } else {
         ElMessage.success('爬虫创建成功')
@@ -859,9 +827,7 @@ const handleSubmit = async () => {
     emit('update:modelValue', false)
     emit('saved')
   } catch (error) {
-    if (error.response?.data?.detail) {
-      ElMessage.error(error.response.data.detail)
-    }
+    // 表单校验失败由 element 提示；接口错误由请求拦截器统一提示
   } finally {
     submitting.value = false
   }
@@ -872,7 +838,7 @@ const handleSubmit = async () => {
 /* ===== 代码来源卡片选择（紧凑横排，不喧宾夺主） ===== */
 .source-cards {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 8px;
   width: 100%;
 }

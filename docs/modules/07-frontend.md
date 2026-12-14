@@ -12,7 +12,7 @@ Vue3 + Vite + Element Plus + Pinia + Vue Router + ECharts
 
 ```text
 frontend/src/
-├── api/          # 后端接口封装（auth/project/spider/execution/schedule/node/server/team/user/git-credential/monitoring/project-files）
+├── api/          # 后端接口封装（auth/project/spider/execution/schedule/node/server/team/user/git-credential/monitoring 等；project-files 已在 P0 删除）
 ├── components/   # 通用组件（Pagination/StatCard/SpiderFormDialog）
 ├── composables/  # 组合式函数
 ├── stores/       # Pinia（user/theme）

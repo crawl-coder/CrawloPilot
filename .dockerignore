@@ -1,0 +1,20 @@
+# 后端镜像的构建上下文是仓库根目录（backend/Dockerfile），这里按白名单只放行需要的文件。
+# 前端镜像的构建上下文是 frontend/，使用 frontend/.dockerignore。
+*
+!backend
+!agent/crawlo_agent.py
+
+# backend 内不进镜像的内容
+backend/.env
+backend/**/.env
+backend/.venv
+backend/venv
+backend/**/__pycache__
+backend/**/*.pyc
+backend/.pytest_cache
+backend/tests
+backend/uploads
+backend/logs
+backend/*.db
+backend/*.sqlite
+backend/*.log

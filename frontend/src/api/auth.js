@@ -12,6 +12,11 @@ export function login(data) {
   })
 }
 
+// 公开配置（无需登录）：{ allow_register: bool }
+export function getAuthConfig() {
+  return request.get('/auth/config', { silent: true })
+}
+
 export function register(data) {
   return request.post('/auth/register', data)
 }

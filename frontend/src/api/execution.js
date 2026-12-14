@@ -48,10 +48,11 @@ export function resumeTask(taskId) {
 /**
  * 获取任务状态
  */
-export function getTaskStatus(taskId) {
+export function getTaskStatus(taskId, config = {}) {
   return request({
     url: `/execution/tasks/${taskId}/status`,
-    method: 'get'
+    method: 'get',
+    ...config
   })
 }
 
@@ -68,11 +69,12 @@ export function getTaskDetail(taskId) {
 /**
  * 获取任务日志
  */
-export function getTaskLogs(taskId, tail = 100) {
+export function getTaskLogs(taskId, tail = 100, config = {}) {
   return request({
     url: `/execution/tasks/${taskId}/logs`,
     method: 'get',
-    params: { tail }
+    params: { tail },
+    ...config
   })
 }
 

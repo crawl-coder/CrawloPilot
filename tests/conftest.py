@@ -19,7 +19,7 @@ TEST_CONFIG = {
     'mysql_port': int(os.getenv('MYSQL_PORT', 3306)),
     'mysql_user': os.getenv('MYSQL_USER', 'crawlopilot'),
     'mysql_password': os.getenv('MYSQL_PASSWORD', ''),
-    'mysql_database': os.getenv('MYSQL_DATABASE', 'crawlo_pilot'),
+    'mysql_database': os.getenv('MYSQL_DATABASE', 'crawlopilot'),
     'admin_username': 'admin',
     'admin_password': 'admin123',
     'test_username': 'test_user',

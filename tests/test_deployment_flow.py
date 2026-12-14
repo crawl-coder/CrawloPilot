@@ -33,7 +33,7 @@ from datetime import datetime
 # 项目根目录
 PROJECT_ROOT = Path(__file__).parent.parent
 BACKEND_DIR = PROJECT_ROOT / "backend"
-EXAMPLE_DIR = PROJECT_ROOT / "examples" / "ofweek_standalone"
+EXAMPLE_DIR = PROJECT_ROOT / "examples" / "hello_crawlo"
 
 # 添加 backend 到 sys.path
 sys.path.insert(0, str(BACKEND_DIR))
@@ -289,7 +289,7 @@ def test_node3_spiders():
         "description": "测试爬虫 - 本地部署流程",
         "spider_type": "crawlo",
         "entry_file": "run.py",
-        "spider_name": "of_week"
+        "spider_name": "hello"
     })
     passed, body = check_api("创建爬虫", resp, key='id')
     if passed:

@@ -50,6 +50,3 @@ export function activateNode(nodeId) {
 }
 
 // 获取节点容器列表
-export function getNodeContainers(nodeId) {
-  return request.get(`/nodes/${nodeId}/containers`)
-}

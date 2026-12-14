@@ -166,7 +166,7 @@ class TestRunner:
         mysql_pass = os.getenv('MYSQL_PASSWORD', '')
         mysql_host = os.getenv('MYSQL_HOST', '127.0.0.1')
         mysql_port = int(os.getenv('MYSQL_PORT', 3306))
-        mysql_db = os.getenv('MYSQL_DATABASE', 'crawlo_pilot')
+        mysql_db = os.getenv('MYSQL_DATABASE', 'crawlopilot')
 
         # 检查数据库
         try:

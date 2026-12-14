@@ -8,7 +8,7 @@ set -e  # 遇到错误立即退出
 
 # 配置
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
-DB_NAME="${DB_NAME:-crawlo_pilot}"
+DB_NAME="${DB_NAME:-crawlopilot}"
 DB_USER="${DB_USER:-root}"
 DB_PASS="${DB_PASS:-}"
 DB_HOST="${DB_HOST:-localhost}"
@@ -109,11 +109,11 @@ confirm_restore() {
 stop_services() {
     log_step "停止 CrawloPilot 服务..."
     
-    if [ -f "./dev.sh" ]; then
-        ./dev.sh --stop
+    if [ -f "./start-dev.sh" ]; then
+        ./start-dev.sh --stop
         log_info "服务已停止"
     else
-        log_warn "未找到 dev.sh 脚本，请手动停止服务"
+        log_warn "未找到 start-dev.sh 脚本，请手动停止服务"
     fi
 }
 
@@ -204,7 +204,9 @@ main() {
     show_restore_stats
     
     echo ""
-    log_info "恢复完成！"
+    log_info "数据库恢复完成！"
+    log_warn "uploads 需单独恢复：tar xzf <备份>_uploads.tar.gz -C <UPLOAD_DIR>"
+    log_warn "请核对 CREDENTIAL_ENCRYPTION_KEY 指纹与 <备份>_key_fingerprint.txt 一致，否则库中凭据无法解密"
     log_info "结束时间: $(date '+%Y-%m-%d %H:%M:%S')"
 }
 

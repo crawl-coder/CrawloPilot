@@ -74,6 +74,7 @@
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Plus } from '@element-plus/icons-vue'
 import { getProjects, createProject, updateProject, deleteProject } from '@/api/project'
 import { getTeams } from '@/api/team'
@@ -130,7 +131,7 @@ const loadProjects = async ({ page, size } = {}) => {
     currentPage.value = currentPageNum
     pageSize.value = pageSizeNum
   } catch (error) {
-    ElMessage.error('加载项目列表失败')
+    notifyError(error, '加载项目列表失败')
   } finally {
     loading.value = false
   }
@@ -152,7 +153,7 @@ const handleSubmit = async () => {
     resetProjectForm()
     loadProjects()
   } catch (error) {
-    ElMessage.error('操作失败')
+    notifyError(error, '操作失败')
   }
 }
 
@@ -176,7 +177,7 @@ const handleDelete = async (row) => {
     loadProjects()
   } catch (error) {
     if (error !== 'cancel') {
-      ElMessage.error('删除失败')
+      notifyError(error, '删除失败')
     }
   }
 }

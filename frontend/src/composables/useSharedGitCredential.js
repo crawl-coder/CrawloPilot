@@ -1,5 +1,6 @@
 import { ref, reactive } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import {
   getGitCredentials,
   createGitCredential,
@@ -30,8 +31,7 @@ export function useSharedGitCredential() {
     try {
       list.value = await getGitCredentials({ include_inactive: true })
     } catch (error) {
-      const detail = error.response?.data?.detail
-      ElMessage.error(detail || '加载共享凭据失败')
+      notifyError(error, '加载共享凭据失败')
       list.value = []
     } finally {
       loading.value = false
@@ -85,8 +85,7 @@ export function useSharedGitCredential() {
       await load()
       return true
     } catch (error) {
-      const detail = error.response?.data?.detail
-      ElMessage.error(detail || '保存失败')
+      notifyError(error, '保存失败')
       return false
     } finally {
       saving.value = false
@@ -106,8 +105,7 @@ export function useSharedGitCredential() {
       await load()
       return true
     } catch (error) {
-      const detail = error.response?.data?.detail
-      ElMessage.error(detail || `${action}失败`)
+      notifyError(error, `${action}失败`)
       return false
     }
   }
@@ -128,8 +126,7 @@ export function useSharedGitCredential() {
       await load()
       return true
     } catch (error) {
-      const detail = error.response?.data?.detail
-      ElMessage.error(detail || '删除失败')
+      notifyError(error, '删除失败')
       return false
     }
   }

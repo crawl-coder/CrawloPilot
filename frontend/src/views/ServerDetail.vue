@@ -168,6 +168,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Plus } from '@element-plus/icons-vue'
 import {
   getServer, updateServer, deleteServer, probeServer, enterMaintenance, recoverServer,
@@ -177,8 +178,8 @@ import { testNodeConnection, activateNode, deleteNode } from '@/api/node'
 import { formatDateTime as formatTime } from '@/utils/common'
 import { showAgentTokenDialog } from '@/utils/agentToken'
 
-// Agent 启动命令里的管理服务器地址（默认取当前站点域名 + 18000）
-const agentServerUrl = () => `http://${window.location.hostname}:18000`
+// Agent 启动命令里的管理服务器地址：取当前站点（nginx / vite 都会把 /api/ 转发到后端）
+const agentServerUrl = () => window.location.origin
 
 const route = useRoute()
 const router = useRouter()
@@ -238,7 +239,7 @@ const load = async () => {
     server.value = await getServer(serverId)
     channels.value = await getServerNodes(serverId)
   } catch (error) {
-    ElMessage.error('加载服务器详情失败')
+    notifyError(error, '加载服务器详情失败')
   }
 }
 
@@ -250,7 +251,7 @@ const handleProbe = async () => {
     ElMessage.success(`探测完成: ${res.status}（SSH:${res.ports?.ssh ? '通' : '不通'} Docker:${res.ports?.docker ? '通' : '不通'}${os ? ` 系统:${os}` : ''}）`)
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '探测失败')
+    notifyError(error, '探测失败')
   } finally {
     probing.value = false
   }
@@ -271,7 +272,7 @@ const handleSaveEdit = async () => {
     showEdit.value = false
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '保存失败')
+    notifyError(error, '保存失败')
   } finally {
     saving.value = false
   }
@@ -284,7 +285,7 @@ const handleMaintenance = async () => {
     ElMessage.success('已进入维护模式')
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '操作失败')
+    notifyError(error, '操作失败')
   }
 }
 
@@ -295,7 +296,7 @@ const handleRecover = async () => {
     ElMessage.success('已退出维护模式')
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '操作失败')
+    notifyError(error, '操作失败')
   }
 }
 
@@ -306,7 +307,7 @@ const handleDelete = async () => {
     ElMessage.success('服务器已删除')
     router.back()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '删除失败')
+    notifyError(error, '删除失败')
   }
 }
 
@@ -335,7 +336,7 @@ const handleCreateChannel = async () => {
     }
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '创建通道失败')
+    notifyError(error, '创建通道失败')
   } finally {
     creating.value = false
   }
@@ -345,10 +346,15 @@ const testChannel = async (n) => {
   testingId.value = n.id
   try {
     const res = await testNodeConnection(n.id)
-    ElMessage.success(res.message || '连接成功')
+    // 接口在连接失败时也返回 200，需按 status 区分
+    if (res?.status === 'connected') {
+      ElMessage.success(res.message || '连接成功')
+    } else {
+      ElMessage.error(res?.error ? `连接失败：${res.error}` : (res?.message || '连接失败'))
+    }
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '连接失败')
+    notifyError(error, '连接失败')
   } finally {
     testingId.value = null
   }
@@ -360,7 +366,7 @@ const activateChannel = async (n) => {
     ElMessage.success('通道已激活')
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '激活失败')
+    notifyError(error, '激活失败')
   }
 }
 
@@ -371,7 +377,7 @@ const deleteChannel = async (n) => {
     ElMessage.success('通道已删除')
     load()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '删除失败')
+    notifyError(error, '删除失败')
   }
 }
 

@@ -19,11 +19,3 @@ export function updateProject(id, data) {
 export function deleteProject(id) {
   return request.delete(`/projects/${id}`)
 }
-
-export function getProjectVersions(id) {
-  return request.get(`/projects/${id}/versions`)
-}
-
-export function createProjectVersion(id, data) {
-  return request.post(`/projects/${id}/versions`, data)
-}

@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { notifyError } from '@/api/request'
 import {
   getMyGitCredentials,
   saveMyGitCredentials,
@@ -16,8 +17,7 @@ export function useMyGitCredential() {
     try {
       myCred.value = await getMyGitCredentials()
     } catch (error) {
-      const detail = error.response?.data?.detail
-      ElMessage.error(detail || '加载个人 Git 凭据失败')
+      notifyError(error, '加载个人 Git 凭据失败')
       myCred.value = { configured: false }
     } finally {
       loading.value = false
@@ -38,8 +38,7 @@ export function useMyGitCredential() {
       ElMessage.success('个人 Git 凭据已保存')
       return true
     } catch (error) {
-      const detail = error.response?.data?.detail
-      ElMessage.error(detail || '保存失败')
+      notifyError(error, '保存失败')
       return false
     } finally {
       saving.value = false
@@ -53,8 +52,7 @@ export function useMyGitCredential() {
       ElMessage.success('已清除个人 Git 凭据')
       return true
     } catch (error) {
-      const detail = error.response?.data?.detail
-      ElMessage.error(detail || '清除失败')
+      notifyError(error, '清除失败')
       return false
     }
   }

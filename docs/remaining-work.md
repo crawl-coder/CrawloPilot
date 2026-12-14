@@ -3,6 +3,8 @@
 # CrawloPilot V1 状态与后续规划
 
 > 更新时间：2026-08-07
+>
+> ⚠️ 2026-12：本文的"已交付"标注有与代码不符之处（已逐条标出），现状与计划以 [V3 重构计划](v3-refactor-plan.md) 为准。
 
 ## V1 目标
 
@@ -10,8 +12,8 @@ V1 聚焦「爬虫部署流程」：登录 → 项目 → 爬虫 → 代码 → 
 
 ## V1 已交付
 
-- [x] 用户认证与 RBAC
-- [x] 项目管理 + 代码文件上传
+- [x] 用户认证（⚠️ RBAC 实际只区分管理员，见 [V3 计划](v3-refactor-plan.md)）
+- [x] 项目管理 + 代码文件上传（⚠️ 项目文件接口为死代码，已在 V3 P0 删除；代码上传在爬虫上）
 - [x] 爬虫管理 + 运行/停止
 - [x] 本地进程执行（LocalExecutor，无需 Docker/Celery）
 - [x] SSH 远程节点执行
@@ -19,7 +21,7 @@ V1 聚焦「爬虫部署流程」：登录 → 项目 → 爬虫 → 代码 → 
 - [x] Agent 节点执行（反向注册/心跳/任务领取/日志回报/停止指令）
 - [x] Server 实体（真实服务器管理）：server 表 + 服务器 Tab/详情页 +
       服务器下创建 SSH/Docker/Agent 通道 + 状态聚合
-- [x] 任务状态 / 实时日志 / WebSocket 推送
+- [x] 任务状态 / 实时日志 / WebSocket 推送（⚠️ 实时推送只对本地执行器有效，见 [V3 计划](v3-refactor-plan.md)）
 - [x] 定时调度（方案 A）：进程内 APScheduler + Schedule 表驱动 + 爬虫表单入口，
       cron/interval/once 三种触发、并发守卫、触发幂等、启停/run-now/预览/历史，
       测试 `tests/schedule_test.py`（35/35 ✅）
@@ -107,7 +109,7 @@ V1 聚焦「爬虫部署流程」：登录 → 项目 → 爬虫 → 代码 → 
 
 - crawlo 已升级至 1.7.3（本地环境 + Docker 基础镜像均使用，基础镜像构建优先用本地 wheel）
 - Agent 程序：`agent/crawlo_agent.py`，纯标准库，反向连接控制端
-- 本地开发数据库：Homebrew mysql@8.0 或 Docker MySQL，库名 `crawlo_pilot`，
+- 本地开发数据库：Homebrew mysql@8.0 或 Docker MySQL，库名 `crawlopilot`（2026-12 统一，旧库可在 .env 中用 MYSQL_DATABASE 指定），
   账号见 `.env.example`（凭据以本地 `.env` 为准，不入库）
 - 迁移链注意：早期裁剪移除的表（api_call_log/proxy_* 等）仍被旧迁移引用，
   **全新库不要直接 `alembic upgrade head`**，用 `Base.metadata.create_all` +

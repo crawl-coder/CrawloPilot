@@ -6,13 +6,14 @@
 
 ## 职责
 
-项目是爬虫的容器：一个项目下有多个爬虫、多个版本，归属一个团队。
-代码通过文件接口上传到项目的爬虫目录。
+项目是爬虫的容器：一个项目下有多个爬虫，归属一个团队。代码挂在爬虫上（见 [爬虫管理](03-spiders.md)）。
+
+> **V3 P0 更正**：项目版本接口（`/projects/{id}/versions`）与项目文件接口（`project_files.py`）与执行链路无关，已删除；`project_version` 表暂留（模型标注"V3 删除"）。V3 中项目改为"一个代码源"、版本改为不可变代码包，见 [V3 计划 4.2 节](../v3-refactor-plan.md#42-项目代码与爬虫)。
 
 ## 数据模型
 
 - `project`：name/team_id/description/git_url（保留字段）/status
-- `project_version`：版本快照（config_snapshot/image_tag）
+- `project_version`：⚠️ V3 删除（P0 已无读写，表暂留）
 
 `status`：`active / archived / deleted`。删除为**软删除**（置为 deleted），列表过滤掉。
 
@@ -25,13 +26,6 @@
 | `GET /projects/{id}` | 详情 |
 | `PUT /projects/{id}` | 更新 |
 | `DELETE /projects/{id}` | 软删除 |
-| `POST /projects/{id}/versions` | 创建版本 |
-| `GET /projects/{id}/versions` | 版本列表 |
-
-### 代码文件接口（`backend/app/api/v1/project_files.py`）
-
-项目级文件管理（树/内容/创建/删除/重命名），爬虫级文件管理见
-[爬虫管理](03-spiders.md)。
 
 ### 代码存储约定
 

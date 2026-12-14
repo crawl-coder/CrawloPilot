@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     MYSQL_HOST: str = "127.0.0.1"
     MYSQL_PORT: int = 3306
     MYSQL_USER: str = "crawlopilot"
-    MYSQL_PASSWORD: str = "crawlopilot123"
+    MYSQL_PASSWORD: str = ""  # 必须在 .env 中设置（不再提供默认口令）
     MYSQL_DATABASE: str = "crawlopilot"
     
     @property
@@ -139,13 +139,6 @@ class Settings(BaseSettings):
     # Redis（Wave D：分布式模式基础设施；TaskStateStore 心跳、Crawlo 分布式队列）
     REDIS_URL: Optional[str] = None  # e.g. redis://127.0.0.1:6379/0
     REDIS_ENABLED: bool = False  # 由启动时根据 REDIS_URL 自动判断
-    
-    # MinIO
-    MINIO_ENDPOINT: str = "minio:9000"
-    MINIO_ACCESS_KEY: str = "minioadmin"
-    MINIO_SECRET_KEY: str = "minioadmin123"
-    MINIO_BUCKET_NAME: str = "crawlopilot"
-    MINIO_SECURE: bool = False
     
     # Docker
     DOCKER_HOST: str = "unix:///var/run/docker.sock"

@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Any
 from datetime import datetime
 from app.core.time_utils import cn_now
 from sqlalchemy.orm import Session
-from app.models import Node, NodeStatus, Container, ContainerStatus
+from app.models import Node, NodeStatus
 from app.services.docker_service import DockerService
 from app.core.crypto import encrypt_if_plain, decrypt_or_plain
 import logging
@@ -466,24 +466,9 @@ class NodeService:
             node.status = NodeStatus.DRAINING
             self.db.commit()
             
-            # 获取该节点的所有运行中容器
-            containers = self.db.query(Container).filter(
-                Container.node_id == node_id,
-                Container.status == ContainerStatus.RUNNING
-            ).all()
-            
-            # 停止所有容器
-            docker_url = node.docker_host or f"tcp://{node.host}:{node.port}"
-            docker = DockerService(docker_host=docker_url)
-            
-            for container in containers:
-                try:
-                    docker.stop_container(container.container_id)
-                    container.status = ContainerStatus.EXITED
-                    container.stopped_at = cn_now()
-                except Exception as e:
-                    logger.warning(f"Failed to stop container {container.container_id}: {e}")
-            
+            # V3 删除：Container 表只由已删除的部署模块写入，这里不再据它停容器。
+            # 运行中任务的排空由执行链路负责（见 docs/v3-refactor-plan.md 附录 B.1 N4）。
+
             node.status = NodeStatus.MAINTENANCE
             node.container_count = 0
             self.db.commit()
@@ -542,11 +527,13 @@ class NodeService:
         
         return query.order_by(Node.created_at.desc()).limit(limit).offset(offset).all()
     
-    def get_node_containers(self, node_id: int) -> List[Container]:
-        """获取节点上的所有容器"""
-        return self.db.query(Container).filter(
-            Container.node_id == node_id
-        ).order_by(Container.created_at.desc()).all()
+    def get_node_containers(self, node_id: int) -> list:
+        """获取节点上的容器记录。
+
+        V3 删除：Container 表只由已删除的部署模块写入，恒为空，这里直接返回空列表，
+        接口保留只为兼容旧前端。
+        """
+        return []
     
     def delete_node(self, node_id: int) -> bool:
         """
@@ -561,15 +548,6 @@ class NodeService:
         node = self.db.query(Node).get(node_id)
         if not node:
             return False
-        
-        # 检查是否有运行中的容器
-        running_containers = self.db.query(Container).filter(
-            Container.node_id == node_id,
-            Container.status == ContainerStatus.RUNNING
-        ).count()
-        
-        if running_containers > 0:
-            raise ValueError(f"Node has {running_containers} running containers. Please drain first.")
         
         server_id = node.server_id
         self.db.delete(node)

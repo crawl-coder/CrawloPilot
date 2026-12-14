@@ -80,7 +80,7 @@ F1 的临时处置（已完成）：僵尸任务 #219 手动标记 FAILED 并注
 |---|------|--------|--------|--------|------|----------|------|
 | A1 | **启动任务对账（reconciliation）**：✅ `lifespan` 启动时扫描全部 PENDING/RUNNING 任务，local 核对 PID 存活（`os.kill(pid,0)`）、docker 查容器状态、ssh 远程 PID 探活（best effort）、agent 无进程标识回退超龄判定；无法确认存活的一律标记 FAILED 并写明原因 | `task_reconciler.py`（新增）+ `main.py` lifespan 调用 | P0 | 1d | 无 | 重启控制面后 DB 无遗留 RUNNING；插入假 PID + 超龄 agent 两条路径均正确收敛 | ✅ `805e079` |
 | A2 | **运行中任务巡检兜底**：✅ 超龄兜底逻辑内聚在 `task_reconciler.reconcile_tasks()`，`TASK_STALE_HOURS=24h` 可配；独立于探活结果，防止进程标识丢失时遗漏 | `task_reconciler.py`（与 A1 同文件） | P0 | — | A1 | 超龄 agent 任务自动标记 FAILED | ✅ `805e079` |
-| A3 | **并发守卫排除僵尸**：✅ 调度守卫统计运行数时忽略超龄 RUNNING 任务（`TASK_STALE_HOURS` 阈值），防止僵尸永久阻断调度触发 | `task_reconciler.py`（对账逻辑） | P0 | — | A1 | 复现 F1 场景（假 RUNNING 插入）不再阻断调度触发 | ✅ `805e079` |
+| A3 | **并发守卫排除僵尸**：✅ 调度守卫统计运行数时忽略超龄 RUNNING 任务（`TASK_STALE_HOURS` 阈值），防止僵尸永久阻断调度触发 | `task_reconciler.py`（对账逻辑） | P0 | — | A1 | 复现 F1 场景（假 RUNNING 插入）不再阻断调度触发 | ✅ `805e079`（⚠️ V3 评估：只是止血，重启后僵尸任务仍会出现，见 [V3 计划](v3-refactor-plan.md)） |
 | A4 | **密钥配置体检**：✅ `validate_secrets()` 开发模式发 WARNING（不阻断启动），生产模式硬拒绝；`/health` 端点新增 `warnings` 字段（当前 3 条：JWT/凭据共用 SECRET_KEY + 两者均未独立设置）；`config.py` 补 `secret_warnings()` 供健康端点展示 | `config.py` + `main.py` health | P2 | 0.5d | 无 | 本地 .env 缺省启动可见 WARNING；生产文档标注 | ✅ `805e079` |
 | A5 | **Agent 链路端到端回归测试**（F5/F6 的防复发）：✅ `tests/agent_flow_test.py`——真实拉起 `agent/crawlo_agent.py` 子进程直连本地控制面，26 项断言覆盖 register→heartbeat→领任务→下载代码→执行→日志上报→终态回报→停止全部端点，并固化 F5（协议一致性）/F6（无自我续命）两条回归线；配套 agent 测试逃生阀 `CRAWLO_AGENT_SKIP_CRAWLO_INSTALL=1` | 已完成 | — | — | 无 | 实测 26/26 通过，约 2 分钟；纳入 CI 与发版前必跑 | ✅ `5021e51` |
 | A6 | **Agent 环境准备优化**：✅ venv 模板缓存（`~/.crawlo-agent/template_venv/` 预装 crawlo，任务 venv 直接复制，~0.5s vs 原来 30s+）；安装阶段（venv/crawlo/requirements）每步前检查 `stop_requested`，停止 ≤5s 内生效并汇报 cancelled；Agent 版本 0.1.0→0.2.0 | `agent/crawlo_agent.py` | P1 | 1d | 无 | 二次任务环境准备 <2s；安装阶段发起停止 ≤5s 内生效 | ✅ `0688620` |
@@ -110,6 +110,8 @@ F1 的临时处置（已完成）：僵尸任务 #219 手动标记 FAILED 并注
 | C3 | **告警前端**：✅ AlertRules.vue（规则 CRUD + 启停 + admin 权限）+ AlertRecords.vue（告警记录列表 + 级别/确认筛选 + 一键确认）+ Layout.vue 侧边栏接入（告警记录所有用户、告警规则 admin 子菜单）+ alert.js API 调用 | 3 个 Vue 文件 + alert.js + router | P1 | 2d | C1 | 页面 CRUD 全通；告警产生后 API 可查 | ✅ `e376900` |
 
 ### Wave D：架构收敛与分布式编排（✅ **D1–D8 全部完成（2026-08-24）**）
+
+> ⚠️ **V3 评估更正（2026-12）**：分布式运行实际不可用（一走就报错），也没有界面入口；见 [V3 计划第 2 节](v3-refactor-plan.md#2-现状逐功能结论)，V3 中删除后重做。
 
 > V2 核心交付。新增 7 个后端文件 + 4 个前端修改，645+ 行代码。三种 distribution_mode 全部可用，TaskStateStore 成为任务状态唯一入口，调度器支持多实例 DB 选主锁。回归全绿。
 

@@ -4,7 +4,89 @@
 # 生产环境部署架构
 
 > 管理服务器部署在云服务器 A（公网 IP），节点服务器 B-G 通过 SSH / Docker / Agent
-> 三种通道接入。本文描述架构、通信机制、凭证体系与安全规范。
+> 三种通道接入。本文描述平台部署（docker compose）、架构、通信机制、凭证体系与安全规范。
+>
+> 当前为 V3 P0 止血版，仍不适合让不可信用户登录；已知问题与重构计划见
+> [V3 重构计划](../v3-refactor-plan.md)。
+
+---
+
+## 0. 平台部署（docker compose）
+
+管理服务器 A 用仓库根目录的 `docker-compose.yml` 部署，需要 Docker Compose v2.20+。
+
+### 0.1 服务
+
+| 服务 | 说明 | 对外端口 |
+|------|------|----------|
+| `mysql` | MySQL 8，数据在命名卷 `mysql-data` | 无（只在内部网络） |
+| `migrate` | 一次性：迁移 + 初始化，成功后退出 | 无 |
+| `api-server` | FastAPI 后端，非 root 运行；代码与日志在命名卷 `uploads`（`/data/uploads`） | 无（经 nginx 访问） |
+| `frontend` | nginx：静态文件 + 反向代理 `/api/`、`/ws/` | `${FRONTEND_PORT:-8080}` |
+| `redis` | 可选（`distributed` profile），带 `requirepass` | 无 |
+
+启动顺序：`mysql`（健康）→ `migrate`（成功完成）→ `api-server`（健康）→ `frontend`。
+健康检查都不依赖 curl（后端用 python 标准库，nginx 用 busybox wget）。
+
+### 0.2 步骤
+
+```bash
+cp .env.example .env
+# 必填（为空时 compose 直接报错，不会用默认值启动）：
+#   JWT_SECRET_KEY、CREDENTIAL_ENCRYPTION_KEY —— 两者不同，各自生成：
+#     python -c "import secrets; print(secrets.token_urlsafe(48))"
+#   MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、INITIAL_ADMIN_PASSWORD
+docker compose up -d --build
+docker compose ps            # migrate 应为 exited (0)，其余 healthy
+```
+
+用 `admin` 与 `INITIAL_ADMIN_PASSWORD` 登录 `http://A:8080`。升级：`git pull && docker compose up -d --build`
+（源码不挂载进容器，必须重新 build；`migrate` 每次都会幂等执行）。
+
+### 0.3 迁移（P0 做法）
+
+alembic 目前有两个 head，空库执行 `alembic upgrade head` 会失败（V3 计划附录 A.3 R10）。
+`backend/scripts/migrate.py`：
+
+1. 空库：`create_all` 按模型建表 → `alembic stamp heads`；
+2. 已有库：`alembic upgrade heads` → `create_all` 补建缺失的表（不改已有表）；
+3. 幂等运行 `init_db.py`（默认团队、角色、管理员）。
+
+任何一步失败都以非 0 退出，`api-server` 不会启动；用 `docker compose logs migrate` 查看原因。
+V3 P1 会合并 head、重建迁移基线。
+
+### 0.4 nginx
+
+- `client_max_body_size 120m`（后端限制代码包 100 MB）；
+- `/ws/`：`proxy_http_version 1.1` + `Upgrade` / `Connection` 头，读超时 1 小时；
+- `/api/`：关闭请求与响应缓冲，读写超时 300 秒（Agent 长轮询 ≥ 60 秒）；
+- 基本安全响应头（`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`）；
+- HTTPS：`frontend/nginx.conf` 文末有 TLS 配置示例（挂载证书、443、HSTS）。**公网部署务必启用 HTTPS**，
+  否则登录口令、JWT 与 Agent 令牌都是明文传输。
+
+### 0.5 Redis（可选）
+
+只有 Crawlo 分布式模式（`single_node_distributed` / `multi_node_distributed`）和任务心跳存储使用 Redis；
+未配置 `REDIS_URL` 时平台按 standalone 运行，单机任务不受影响。启用：
+
+```bash
+# .env
+REDIS_PASSWORD=<随机值>
+REDIS_URL=redis://:<同一个随机值>@redis:6379/0
+docker compose --profile distributed up -d
+```
+
+### 0.6 备份
+
+```bash
+BACKUP_MODE=compose ./scripts/backup_database.sh
+```
+
+生成数据库 `*.sql.gz`、uploads `*_uploads.tar.gz` 与凭据加密密钥指纹 `*_key_fingerprint.txt`。
+
+> **密钥丢失 = 凭据不可恢复。** 库中 SSH 密码 / 私钥与 Git 凭据都用 `CREDENTIAL_ENCRYPTION_KEY` 加密。
+> 备份脚本不会备份密钥本身（也不再复制 `.env`），只记录 SHA-256 前 8 位指纹；
+> 请把密钥与备份分开保存，恢复时核对指纹。
 
 ---
 
@@ -14,7 +96,7 @@
 |------|----------|-----------|------|
 | SSH | A → B-G | SSH :22 | 用户名 + 密码/密钥 |
 | Docker | A → B-G | TCP :2375 | Docker API 地址（明文，V2 启用 TLS） |
-| Agent | B-G → A | HTTP :18000 | agent_token |
+| Agent | B-G → A | HTTP(S) :8080 / :443（经 nginx 转发 `/api/`） | agent_token |
 
 管理服务器 A 具有公网 IP，SSH 和 Docker 为出方向连接，Agent 为节点反向回连，
 三种模式均无需内网穿透。
@@ -31,11 +113,11 @@ SSH / Docker / Agent 是该服务器下的三种**执行通道**（node）。一
 ```text
 ┌──────────────────────────────────────────┐
 │ 管理服务器 A（云服务器，公网 IP）             │
-│ 前端 :3000（可配 nginx :80/443）           │
-│ 后端 :18000 / MySQL / uploads/             │
-│ （运行时仅依赖 MySQL）                       │
+│ docker compose：nginx :8080（或 :443）      │
+│   → api-server（内部 :18000）/ MySQL       │
+│   / uploads 卷；Redis 可选                 │
 └────────────────────┬─────────────────────┘
-                 SSH :22 / Docker :2375 │ │ │ │ │ │ │  HTTP :18000（Agent 回连）
+                 SSH :22 / Docker :2375 │ │ │ │ │ │ │  HTTP(S) :8080/:443（Agent 回连）
           ┌────────────┬───────────────┼─┼─┼─┼─┼─┼──────────┐
           ▼            ▼               ▼                 ▼
       服务器 B       服务器 C       服务器 D ...        服务器 G
@@ -81,7 +163,8 @@ SSH / Docker / Agent 是该服务器下的三种**执行通道**（node）。一
 
 ### 2.3 Agent 模式（B-G → A）
 
-节点运行 `crawlo_agent.py`，主动反向连接管理服务器 A 的 18000 端口。
+节点运行 `crawlo_agent.py`，主动反向连接管理服务器 A 的 Web 端口（compose 部署下为 nginx 的
+8080 / 443，`/api/` 转发到后端；后端 18000 不再直接暴露）。
 流程：注册（携带 token）→ 心跳保活 → 长轮询领取任务 → 下载代码 → 执行 → 上报日志。
 
 **部署方式**：可手动复制脚本运行，也推荐使用平台「批量部署 Agent」——
@@ -90,7 +173,7 @@ SSH / Docker / Agent 是该服务器下的三种**执行通道**（node）。一
 
 **管理服务器要求：**
 
-- 18000 端口对节点开放，安全组来源限制为 B-G 的 IP 段
+- nginx 端口（8080 / 443）对节点开放，安全组来源限制为 B-G 的 IP 段
 - 节点能访问 A 的公网 IP
 
 **凭证：** 节点创建时自动生成 `agent_token`（UUID），作为 agent 启动参数传入。
@@ -305,7 +388,7 @@ uploads/project_{id}/spider_{id}/    （git 工作区，保留 .git）
 2. 服务器 B → 创建 SSH 通道（用户/密码或密钥）
 3. （可选）服务器 B → 创建 Docker 通道（host:2375）
 4. （可选）服务器 B → 创建 Agent 通道：点「批量部署 Agent」自动部署，
-   或手动运行 `python crawlo_agent.py --server http://A:18000 --token <token>`
+   或手动运行 `python crawlo_agent.py --server http://A:8080 --token <token>`（启用 HTTPS 后用 `https://A`）
 5. 测试 → 激活 → 状态变为 online
 6. 运行爬虫时选择目标通道即可
 ```
@@ -315,7 +398,7 @@ uploads/project_{id}/spider_{id}/    （git 工作区，保留 .git）
 - **SSH**：统一使用 root + 密钥，将 A 的公钥加入各节点 `authorized_keys`
 - **Docker**：A 与节点同 VPC，使用内网 IP 通信，避免公网暴露明文 2375
 - **Agent**：适用于无法开放 22/2375 入站的服务器（如外部合作方），
-  仅需节点能访问 A 的 18000 端口
+  仅需节点能访问 A 的 Web 端口（8080 / 443）
 
 ---
 
@@ -323,14 +406,13 @@ uploads/project_{id}/spider_{id}/    （git 工作区，保留 .git）
 
 | 位置 | 方向 | 端口 | 来源 | 用途 |
 |------|------|------|------|------|
-| A | 入站 | 80/443 | 用户浏览器 | Web UI |
-| A | 入站 | 18000 | B-G 的 IP 段 | Agent 回连 |
+| A | 入站 | 8080 或 443 | 用户浏览器、B-G 的 IP 段 | Web UI 与 Agent 回连（同一 nginx 端口） |
 | A | 入站 | 22 | 运维 IP | SSH 管理 |
 | B-G | 入站 | 22 | A 的 IP | SSH 模式 |
 | B-G | 入站 | 2375 | A 的 IP | Docker 模式（同 VPC 用内网 IP） |
 | B-G | 入站 | 2376 | A 的 IP | Docker TLS（V2 启用后） |
 
-> 最小权限原则：来源精确到 IP，不使用 0.0.0.0/0。
+> 最小权限原则：来源精确到 IP，不使用 0.0.0.0/0。MySQL 3306 与 Redis 6379 在 compose 中不映射到宿主机，无需也不应放行。
 
 ---
 

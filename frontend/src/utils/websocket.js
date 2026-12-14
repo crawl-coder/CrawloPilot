@@ -1,129 +1,154 @@
 /**
- * WebSocket 客户端
- * 
- * 提供任务实时数据推送:
- * - 日志实时推送
+ * 任务实时数据 WebSocket 客户端
+ *
+ * - 日志实时推送（目前只有本地执行器推送日志，远程任务需调用方继续轮询）
  * - 状态实时更新
  * - 控制命令发送
+ *
+ * 不再重连的情况：调用 disconnect()（组件卸载）、收到任务终态、服务端以 4401 拒绝（鉴权失败）、
+ * 达到最大重连次数。重连间隔指数退避并有上限。
  */
+
+const TERMINAL_STATUSES = ['success', 'failed', 'cancelled', 'timeout']
+const AUTH_FAILED_CODE = 4401
 
 class TaskWebSocket {
   constructor(taskId, options = {}) {
     this.taskId = taskId
     this.ws = null
+    this.connected = false
+    this.manualClose = false
+    this.reconnectTimer = null
     this.reconnectAttempts = 0
-    this.maxReconnectAttempts = 5
-    this.reconnectDelay = 1000 // 1秒
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5
+    this.baseDelay = 1000
+    this.maxDelay = 15000
     this.callbacks = {
+      onOpen: options.onOpen || (() => {}),
+      onClose: options.onClose || (() => {}),
       onLog: options.onLog || (() => {}),
       onStatus: options.onStatus || (() => {}),
       onMetrics: options.onMetrics || (() => {}),
       onError: options.onError || (() => {}),
+      onAuthFailed: options.onAuthFailed || (() => {}),
       onMessage: options.onMessage || (() => {})
     }
   }
-  
+
   connect() {
+    if (this.manualClose) return
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const token = localStorage.getItem('token') || ''
+    // 注意：URL 带 token，不要打印到控制台
     const wsUrl = `${protocol}//${window.location.host}/ws/tasks/${this.taskId}?token=${encodeURIComponent(token)}`
-    
-    console.log(`🔌 连接 WebSocket: ${wsUrl}`)
-    
-    this.ws = new WebSocket(wsUrl)
-    
-    this.ws.onopen = () => {
-      console.log(`✅ WebSocket 连接成功: ${this.taskId}`)
+
+    const ws = new WebSocket(wsUrl)
+    this.ws = ws
+
+    ws.onopen = () => {
+      if (this.ws !== ws) return
+      this.connected = true
       this.reconnectAttempts = 0
+      this.callbacks.onOpen()
     }
-    
-    this.ws.onmessage = (event) => {
+
+    ws.onmessage = (event) => {
+      if (this.ws !== ws) return
       try {
-        const message = JSON.parse(event.data)
-        this.handleMessage(message)
+        this.handleMessage(JSON.parse(event.data))
       } catch (error) {
-        console.error('Failed to parse WebSocket message:', error)
+        console.error('WebSocket 消息解析失败:', error)
       }
     }
-    
-    this.ws.onerror = (error) => {
-      console.error(`❌ WebSocket 错误: ${this.taskId}`, error)
+
+    ws.onerror = (error) => {
+      if (this.ws !== ws) return
       this.callbacks.onError(error)
     }
-    
-    this.ws.onclose = () => {
-      console.warn(`⚠️  WebSocket 断开: ${this.taskId}`)
-      this.reconnect()
+
+    ws.onclose = (event) => {
+      // 旧连接（已被替换或已手动断开）的 close 事件不处理
+      if (this.ws !== ws) return
+      this.ws = null
+      this.connected = false
+      this.callbacks.onClose(event)
+
+      if (event.code === AUTH_FAILED_CODE) {
+        this.manualClose = true
+        this.callbacks.onAuthFailed(event)
+        return
+      }
+      this.scheduleReconnect()
     }
   }
-  
+
   handleMessage(message) {
-    // 通用消息回调
     this.callbacks.onMessage(message)
-    
-    // 根据消息类型分发
+
     switch (message.type) {
       case 'log':
         this.callbacks.onLog(message.data)
         break
       case 'status':
         this.callbacks.onStatus(message.data)
+        // 任务已结束：服务端推完剩余日志后会关闭连接，此后不再重连
+        if (message.data && TERMINAL_STATUSES.includes(message.data.status)) {
+          this.manualClose = true
+        }
         break
       case 'metrics':
         this.callbacks.onMetrics(message.data)
         break
-      case 'success':
-        console.log('✅ WebSocket 操作成功:', message.message)
-        break
       case 'error':
-        console.error('❌ WebSocket 操作失败:', message.message)
+        console.warn('WebSocket 操作失败:', message.message)
         break
     }
   }
-  
-  reconnect() {
-    if (this.reconnectAttempts < this.maxReconnectAttempts) {
-      this.reconnectAttempts++
-      console.log(`🔄 重连尝试 ${this.reconnectAttempts}/${this.maxReconnectAttempts}`)
-      
-      setTimeout(() => {
-        this.connect()
-      }, this.reconnectDelay * this.reconnectAttempts)
-    } else {
-      console.error('❌ 达到最大重连次数,停止重连')
+
+  scheduleReconnect() {
+    if (this.manualClose) return
+    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+      console.warn(`WebSocket 达到最大重连次数，停止重连: ${this.taskId}`)
+      return
     }
+    this.reconnectAttempts++
+    const delay = Math.min(this.baseDelay * 2 ** (this.reconnectAttempts - 1), this.maxDelay)
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      this.connect()
+    }, delay)
   }
-  
-  // 发送命令
+
   sendCommand(command) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        type: command
-      }))
-      console.log(`📤 发送命令: ${command}`)
-    } else {
-      console.warn('⚠️  WebSocket 未连接,无法发送命令')
+      this.ws.send(JSON.stringify({ type: command }))
+      return true
     }
+    return false
   }
-  
+
   pause() {
-    this.sendCommand('pause')
+    return this.sendCommand('pause')
   }
-  
+
   resume() {
-    this.sendCommand('resume')
+    return this.sendCommand('resume')
   }
-  
+
   stop() {
-    this.sendCommand('stop')
+    return this.sendCommand('stop')
   }
-  
+
+  /** 主动断开（组件卸载等），之后不再重连 */
   disconnect() {
-    if (this.ws) {
-      this.ws.close()
-      this.ws = null
-      console.log(`🔌 WebSocket 已断开: ${this.taskId}`)
-    }
+    this.manualClose = true
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = null
+    const ws = this.ws
+    this.ws = null
+    this.connected = false
+    if (ws) ws.close()
   }
 }
 

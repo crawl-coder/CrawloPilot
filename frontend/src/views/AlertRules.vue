@@ -78,6 +78,7 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import {
   getAlertRules, createAlertRule, updateAlertRule, deleteAlertRule
 } from '@/api/alert'
@@ -128,7 +129,7 @@ const handleSubmit = async () => {
     }
     dialogVisible.value = false
     loadRules()
-  } catch (e) { ElMessage.error(e.response?.data?.detail || '操作失败') }
+  } catch (e) { notifyError(e, '操作失败') }
 }
 
 const toggleRule = async (row) => {

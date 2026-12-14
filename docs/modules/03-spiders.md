@@ -15,7 +15,7 @@
 
 - `spider_type`：crawlo / scrapy / selenium / playwright / requests / custom
 - `status`：**启用态**（active / disabled / error），与任务运行态分离
-- `entry_file`：入口文件（默认 run.py）
+- `entry_file`：入口文件，默认留空（留空 = 执行 `crawlo run <爬虫名>`；填写时执行 `python <entry_file>`）
 - `spider_name`：传给 crawlo 的爬虫名称
 - `run_count / success_count / error_count / last_run_at / last_run_status`：运行统计
 - `git_*`：Git 工作流字段（仓库地址/认证方式/分支；秘密字段加密落库、API 不回传）

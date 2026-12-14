@@ -60,7 +60,7 @@
 
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Refresh } from '@element-plus/icons-vue'
 import { getLoginLogs } from '@/api/auth'
 import { formatDateTime } from '@/utils/common'
@@ -84,7 +84,7 @@ const load = async () => {
     items.value = res.items || []
     total.value = res.total || 0
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '加载登录日志失败')
+    notifyError(error, '加载登录日志失败')
   } finally {
     loading.value = false
   }

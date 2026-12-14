@@ -41,7 +41,7 @@
           </el-button>
         </el-form-item>
         
-        <el-form-item>
+        <el-form-item v-if="allowRegister">
           <el-button 
             size="large" 
             @click="showRegister = true"
@@ -83,19 +83,31 @@
 </template>
 
 <script setup>
-import { ref, reactive } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, reactive, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { login, register } from '@/api/auth'
+import { login, register, getAuthConfig } from '@/api/auth'
 import { User, Lock } from '@element-plus/icons-vue'
 import { useUserStore } from '@/stores/user'
 
+const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 const loginFormRef = ref(null)
 const registerFormRef = ref(null)
 const loading = ref(false)
 const showRegister = ref(false)
+// 是否显示注册入口：按后端 GET /auth/config 的 allow_register；取不到时按关闭处理
+const allowRegister = ref(false)
+
+onMounted(async () => {
+  try {
+    const cfg = await getAuthConfig()
+    allowRegister.value = !!cfg?.allow_register
+  } catch (e) {
+    allowRegister.value = false
+  }
+})
 
 const loginForm = reactive({
   username: '',
@@ -154,9 +166,12 @@ const handleLogin = async () => {
     const res = await login(loginForm)
     userStore.setToken(res.access_token)
     ElMessage.success('登录成功')
-    router.push('/')
+    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
+      ? route.query.redirect
+      : '/'
+    router.push(redirect)
   } catch (error) {
-    ElMessage.error('登录失败')
+    /* 错误提示由请求拦截器统一给出（登录接口 401 → "用户名或密码错误"） */
   } finally {
     loading.value = false
   }
@@ -171,8 +186,8 @@ const handleRegister = async () => {
     ElMessage.success('注册成功，请登录')
     showRegister.value = false
   } catch (error) {
-    if (error === false || error?.fields) return // 表单校验失败，element 已提示
-    ElMessage.error(error?.response?.data?.detail || '注册失败')
+    // 表单校验失败由 element 提示；接口错误由请求拦截器统一提示
+    if (error === false || error?.fields) return
   }
 }
 </script>

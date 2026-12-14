@@ -73,7 +73,7 @@ async def get_dashboard_data(
     current_user: User = Depends(get_current_user)
 ):
     """获取 Dashboard 综合数据"""
-    from app.models import Project, TaskInstance, TaskStatus, Deploy, Node, Container
+    from app.models import Project, TaskInstance, TaskStatus, Node
     
     # 项目统计
     total_projects = db.query(Project).count()
@@ -88,19 +88,17 @@ async def get_dashboard_data(
         success_tasks = db.query(TaskInstance).filter(TaskInstance.status == TaskStatus.SUCCESS).count()
         success_rate = (success_tasks / total_tasks * 100)
     
-    # 部署统计
-    total_deploys = db.query(Deploy).count()
-    recent_deploys = db.query(Deploy).filter(
-        Deploy.created_at >= cn_now() - timedelta(days=7)
-    ).count()
+    # 部署统计：V3 删除。Deploy 表只由已删除的部署模块写入，不再统计，字段固定为 0 以兼容旧前端
+    total_deploys = 0
+    recent_deploys = 0
     
     # 节点统计
     total_nodes = db.query(Node).count()
     online_nodes = db.query(Node).filter(Node.status == 'online').count()
     
-    # 容器统计
-    total_containers = db.query(Container).count()
-    running_containers = db.query(Container).filter(Container.status == 'running').count()
+    # 容器统计：V3 删除。Container 表同上，不再统计
+    total_containers = 0
+    running_containers = 0
     
     return {
         "projects": {

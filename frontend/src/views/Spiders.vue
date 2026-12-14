@@ -285,6 +285,7 @@
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Plus, Grid, List, VideoPlay, Document, More, CircleCheck, CircleClose, Loading } from '@element-plus/icons-vue'
 import { getSpiders, deleteSpider, runSpider } from '@/api/spider'
 import { getProjects } from '@/api/project'
@@ -392,7 +393,7 @@ const loadProjects = async () => {
     projects.value = response.items || []
   } catch (error) {
     console.error('加载项目列表失败:', error)
-    ElMessage.error('加载项目列表失败')
+    notifyError(error, '加载项目列表失败')
   }
 }
 
@@ -409,7 +410,7 @@ const loadSpiders = async () => {
     spiders.value = response.items || []
     total.value = response.total || 0
   } catch (error) {
-    ElMessage.error('加载爬虫列表失败')
+    notifyError(error, '加载爬虫列表失败')
   } finally {
     loading.value = false
   }
@@ -490,7 +491,7 @@ const confirmRun = async () => {
     ElMessage.success('爬虫运行指令已发送')
     runDialogVisible.value = false
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '运行失败')
+    notifyError(error, '运行失败')
   } finally {
     runLoading.value = false
   }
@@ -508,7 +509,7 @@ const handleDelete = async (row) => {
     loadSpiders()
   } catch (error) {
     if (error !== 'cancel') {
-      ElMessage.error('删除失败')
+      notifyError(error, '删除失败')
     }
   }
 }

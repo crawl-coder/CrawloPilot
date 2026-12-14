@@ -21,15 +21,16 @@ cd "$PROJECT_ROOT"
 # 默认配置
 MODE="start"
 USE_CONDA=true
-ENV_FILE=".env"
+# 首次生成 .env 时使用的数据库：mysql（默认，读 .env.example）或 sqlite（--local）
+DB_PROFILE="mysql"
 
 # 解析参数
 while [[ $# -gt 0 ]]; do
     case $1 in
         --stop|-s)   MODE="stop"; shift ;;
         --restart|-r) MODE="restart"; shift ;;
-        --local|-l)  ENV_FILE=".env.example.local"; shift ;;
-        --remote|-p) ENV_FILE=".env.example"; shift ;;
+        --local|-l)  DB_PROFILE="sqlite"; shift ;;
+        --remote|-p) DB_PROFILE="mysql"; shift ;;
         --no-conda)  USE_CONDA=false; shift ;;
         --help|-h)
             echo "用法: ./start-dev.sh [选项]"
@@ -37,8 +38,10 @@ while [[ $# -gt 0 ]]; do
             echo "选项:"
             echo "  -s, --stop      停止服务"
             echo "  -r, --restart   重启服务"
-            echo "  -l, --local     使用本地配置 (.env.example.local)"
-            echo "  -p, --remote    使用远程配置 (.env.example) [默认]"
+            echo "  -l, --local     首次生成 .env 时使用本机 SQLite（无需 MySQL）"
+            echo "  -p, --remote    首次生成 .env 时使用 MySQL（.env.example 中的连接）[默认]"
+            echo ""
+            echo "  .env 已存在时不会被修改，以上两个选项只影响首次生成。"
             echo "  --no-conda      不使用 conda 虚拟环境"
             echo "  -h, --help      显示帮助"
             exit 0 ;;
@@ -59,12 +62,18 @@ stop_service() {
         local pid=$(cat "$pidfile")
         if kill -0 "$pid" 2>/dev/null; then
             # uvicorn --reload 是 supervisor + worker 双进程：只杀主进程会留下孤儿 worker
-            # 继续持有监听端口（旧代码继续服务，即"双监听/假停止"）。先杀子进程再杀主进程。
+            # 继续持有监听端口。先 TERM 子进程与主进程，等待最多 5 秒，仍未退出再强制结束
+            # （只针对 PID 文件里记录的本脚本启动的进程）。
             pkill -TERM -P "$pid" 2>/dev/null || true
-            kill "$pid" 2>/dev/null
-            sleep 1
-            pkill -9 -P "$pid" 2>/dev/null || true
-            kill -9 "$pid" 2>/dev/null || true
+            kill "$pid" 2>/dev/null || true
+            for _ in 1 2 3 4 5; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 1
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                pkill -9 -P "$pid" 2>/dev/null || true
+                kill -9 "$pid" 2>/dev/null || true
+            fi
             echo -e "  ${YELLOW}已停止 $name (PID: $pid)${NC}"
         else
             echo -e "  ${YELLOW}$name 进程不存在 (PID: $pid)${NC}"
@@ -73,10 +82,9 @@ stop_service() {
     else
         echo -e "  ${YELLOW}$name PID 文件不存在${NC}"
     fi
-    # 兜底：端口仍被占用则按端口清理，杜绝孤儿进程残留监听
+    # 不按端口杀进程（可能误杀别的服务）；只提示
     if [ -n "$port" ] && check_port "$port"; then
-        echo -e "  ${YELLOW}端口 $port 仍有残留进程，按端口清理...${NC}"
-        lsof -ti:"$port" | xargs kill -9 2>/dev/null || true
+        echo -e "  ${YELLOW}端口 $port 仍被占用（PID: $(lsof -ti:"$port" | tr '\n' ' ')），请确认后手动处理${NC}"
     fi
 }
 
@@ -134,10 +142,39 @@ activate_conda() {
 }
 
 setup_env() {
-    if [ ! -f .env ]; then
-        echo "  创建 .env (来源: $ENV_FILE)..."
-        cp "$ENV_FILE" .env
+    if [ -f .env ]; then
+        if [ "$DB_PROFILE" = "sqlite" ]; then
+            echo -e "  ${YELLOW}.env 已存在，--local 不生效（如需 SQLite，请在 .env 中设置 DATABASE_TYPE=sqlite）${NC}"
+        fi
+        return
     fi
+    echo "  创建 .env（来源: .env.example，数据库: ${DB_PROFILE}）..."
+    cp .env.example .env
+    # 首次生成时填入随机密钥与初始管理员口令（只写入 .env，不打印）；本地开发打开 DEBUG
+    python3 - "$DB_PROFILE" <<'PYEOF'
+import re, secrets, sys
+profile = sys.argv[1]
+path = ".env"
+text = open(path, encoding="utf-8").read()
+
+def set_var(text, key, value):
+    # 优先替换未注释的同名项，其次是被注释掉的示例行，都没有则追加
+    line = f"{key}={value}"
+    for pattern in (rf"^{key}=.*$", rf"^#\s*{key}=.*$"):
+        regex = re.compile(pattern, re.M)
+        if regex.search(text):
+            return regex.sub(lambda _m: line, text, count=1)
+    return text.rstrip("\n") + f"\n{line}\n"
+
+for key in ("JWT_SECRET_KEY", "CREDENTIAL_ENCRYPTION_KEY"):
+    text = set_var(text, key, secrets.token_urlsafe(48))
+text = set_var(text, "INITIAL_ADMIN_PASSWORD", secrets.token_urlsafe(12))
+text = set_var(text, "DEBUG", "true")
+if profile == "sqlite":
+    text = set_var(text, "DATABASE_TYPE", "sqlite")
+open(path, "w", encoding="utf-8").write(text)
+PYEOF
+    echo -e "  ${GREEN}已生成随机密钥；初始管理员口令见 .env 中的 INITIAL_ADMIN_PASSWORD${NC}"
 }
 
 # ====== 命令处理 ======
@@ -179,10 +216,13 @@ activate_conda
 echo -e "${BLUE}[2/7]${NC} 检查后端依赖..."
 cd backend
 if [ "$USE_CONDA" = true ]; then
-    pip install -r requirements.txt -q 2>/dev/null || \
-        echo -e "  ${YELLOW}部分依赖安装失败（可能已存在）${NC}"
+    PIP_BIN=pip
 else
-    pip3 install -r requirements.txt -q 2>/dev/null || true
+    PIP_BIN=pip3
+fi
+if ! "$PIP_BIN" install -r requirements.txt -q; then
+    echo -e "  ${RED}后端依赖安装失败（见上方输出）${NC}"
+    exit 1
 fi
 echo -e "${GREEN}  ✓ 后端依赖就绪${NC}"
 
@@ -191,31 +231,35 @@ echo -e "${BLUE}[3/7]${NC} 检查前端依赖..."
 cd ../frontend
 if [ ! -d "node_modules" ]; then
     echo "  安装前端依赖..."
-    npm install --silent
+    npm ci
 fi
 echo -e "${GREEN}  ✓ 前端依赖就绪${NC}"
 
 # 4. 数据库初始化
 echo -e "${BLUE}[4/7]${NC} 初始化数据库..."
 cd ../backend
-alembic upgrade head 2>/dev/null || echo -e "  ${YELLOW}迁移跳过（可能已是最新）${NC}"
-python init_db.py 2>/dev/null || true
+# scripts/migrate.py：空库 create_all + alembic stamp heads，已有库 alembic upgrade heads，
+# 然后幂等运行 init_db.py。任何一步失败都直接退出，不再吞掉错误。
+if ! python scripts/migrate.py; then
+    echo -e "  ${RED}✗ 数据库迁移 / 初始化失败（见上方输出）${NC}"
+    exit 1
+fi
 echo -e "${GREEN}  ✓ 数据库就绪${NC}"
 
 # 5. 清理旧进程
-echo -e "${BLUE}[5/7]${NC} 清理旧进程..."
-# 检查 8000 端口
-if check_port 18000; then
-    echo "  停止旧后端进程..."
-    lsof -ti:18000 | xargs kill -9 2>/dev/null || true
-    sleep 1
-fi
-if check_port 3000; then
-    echo "  停止旧前端进程..."
-    lsof -ti:3000 | xargs kill -9 2>/dev/null || true
-    sleep 1
-fi
-echo -e "${GREEN}  ✓ 端口已释放${NC}"
+echo -e "${BLUE}[5/7]${NC} 检查端口..."
+cd "$PROJECT_ROOT"
+# 只停止本脚本上次启动并记录在 PID 文件里的进程；不按端口 kill，避免误杀其他服务
+[ -f logs/backend.pid ] && stop_service backend
+[ -f logs/frontend.pid ] && stop_service frontend
+for port in 18000 3000; do
+    if check_port "$port"; then
+        echo -e "  ${RED}✗ 端口 $port 被其他进程占用（PID: $(lsof -ti:"$port" | tr '\n' ' ')），请先手动停止${NC}"
+        exit 1
+    fi
+done
+cd backend
+echo -e "${GREEN}  ✓ 端口空闲${NC}"
 
 # 6. 启动后端
 echo -e "${BLUE}[6/7]${NC} 启动后端服务..."
@@ -265,7 +309,7 @@ echo ""
 echo -e "${GREEN}访问地址:${NC}"
 echo -e "  ${CYAN}前端界面:${NC} http://localhost:3000"
 echo -e "  ${CYAN}API 文档:${NC} http://localhost:18000/docs"
-    echo -e "  ${CYAN}健康检查:${NC} http://localhost:18000/health"
+echo -e "  ${CYAN}健康检查:${NC} http://localhost:18000/health"
 echo ""
 echo -e "${GREEN}日志:${NC}"
 echo -e "  ${CYAN}tail -f logs/backend.log${NC}"

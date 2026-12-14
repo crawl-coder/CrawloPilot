@@ -181,6 +181,7 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Plus } from '@element-plus/icons-vue'
 import { getUsers, createUser, updateUser, deleteUser, resetPassword, toggleUserStatus, getRoles } from '@/api/user'
 import { formatDateTime } from '@/utils/common'
@@ -277,7 +278,7 @@ const loadUsers = async ({ page, size } = {}) => {
     currentPage.value = currentPageNum
     pageSize.value = pageSizeNum
   } catch (error) {
-    ElMessage.error('加载用户列表失败')
+    notifyError(error, '加载用户列表失败')
   } finally {
     loading.value = false
   }
@@ -335,11 +336,7 @@ const handleSubmit = async () => {
     resetUserForm()
     loadUsers()
   } catch (error) {
-    if (error.response?.data?.detail) {
-      ElMessage.error(error.response.data.detail)
-    } else {
-      ElMessage.error('操作失败')
-    }
+    notifyError(error, '操作失败')
   }
 }
 
@@ -354,11 +351,7 @@ const handleDelete = async (row) => {
     loadUsers()
   } catch (error) {
     if (error !== 'cancel') {
-      if (error.response?.data?.detail) {
-        ElMessage.error(error.response.data.detail)
-      } else {
-        ElMessage.error('删除失败')
-      }
+      notifyError(error, '删除失败')
     }
   }
 }
@@ -378,11 +371,7 @@ const handleResetPassword = async () => {
     ElMessage.success('密码重置成功')
     showPasswordDialog.value = false
   } catch (error) {
-    if (error.response?.data?.detail) {
-      ElMessage.error(error.response.data.detail)
-    } else {
-      ElMessage.error('密码重置失败')
-    }
+    notifyError(error, '密码重置失败')
   }
 }
 
@@ -398,11 +387,7 @@ const handleToggleStatus = async (row) => {
     loadUsers()
   } catch (error) {
     if (error !== 'cancel') {
-      if (error.response?.data?.detail) {
-        ElMessage.error(error.response.data.detail)
-      } else {
-        ElMessage.error('操作失败')
-      }
+      notifyError(error, '操作失败')
     }
   }
 }

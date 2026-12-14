@@ -1,87 +1,153 @@
-version: '3.8'
+# CrawloPilot 生产部署（单机）
+#
+# 用法：
+#   cp .env.example .env        # 按注释填好密钥与口令（标注"必须设置"的项缺失时 compose 会直接报错）
+#   docker compose up -d --build
+#   # 需要 Crawlo 分布式模式时，再启用 Redis（并在 .env 中设置 REDIS_PASSWORD 与 REDIS_URL）：
+#   docker compose --profile distributed up -d
+#
+# 启动顺序：mysql（健康）→ migrate（一次性，成功退出）→ api-server（健康）→ frontend
+# 要求 Docker Compose v2.20+（depends_on 的 required: false）。
+#
+# 说明：
+# - MySQL / Redis 不映射到宿主机端口，只在内部网络可达；备份见 scripts/backup_database.sh。
+# - 源码不挂载进容器，改代码后需要重新 build。
+# - 上传的爬虫代码与任务日志放在命名卷 uploads（容器内 /data/uploads），不在代码目录下。
+# - CREDENTIAL_ENCRYPTION_KEY 一旦丢失，库里保存的 Git / SSH 凭据将无法解密，务必与数据库一起备份。
+
+x-backend-env: &backend-env
+  # 必须设置的密钥与口令（缺失时 compose 报错退出，不会用默认值启动）
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?必须设置 JWT_SECRET_KEY}
+  CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?必须设置 CREDENTIAL_ENCRYPTION_KEY}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:?必须设置 MYSQL_PASSWORD}
+  INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:?必须设置 INITIAL_ADMIN_PASSWORD}
+  # 容器内固定值（覆盖 .env 中面向本地开发的取值）
+  DEBUG: "false"
+  DATABASE_TYPE: mysql
+  MYSQL_HOST: mysql
+  MYSQL_PORT: "3306"
+  MYSQL_USER: ${MYSQL_USER:-crawlopilot}
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-crawlopilot}
+  UPLOAD_DIR: /data/uploads
+
+x-backend-build: &backend-build
+  # 构建上下文是仓库根目录：镜像里需要 agent/crawlo_agent.py（一键部署 Agent 用）
+  context: .
+  dockerfile: backend/Dockerfile
 
 services:
-  # FastAPI 后端服务 (2 实例)
-  api-server:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    environment:
-      - MYSQL_HOST=mysql
-      - MYSQL_PORT=3306
-      - MYSQL_USER=crawlopilot
-      - MYSQL_PASSWORD=crawlopilot123
-      - MYSQL_DATABASE=crawlopilot
-      - SECRET_KEY=${SECRET_KEY:-your-secret-key-change-in-production}
-      - REDIS_URL=redis://redis:6379/0
-    volumes:
-      - ./backend:/app
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks:
-      - crawlopilot-network
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:18000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  # MySQL 数据库
+  # MySQL 8
   mysql:
     image: mysql:8.0
     environment:
-      - MYSQL_ROOT_PASSWORD=root123
-      - MYSQL_DATABASE=crawlopilot
-      - MYSQL_USER=crawlopilot
-      - MYSQL_PASSWORD=crawlopilot123
-    ports:
-      - "3306:3306"
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?必须设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-crawlopilot}
+      MYSQL_USER: ${MYSQL_USER:-crawlopilot}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?必须设置 MYSQL_PASSWORD}
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
     volumes:
       - mysql-data:/var/lib/mysql
-      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql
     networks:
       - crawlopilot-network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
+      start_period: 30s
 
-  # Redis（Wave D：分布式模式基础设施）
+  # 一次性迁移与初始化（成功后退出，api-server 等它成功完成才启动）
+  # P0 做法（V3 P1 重建迁移基线后改为单纯的 alembic upgrade head）：
+  #   alembic 当前有两个 head，空库执行 upgrade head 会失败，因此 scripts/migrate.py：
+  #   - 空库：create_all 按模型建表，再 alembic stamp heads；
+  #   - 已有库：alembic upgrade heads，再 create_all 补建缺失的表；
+  #   - 最后幂等地运行 init_db.py（默认团队、角色、管理员；管理员口令取 INITIAL_ADMIN_PASSWORD）。
+  #   任何一步失败都以非 0 退出，api-server 不会启动。
+  migrate:
+    build: *backend-build
+    image: crawlopilot-backend:local
+    command: ["python", "scripts/migrate.py"]
+    env_file: .env
+    environment:
+      <<: *backend-env
+      # 迁移进程不启动调度器、健康检查等后台任务
+      BACKGROUND_TASKS_ENABLED: "false"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - crawlopilot-network
+    restart: "no"
+
+  # FastAPI 后端
+  api-server:
+    build: *backend-build
+    image: crawlopilot-backend:local
+    env_file: .env
+    environment:
+      <<: *backend-env
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      mysql:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+        required: false   # 只在启用 distributed profile 时等待 Redis
+    networks:
+      - crawlopilot-network
+    restart: unless-stopped
+    healthcheck:
+      # 镜像里没有 curl，用 python 标准库探测
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # Redis（可选）：只在 Crawlo 分布式模式（single/multi_node_distributed）与任务心跳存储中使用；
+  # 未配置 REDIS_URL 时平台退化为 standalone，不影响单机任务。
+  # 启用：.env 中设置 REDIS_PASSWORD 与 REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/0，
+  # 然后 docker compose --profile distributed up -d
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    profiles: ["distributed"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - 'test -n "$$REDIS_PASSWORD" || { echo "REDIS_PASSWORD 必须设置" >&2; exit 1; }; exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes'
     volumes:
       - redis-data:/data
     networks:
       - crawlopilot-network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  # Vue3 前端
+  # Vue3 前端（nginx：静态文件 + 反向代理 /api/ 与 /ws/）
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
     ports:
-      - "8080:80"
+      - "${FRONTEND_PORT:-8080}:80"
     depends_on:
-      - api-server
+      api-server:
+        condition: service_healthy
     networks:
       - crawlopilot-network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:80"]
+      # nginx:alpine 没有 curl，用 busybox wget
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -89,6 +155,7 @@ services:
 volumes:
   mysql-data:
   redis-data:
+  uploads:
 
 networks:
   crawlopilot-network:

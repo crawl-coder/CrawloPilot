@@ -83,12 +83,6 @@
               </span>
             </div>
             <div class="status-item">
-              <span class="status-label">容器</span>
-              <span class="status-value">
-                运行 {{ stats.runningContainers }}<span class="status-divider">/</span>共 {{ stats.totalContainers }}
-              </span>
-            </div>
-            <div class="status-item">
               <span class="status-label">任务分布</span>
               <span class="status-value">
                 成功 {{ taskDist.success }} · 失败 {{ taskDist.failed }} · 运行中 {{ taskDist.running }}
@@ -123,9 +117,7 @@ const stats = ref({
   todayTasks: 0,
   successRate: 0,
   onlineNodes: 0,
-  totalNodes: 0,
-  totalContainers: 0,
-  runningContainers: 0
+  totalNodes: 0
 })
 const taskDist = ref({ success: 0, failed: 0, running: 0 })
 const recentTasks = ref([])
@@ -165,8 +157,6 @@ const loadData = async () => {
       stats.value.successRate = d.tasks?.success_rate || 0
       stats.value.totalNodes = d.nodes?.total || 0
       stats.value.onlineNodes = d.nodes?.online || 0
-      stats.value.totalContainers = d.containers?.total || 0
-      stats.value.runningContainers = d.containers?.running || 0
     }
 
     if (spidersData.status === 'fulfilled') {

@@ -234,6 +234,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { notifyError } from '@/api/request'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import {
   getSchedules, createSchedule, updateSchedule, enableSchedule, disableSchedule,
@@ -387,7 +388,7 @@ const submitCreate = async () => {
     createVisible.value = false
     await loadSchedules()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '创建失败')
+    notifyError(error, '创建失败')
   } finally {
     creating.value = false
   }
@@ -402,7 +403,7 @@ const loadSchedules = async () => {
     }
     schedules.value = await getSchedules(params)
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '加载定时任务失败')
+    notifyError(error, '加载定时任务失败')
   } finally {
     loading.value = false
   }
@@ -420,7 +421,7 @@ const toggle = async (row) => {
     }
     await loadSchedules()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '操作失败')
+    notifyError(error, '操作失败')
   } finally {
     togglingId.value = null
   }
@@ -431,7 +432,7 @@ const runNow = async (row) => {
     await runScheduleNow(row.id)
     ElMessage.success('已触发立即执行')
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '触发失败')
+    notifyError(error, '触发失败')
   }
 }
 
@@ -448,7 +449,7 @@ const remove = async (row) => {
     ElMessage.success('已删除')
     await loadSchedules()
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '删除失败')
+    notifyError(error, '删除失败')
   }
 }
 
@@ -459,7 +460,7 @@ const showHistory = async (row) => {
   try {
     history.value = await getScheduleHistory(row.id)
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '加载历史失败')
+    notifyError(error, '加载历史失败')
     history.value = []
   } finally {
     historyLoading.value = false

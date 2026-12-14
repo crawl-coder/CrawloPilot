@@ -138,6 +138,7 @@ class ProjectVersionStatus(str, enum.Enum):
 
 
 class ProjectVersion(Base):
+    # V3 删除：项目版本接口已删除。P0 不加迁移，表与模型暂留，代码中已无读写；P1 随迁移一并删除（见 docs/v3-refactor-plan.md）
     __tablename__ = "project_version"
     
     id = Column(BigInteger, primary_key=True, autoincrement=True)
@@ -365,7 +366,7 @@ class EnvironmentConfig(Base):
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
 
-# ==================== Phase 2: 部署引擎 ====================
+# ==================== Phase 2: 部署引擎（V3 删除，模型暂留） ====================
 
 class DeployStatus(str, enum.Enum):
     PENDING = "pending"
@@ -383,6 +384,7 @@ class DeployStrategy(str, enum.Enum):
 
 
 class Deploy(Base):
+    # V3 删除：部署模块（deploy.py / deploy_service.py）已删除。P0 不加迁移，表与模型暂留，代码中已无读写；P1 随迁移一并删除（见 docs/v3-refactor-plan.md）
     __tablename__ = "deploy"
     
     id = Column(BigInteger, primary_key=True, autoincrement=True)
@@ -499,6 +501,7 @@ class ContainerStatus(str, enum.Enum):
 
 
 class Container(Base):
+    # V3 删除：只由已删除的部署模块写入，统计与排空不再读取。P0 不加迁移，表与模型暂留，代码中已无读写；P1 随迁移一并删除（见 docs/v3-refactor-plan.md）
     __tablename__ = "container"
     
     id = Column(BigInteger, primary_key=True, autoincrement=True)
