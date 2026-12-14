@@ -6,6 +6,49 @@
 
 ## [Unreleased]
 
+### V3 P0 止血版（2026-12-15）
+
+V3 重构的第一阶段，计划见 [docs/v3-refactor-plan.md](docs/v3-refactor-plan.md)，升级须知见
+[docs/releases/upgrade-v3-p0.md](docs/releases/upgrade-v3-p0.md)。**升级前务必阅读升级须知**：
+密钥、compose、Agent 回连端口、本地执行开关都有不兼容变化。
+
+#### Security
+- 资源按团队归属校验：普通用户只能访问所属团队的项目及其爬虫、任务、调度、文件、Git、日志，越权一律 404；WebSocket 连接时校验用户状态与任务归属；审计日志仅管理员可读。（过渡：未加入任何团队的用户视为默认团队成员，P1 团队管理上线后移除）
+- 代码包安全解压：拒绝链接、设备、FIFO、绝对路径与 `..`，限制解压大小与文件数，跳过 `.git`；上传流式读取，100 MB 上限。
+- 文件接口改用 realpath + commonpath 判断，禁止 `.git`、符号链接、空路径与根目录；不再回退到相邻爬虫目录。
+- Git：远程地址只允许 https / ssh / `user@host:path`，命令中 URL 前加 `--`，禁用仓库 hooks 与 fsmonitor，只允许 https/ssh 传输，错误回显脱敏。
+- 节点接口不再返回 Agent 令牌（仅创建时返回一次，新增令牌轮换接口）；Agent 任务接口校验任务属于本节点；令牌常量时间比较。
+- 响应脱敏：爬虫不再返回 Git 凭据，用户列表不再返回密码哈希与个人凭据，告警 Webhook 对非管理员脱敏；共享 Git 凭据仅管理员可引用。
+- 本地执行器默认关闭（`LOCAL_EXECUTOR_ENABLED`），开启后仅管理员可用；子进程环境变量改为白名单，不再继承控制面密钥。
+- 账号：重置密码改用请求体（query 方式弃用）；密码 8 位以上、72 字节以内；管理员不能停用自己或移除自己的管理员角色，系统至少保留一个启用的管理员；停用用户登录返回 403；未知用户名的登录失败只记录截断值；`/health` 不再暴露密钥告警与数据库错误（详情见管理员接口 `/monitoring/health/detail`）。
+- 启动校验：拒绝示例密钥、长度不足 32 或两把密钥相同，DEBUG 模式不再放宽；初始管理员口令取 `INITIAL_ADMIN_PASSWORD` 或随机生成，不再是 admin123。
+- 依赖升级：fastapi 0.168 / starlette 1.x、python-multipart 0.0.34、cryptography 51；PyJWT 替换 python-jose（并修正 token 实际有效期多出 8 小时的问题）；基础镜像 Python 3.12；前端 `npm audit` 生产依赖 0 漏洞。
+
+#### Fixed
+- 运行命令统一为 `python -m crawlo.cli run <spider>`（入口为空或 run.py），工作目录自动定位到 `crawlo.cfg` 所在目录：修复 Crawlo 1.8 项目"成功、0 条数据"；移除 SSH 中不存在的 crawlo 模块探测。
+- 读取运行中任务的日志不再阻塞整个服务；日志过滤先过滤后截取，大文件从尾部读取。
+- 任务超时可配置并真正下发到本地 / SSH / Docker / Agent（请求 → 爬虫配置 → `DEFAULT_TASK_TIMEOUT_SECONDS`，0 不限）；调度的超时字段生效。
+- 指标解析合并为一份：errors 按 Crawlo 日志 ERROR 行统计，统计取最终值；Crawlo 关闭原因为 error 时判为失败（即使退出码为 0）。
+- 停止任务找不到进程时不再误标为已取消；排队中的 Agent 任务可直接取消；暂停中的任务可停止。
+- 间隔调度以创建时间为锚点（重启不再重置）；立即执行失败时返回原因；编辑调度可清空节点。
+- 告警事件名与规则类型对齐，任务失败 / 超时规则可触发，任务类规则按爬虫冷却；告警引擎在启动对账前注册。
+- Agent：无输出时停止指令也能及时生效；依赖安装失败直接判失败；无任务时按轮询间隔休眠；日志增量上报不再重复；本地判超时。
+- 节点连接测试失败时误报成功；仪表盘不再读取死表。
+- 前端：WebSocket 有界重连，任务终态 / 鉴权失败 / 离开页面后不再重连；远程任务继续轮询日志；401 区分"密码错误"与"登录过期"；统一错误提示（不再重复弹出）。
+
+#### Changed
+- docker-compose：必填密钥（`:?`）、移除 MySQL/Redis 宿主机端口映射、Redis 改为可选 profile 并启用密码、不再挂载源码、uploads 命名卷、新增一次性 migrate 服务、健康检查不依赖 curl；后端 18000 不再对外暴露，统一经 nginx 8080。
+- 后端镜像非 root 运行；nginx 上传上限 120m、代理 `/ws`、`/api` 关闭缓冲与长超时、安全响应头。
+- `.env.example` 密钥留空、`DEBUG=false`、移除 MinIO；`start-dev.sh` 的 `--local` 改为 SQLite 模式、不再吞错、不再按端口强杀进程。
+- 备份脚本同时备份 uploads 并输出凭据加密密钥指纹（不再复制 `.env`）。
+- 前端 Element Plus 与 highlight.js 按需引入（入口包 1060 KB → 270 KB）；构建需要 Node ≥ 20.19。
+- 分布式运行暂不可用（返回 501），V3 重做。
+- 新增进程内测试框架 `backend/tests/`（SQLite + TestClient，276 例），CI 运行。
+
+#### Removed
+- 部署模块（`/deploy/*`）、项目文件接口（`/projects/{id}/files*`）、项目版本接口（`/projects/{id}/versions`）、`log_collector`、`spider-runner/` 与 `docker/spider-runner/`、`docker/mysql/init.sql`；MinIO 配置；未使用的 python-jose、passlib、minio、boto3 与前端 echarts、monaco 依赖。
+- `examples/ofweek_standalone`（含真实凭据，见升级须知），新增最小 Crawlo 1.8 示例 `examples/hello_crawlo`。
+
 ### Added
 
 - **任务对账模块 `task_reconciler.py`（V2 计划 A1/A2/A3）**：`lifespan` 启动时扫描遗留
