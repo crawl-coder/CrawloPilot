@@ -1,0 +1,59 @@
+2026-12-15 07:07:00,349 - [crawlo.framework] - INFO: Crawlo Framework Started 1.8.0rc1.dev0
+2026-12-15 07:07:00,349 - [crawlo.framework] - INFO: Run mode: standalone, Queue type: memory
+2026-12-15 07:07:00,351 - [crawler.process] - INFO: Starting spider: news
+2026-12-15 07:07:00,370 - [LogIntervalExtension] - INFO: LogIntervalExtension initialized: LOG_INTERVAL=60 seconds
+2026-12-15 07:07:00,370 - [ExtensionManager] - INFO: Enabled extensions: 
+['crawlo.extensions.LogIntervalExtension',
+ 'crawlo.extensions.LogStats',
+ 'crawlo.extensions.CustomLoggerExtension',
+ 'crawlo.extensions.HealthCheckExtension',
+ 'crawlo.extensions.EventloopLagProbe']
+2026-12-15 07:07:00,375 - [QueueManager] - INFO: Dedup filter:  crawlo.filters.MemoryFilter   (persistence=OFF (memory-only))
+2026-12-15 07:07:00,375 - [QueueManager] - INFO: Dedup pipeline: crawlo.pipelines.MemoryDedupPipeline   (persistence=OFF (memory-only))
+2026-12-15 07:07:00,375 - [Scheduler] - INFO: enabled filters: crawlo.filters.MemoryFilter
+2026-12-15 07:07:00,415 - [MiddlewareManager] - INFO: Enabled middlewares:
+{
+  'crawlo.middleware.ResponseFilterMiddleware': 700,
+  'crawlo.middleware.ResponseCodeMiddleware': 650,
+  'crawlo.middleware.RetryMiddleware': 600,
+  'crawlo.middleware.DynamicRenderMiddleware': 350,
+  'crawlo.middleware.DefaultHeaderMiddleware': 300,
+  'crawlo.middleware.DownloadDelayMiddleware': 200,
+  'crawlo.middleware.RequestIgnoreMiddleware': 100
+}
+2026-12-15 07:07:00,417 - [AioHttpDownloader] - INFO: AioHttpDownloader initialized with timeout 15s (total=15s, connect=5.0s, sock_read=7.5s, sock_connect=5.0s)
+2026-12-15 07:07:00,417 - [HybridDownloader] - INFO: enabled downloader: HybridDownloader (protocol: AioHttpDownloader, dynamic: lazy-loaded)
+2026-12-15 07:07:00,417 - [MemoryDedupPipeline] - INFO: Memory deduplication pipeline initialized
+2026-12-15 07:07:00,417 - [PipelineManager] - INFO: enabled pipelines: {'crawlo.pipelines.MemoryDedupPipeline': 1}
+2026-12-15 07:07:00,417 - [MiddlewareManager] - INFO: MiddlewareManager initialized with 7 middlewares
+2026-12-15 07:07:00,417 - [news] - INFO: Spider news opened
+2026-12-15 07:07:00,417 - [crawlo.extensions.logging] - INFO: CustomLoggerExtension: Logging initialized. LOG_FILE=logs/demo_p0b.log, LOG_LEVEL=INFO
+2026-12-15 07:07:00,419 - [RuntimeEngine] - INFO: All requests finished, preparing to exit
+2026-12-15 07:07:00,419 - [MiddlewareManager] - INFO: MiddlewareManager closed
+2026-12-15 07:07:00,420 - [StatsCollector] - INFO: news stats: 
+{'concurrency_limit': 8,
+ 'concurrency_utilization': 50.0,
+ 'dedup/cleanup_count': 1,
+ 'dedup/new_count': 3,
+ 'dedup/process_time': 0.0,
+ 'elapsed_time': '0.42s',
+ 'end_time': '2026-12-15 07:07:00',
+ 'item_successful_count': 3,
+ 'items_per_minute': 428.46,
+ 'max_concurrent_seen': 4,
+ 'pages_per_minute': 571.28,
+ 'queue/backlog': 0,
+ 'queue/pending_count': 0,
+ 'queue_size': 0,
+ 'reason': 'finished',
+ 'request_scheduler_count': 4,
+ 'response_received_count': 4,
+ 'response_status_code/2xx': 4,
+ 'response_status_code/success_count': 4,
+ 'response_total_bytes': 875,
+ 'spider_name': 'news',
+ 'start_time': '2026-12-15 07:07:00'}
+
+╭──────────────────────────────────── 完成 ────────────────────────────────────╮
+│ 爬虫 'news' 运行完成！                                                       │
+╰──────────────────────────────────────────────────────────────────────────────╯

@@ -325,6 +325,7 @@ async def agent_get_tasks(
                     "entry_file": task.spider.entry_file if task.spider else None,
                     "args": (task.stats or {}).get("args"),
                     "env": (task.stats or {}).get("env"),
+                    "timeout_seconds": (task.stats or {}).get("timeout_seconds"),
                     "code_digest": _code_digest(
                         existing_spider_code_dir(task.spider.project_id, task.spider_id)
                         if task.spider else ""

@@ -13,9 +13,9 @@ class TaskCreate(BaseModel):
     git_url: Optional[str] = Field(None, description="Git 仓库地址")
     git_branch: Optional[str] = Field("main", description="Git 分支")
     node_id: Optional[str] = Field(None, description="节点 ID")
-    memory_limit: Optional[str] = Field("512m", description="内存限制")
+    memory_limit: Optional[str] = Field(None, description="内存限制（如 512m；空=本地不限，Docker 默认 512m）")
     cpu_limit: Optional[float] = Field(1.0, description="CPU 限制")
-    timeout: Optional[int] = Field(3600, description="超时时间(秒)")
+    timeout: Optional[int] = Field(None, description="超时时间(秒)；空=取爬虫配置或 DEFAULT_TASK_TIMEOUT_SECONDS，0=不限")
     # D4：分布式模式（默认 standalone，不影响 V1 行为）
     distribution_mode: Optional[str] = Field("standalone", description="standalone / single_node_distributed / multi_node_distributed")
     shared_redis_url: Optional[str] = Field(None, description="模式 C 共享 Redis 地址")

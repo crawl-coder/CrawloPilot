@@ -1,0 +1,59 @@
+2026-12-15 07:07:00,517 - [crawlo.framework] - INFO: Crawlo Framework Started 1.8.0rc1.dev0
+2026-12-15 07:07:00,517 - [crawlo.framework] - INFO: Run mode: standalone, Queue type: memory
+2026-12-15 07:07:00,519 - [crawler.process] - INFO: Starting spider: broken
+2026-12-15 07:07:00,528 - [LogIntervalExtension] - INFO: LogIntervalExtension initialized: LOG_INTERVAL=60 seconds
+2026-12-15 07:07:00,528 - [ExtensionManager] - INFO: Enabled extensions: 
+['crawlo.extensions.LogIntervalExtension',
+ 'crawlo.extensions.LogStats',
+ 'crawlo.extensions.CustomLoggerExtension',
+ 'crawlo.extensions.HealthCheckExtension',
+ 'crawlo.extensions.EventloopLagProbe']
+2026-12-15 07:07:00,530 - [QueueManager] - INFO: Dedup filter:  crawlo.filters.MemoryFilter   (persistence=OFF (memory-only))
+2026-12-15 07:07:00,530 - [QueueManager] - INFO: Dedup pipeline: crawlo.pipelines.MemoryDedupPipeline   (persistence=OFF (memory-only))
+2026-12-15 07:07:00,530 - [Scheduler] - INFO: enabled filters: crawlo.filters.MemoryFilter
+2026-12-15 07:07:00,566 - [MiddlewareManager] - INFO: Enabled middlewares:
+{
+  'crawlo.middleware.ResponseFilterMiddleware': 700,
+  'crawlo.middleware.ResponseCodeMiddleware': 650,
+  'crawlo.middleware.RetryMiddleware': 600,
+  'crawlo.middleware.DynamicRenderMiddleware': 350,
+  'crawlo.middleware.DefaultHeaderMiddleware': 300,
+  'crawlo.middleware.DownloadDelayMiddleware': 200,
+  'crawlo.middleware.RequestIgnoreMiddleware': 100
+}
+2026-12-15 07:07:00,567 - [AioHttpDownloader] - INFO: AioHttpDownloader initialized with timeout 15s (total=15s, connect=5.0s, sock_read=7.5s, sock_connect=5.0s)
+2026-12-15 07:07:00,567 - [HybridDownloader] - INFO: enabled downloader: HybridDownloader (protocol: AioHttpDownloader, dynamic: lazy-loaded)
+2026-12-15 07:07:00,567 - [MemoryDedupPipeline] - INFO: Memory deduplication pipeline initialized
+2026-12-15 07:07:00,567 - [PipelineManager] - INFO: enabled pipelines: {'crawlo.pipelines.MemoryDedupPipeline': 1}
+2026-12-15 07:07:00,567 - [MiddlewareManager] - INFO: MiddlewareManager initialized with 7 middlewares
+2026-12-15 07:07:00,567 - [broken] - INFO: Spider broken opened
+2026-12-15 07:07:00,567 - [RuntimeEngine] - ERROR: start_requests 抛出异常，停止生成种子: 故意抛出的 start_requests 错误
+Traceback (most recent call last):
+  File "/opt/crawlo/crawlo/core/runtime/seeds.py", line 63, in run
+    request = next(engine._start_requests_source)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/demo_p0b/demo_p0b/spiders/broken.py", line 10, in start_requests
+    raise RuntimeError("故意抛出的 start_requests 错误")
+RuntimeError: 故意抛出的 start_requests 错误
+2026-12-15 07:07:00,570 - [crawlo.extensions.logging] - INFO: CustomLoggerExtension: Logging initialized. LOG_FILE=logs/demo_p0b.log, LOG_LEVEL=INFO
+2026-12-15 07:07:01,572 - [RuntimeEngine] - INFO: All requests finished, preparing to exit
+2026-12-15 07:07:01,573 - [MiddlewareManager] - INFO: MiddlewareManager closed
+2026-12-15 07:07:01,578 - [StatsCollector] - INFO: broken stats: 
+{'concurrency_limit': 8,
+ 'concurrency_utilization': 0.0,
+ 'dedup/cleanup_count': 1,
+ 'elapsed_time': '1.57s',
+ 'end_time': '2026-12-15 07:07:01',
+ 'items_per_minute': 0.0,
+ 'max_concurrent_seen': 0,
+ 'pages_per_minute': 0.0,
+ 'queue/backlog': 0,
+ 'queue/pending_count': 0,
+ 'queue_size': 0,
+ 'reason': 'error',
+ 'spider_name': 'broken',
+ 'start_time': '2026-12-15 07:07:00'}
+
+╭──────────────────────────────────── 完成 ────────────────────────────────────╮
+│ 爬虫 'broken' 运行完成！                                                     │
+╰──────────────────────────────────────────────────────────────────────────────╯

@@ -155,9 +155,12 @@ class SchedulerService:
         if self.scheduler.get_job(job_id):
             self.scheduler.remove_job(job_id)
 
-    def run_now(self, schedule_id: int):
-        """立即执行一次（不改变周期；忽略 enabled 状态；不占幂等槽位）"""
-        self._fire_schedule(schedule_id, ignore_enabled=True, expected_run_at=None)
+    def run_now(self, schedule_id: int) -> dict:
+        """立即执行一次（不改变周期；忽略 enabled 状态；不占幂等槽位）。
+
+        返回 {"ok": bool, "task_id"?, "reason"?}；被并发守卫拦截或创建失败时 ok=False 并给出原因。
+        """
+        return self._fire_schedule(schedule_id, ignore_enabled=True, expected_run_at=None)
 
     @staticmethod
     def _job_id(schedule_id: int) -> str:
@@ -199,16 +202,29 @@ class SchedulerService:
                 return None
         if sched.schedule_type == ScheduleType.INTERVAL:
             seconds = sched.interval_seconds or 60
-            return IntervalTrigger(seconds=seconds)
+            # 锚点：以调度创建时间为相位起点，重启 / 编辑不再重置相位（下一次 = 锚点 + k × 间隔）
+            return IntervalTrigger(seconds=seconds, start_date=self._interval_anchor(sched),
+                                   timezone=ZoneInfo(DEFAULT_TZ))
         if sched.schedule_type == ScheduleType.ONCE:
             if not sched.run_at:
                 return None
             return DateTrigger(run_date=sched.run_at, timezone=tz)
         return None
 
+    @staticmethod
+    def _interval_anchor(sched: Schedule) -> datetime:
+        """间隔调度的相位锚点（库里的时间统一是北京时间 naive）。
+
+        用 created_at：它不随编辑、重启或任务完成变化。没有时退回上次触发时间，再退回当前时间。
+        （不用 last_run_at：它会被任务完成时间覆盖，不是触发时刻。）
+        """
+        anchor = sched.created_at or sched.last_run_at or cn_now()
+        return anchor.replace(tzinfo=ZoneInfo(DEFAULT_TZ)) if anchor.tzinfo is None else anchor
+
     def _sync_next_run_time(self, db, sched: Schedule):
         job = self.scheduler.get_job(self._job_id(sched.id))
-        if job and job.next_run_time:
+        # 调度器未启动时 job 处于 pending，没有 next_run_time 属性
+        if job and getattr(job, "next_run_time", None):
             # 统一存储北京时间（Asia/Shanghai）naive，与数据库其他时间一致
             sched.next_run_time = job.next_run_time.astimezone(
                 ZoneInfo(DEFAULT_TZ)
@@ -218,14 +234,15 @@ class SchedulerService:
 
     # ==================== 触发 ====================
 
-    def _fire_schedule(self, schedule_id: int, ignore_enabled: bool = False, expected_run_at=None):
+    def _fire_schedule(self, schedule_id: int, ignore_enabled: bool = False, expected_run_at=None) -> dict:
+        """触发一次调度，返回 {"ok": bool, "task_id"?, "mode"?, "reason"?}"""
         db = SessionLocal()
         try:
             sched = db.query(Schedule).get(schedule_id)
             if not sched:
-                return
+                return {"ok": False, "reason": "调度不存在"}
             if not ignore_enabled and not sched.enabled:
-                return
+                return {"ok": False, "reason": "调度已停用"}
 
             # 并发守卫：同调度运行中/等待任务数 >= max_concurrency 则跳过
             running = db.query(TaskInstance).filter(
@@ -233,10 +250,12 @@ class SchedulerService:
                 TaskInstance.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
             ).count()
             if running >= (sched.max_concurrency or 1):
-                logger.warning(
-                    f"调度 {schedule_id} 触发被并发守卫拦截（运行中 {running} >= {sched.max_concurrency}）"
+                reason = (
+                    f"调度并发守卫：该调度运行中 / 排队中的任务 {running} 个，"
+                    f"已达上限 {sched.max_concurrency or 1}"
                 )
-                return
+                logger.warning(f"调度 {schedule_id} 触发被拦截: {reason}")
+                return {"ok": False, "reason": reason, "blocked": True}
 
             # 周期触发用当前时刻占幂等槽位；run-now 传 None（MySQL 唯一索引允许多个 NULL，不撞周期触发）
             if expected_run_at is None and not ignore_enabled:
@@ -250,6 +269,11 @@ class SchedulerService:
                 spider_cfg = sched.spider.schedule_config or {}
                 if isinstance(spider_cfg, dict):
                     sched_cfg = spider_cfg
+            # 本地执行的权限按调度创建人判断（调度器没有登录用户）
+            actor = None
+            if sched.created_by:
+                from app.models import User
+                actor = db.query(User).get(sched.created_by)
             result = create_and_run_task(
                 db,
                 spider_id=sched.spider_id,
@@ -258,6 +282,9 @@ class SchedulerService:
                 expected_run_at=expected_run_at,
                 task_args=sched_cfg.get("args"),
                 task_env=sched_cfg.get("env"),
+                # Schedule.timeout_seconds 下发（0 表示不限；为空时按爬虫配置 / 全局默认）
+                timeout_seconds=sched.timeout_seconds,
+                actor=actor,
             )
 
             sched.last_run_at = cn_now()
@@ -276,12 +303,15 @@ class SchedulerService:
                 f"调度 {schedule_id} 触发成功: task={result['task_id']}, "
                 f"mode={result.get('mode')}"
             )
+            return {"ok": True, "task_id": result["task_id"], "mode": result.get("mode")}
         except Exception as e:
-            logger.error(f"调度 {schedule_id} 触发失败: {e}", exc_info=True)
+            logger.error(f"调度 {schedule_id} 触发失败: {e}", exc_info=not isinstance(e, ValueError))
+            db.rollback()
             sched = db.query(Schedule).get(schedule_id)
             if sched:
                 sched.last_run_status = "failed"
                 db.commit()
+            return {"ok": False, "reason": str(e) or e.__class__.__name__, "blocked": "并发守卫" in str(e)}
         finally:
             db.close()
 

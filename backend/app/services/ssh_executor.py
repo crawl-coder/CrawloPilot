@@ -9,7 +9,6 @@ SSH 远程爬虫执行器
 
 import os
 import asyncio
-import re
 import io
 import stat
 import logging
@@ -30,6 +29,8 @@ from paramiko import SSHClient, AutoAddPolicy, RejectPolicy, RSAKey, Ed25519Key
 from app.core.database import SessionLocal
 from app.models import TaskInstance, TaskStatus, Node, Spider, DeployMode
 from app.core.config import settings
+from app.services.crawlo_command import build_run_command, project_subdir
+from app.services.crawlo_metrics import CrawlMetrics, parse_metrics, judge_result
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,7 @@ class SshTaskConfig:
     ssh_pwd: Optional[str] = None
     ssh_key: Optional[str] = None
 
-    # 入口文件（如 run.py），可选，不指定则尝试自动发现
+    # 入口文件：空或 run.py → python -m crawlo.cli run <spider>；其他脚本 → python <entry_file>
     entry_file: Optional[str] = None
 
     # 爬虫名称 (用于 crawlo run spider_name)
@@ -74,8 +75,8 @@ class SshTaskConfig:
     # 远程工作目录（不指定则自动生成）
     remote_workspace: Optional[str] = None
 
-    # 超时配置
-    timeout: int = 3600  # 1小时
+    # 超时（秒），None 或 0 表示不限（由 task_service 统一解析后下发）
+    timeout: Optional[int] = None
 
     # 环境变量
     extra_env: Dict[str, str] = field(default_factory=dict)
@@ -318,6 +319,8 @@ class SshSpiderProcess:
         self.pages_crawled: int = 0
         self.items_scraped: int = 0
         self.errors_count: int = 0
+        self.close_reason: Optional[str] = None
+        self.exit_code: Optional[int] = None
 
     def _ensure_python(self) -> bool:
         """确保远程服务器上有可用的 Python"""
@@ -497,17 +500,17 @@ class SshSpiderProcess:
                     for k, v in config.extra_env.items()
                 )
                 start_cmd = exports + " " + start_cmd
-            if config.args:
-                start_cmd = start_cmd + " " + " ".join(
-                    shlex.quote(a) for a in shlex.split(config.args)
-                )
 
             # 6. 通过 nohup 启动（获取 PID）
             # 使用 setsid 确保进程独立于 SSH 会话
+            # 日志与退出码用绝对路径（启动命令里会 cd 到项目根）
+            log_path = f"{self.workspace}/task.log"
+            code_path = f"{self.workspace}/exit.code"
+            inner = "{ " + start_cmd + "; } >> " + _q(log_path) + " 2>&1; echo $? > " + _q(code_path)
             run_cmd = (
                 f"cd {_q(self.workspace)} && "
                 # 追加日志，保留启动阶段的进度信息（venv/依赖/crawlo 准备日志）
-                f"setsid nohup bash -c {_q(start_cmd + ' >> task.log 2>&1; echo $? > exit.code')} "
+                f"setsid nohup bash -c {_q(inner)} "
                 f"</dev/null >/dev/null 2>&1 & echo $!"
             )
             out, err, code = self.ssh.exec_command(run_cmd, timeout=10, get_pty=False)
@@ -554,37 +557,19 @@ class SshSpiderProcess:
             self._lock.release()
 
     def _build_start_command(self, config: SshTaskConfig) -> str:
-        """构建远程启动命令（统一使用任务 venv 的 Python）"""
-        entry_file = config.entry_file
-        spider_name_to_run = config.spider_name_to_run
+        """构建远程启动命令（统一由 crawlo_command 生成，使用任务 venv 的 Python）。
+
+        crawlo.cli 在项目根（含 crawlo.cfg 的目录）执行；自定义脚本在代码根执行。
+        项目根按控制面本地的代码目录计算（远端是它的原样副本）。
+        """
         python = self._use_python()
-
-        # 优先使用指定的入口文件
-        if entry_file:
-            if self.ssh.file_exists(f"{self.workspace}/{entry_file}"):
-                return f"{_q(python)} {_q(entry_file)}"
-
-        # 尝试使用 crawlo（venv 内安装的 crawlo 不在 PATH，用 python -m crawlo）
-        if spider_name_to_run:
-            has_crawlo, _, _ = self.ssh.exec_command(
-                f"{python} -m crawlo 2>/dev/null && echo ok || echo no"
-            )
-            if has_crawlo.strip() == 'ok':
-                return (
-                    f"cd {_q(self.workspace)} && {_q(python)} "
-                    f"-m crawlo.crawler run {_q(spider_name_to_run)}"
-                )
-
-        # 尝试自动发现 run.py
-        for candidate in ['run.py', 'main.py', 'crawl.py', 'start.py']:
-            if self.ssh.file_exists(f"{self.workspace}/{candidate}"):
-                return f"{_q(python)} {_q(candidate)}"
-
-        # 最后尝试 crawlo (可能已通过 pip 安装但不在 PATH)
-        return (
-            f"cd {_q(self.workspace)} && {_q(python)} "
-            f"-m crawlo.crawler run {_q(spider_name_to_run or config.spider_name)}"
+        argv = build_run_command(
+            python, config.spider_name_to_run or config.spider_name,
+            config.entry_file, config.args,
         )
+        sub = project_subdir(config.code_dir, config.entry_file)
+        workdir = f"{self.workspace}/{sub}" if sub else self.workspace
+        return f"cd {_q(workdir)} && " + " ".join(_q(a) for a in argv)
 
     def _ensure_crawlo(self):
         """确保执行环境可导入 crawlo（缺失则自动 pip 安装；优先在 venv 内安装）"""
@@ -715,24 +700,15 @@ class SshSpiderProcess:
                 f"kill -0 {self.remote_pid} 2>/dev/null && echo alive || echo dead"
             )
 
-            if 'dead' in alive.strip():
-                # 进程已结束，检查退出码
-                if self.status not in [TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.CANCELLED]:
-                    # 检查日志最后是否有错误
-                    log_tail, _, _ = self.ssh.exec_command(
-                        f"tail -5 {self.workspace}/task.log 2>/dev/null || echo ''"
-                    )
-                    if 'Traceback' in log_tail or 'Error' in log_tail or 'error' in log_tail:
-                        self.status = TaskStatus.FAILED
-                    else:
-                        self.status = TaskStatus.SUCCESS
-                    self.finished_at = cn_now()
+            # 进程已结束时不在这里猜成败：由监控线程按退出码 + Crawlo 关闭原因判定
+            exited = 'dead' in alive.strip()
 
             return {
                 'task_id': self.task_id,
                 'status': self.status.value,
                 'pid': self.remote_pid,
                 'workspace': self.workspace,
+                'exited': exited,
                 'started_at': self.started_at.isoformat() if self.started_at else None,
                 'finished_at': self.finished_at.isoformat() if self.finished_at else None,
             }
@@ -747,64 +723,21 @@ class SshSpiderProcess:
         )
         return out if code == 0 else f"获取日志失败: {err}"
 
-    def parse_metrics_from_logs(self):
-        """从远程日志中解析爬虫指标"""
+    def parse_metrics_from_logs(self) -> CrawlMetrics:
+        """从远程日志解析指标（统一走 crawlo_metrics）"""
+        metrics = CrawlMetrics()
         if not self.workspace:
-            return
-
-        log_content, _, _ = self.ssh.exec_command(
-            f"cat {self.workspace}/task.log 2>/dev/null || echo ''"
-        )
-        if not log_content:
-            return
-
+            return metrics
         try:
-            # 匹配 "Crawled X pages, Y items" 格式
-            crawled_pattern = re.compile(
-                r'(?:Crawled|crawled|已爬取)\s+(\d+)\s+(?:pages?|页).*?(\d+)\s+(?:items?|条)',
-                re.IGNORECASE
+            log_content, _, _ = self.ssh.exec_command(
+                f"cat {_q(self.workspace + '/task.log')} 2>/dev/null || echo ''", timeout=60
             )
-            alt_pattern = re.compile(r'(\d+)\s+pages?.*?(\d+)\s+items?', re.IGNORECASE)
-            # crawlo 1.7.x 统计 key 带 crawlo: 前缀（兼容旧格式）
-            crawlo_items_pattern = re.compile(r"['\"]crawlo:item_successful_count['\"]\s*:\s*(\d+)")
-            crawlo_items_legacy = re.compile(r"['\"]item_successful_count['\"]\s*:\s*(\d+)")
-            crawlo_pages_pattern = re.compile(r"['\"]crawlo:response_received_count['\"]\s*:\s*(\d+)")
-            crawlo_pages_legacy = re.compile(r"['\"]response_received_count['\"]\s*:\s*(\d+)")
-            error_pattern = re.compile(r'\[(?:ERROR|WARNING)\]', re.IGNORECASE)
-
-            matches = list(crawled_pattern.finditer(log_content))
-            if matches:
-                last_match = matches[-1]
-                self.pages_crawled = int(last_match.group(1))
-                self.items_scraped = int(last_match.group(2))
-            else:
-                alt_matches = list(alt_pattern.finditer(log_content))
-                if alt_matches:
-                    last_match = alt_matches[-1]
-                    self.pages_crawled = int(last_match.group(1))
-                    self.items_scraped = int(last_match.group(2))
-
-            if not self.items_scraped:
-                m = crawlo_items_pattern.search(log_content)
-                if not m:
-                    m = crawlo_items_legacy.search(log_content)
-                if m:
-                    self.items_scraped = int(m.group(1))
-            if not self.pages_crawled:
-                m = crawlo_pages_pattern.search(log_content)
-                if not m:
-                    m = crawlo_pages_legacy.search(log_content)
-                if m:
-                    self.pages_crawled = int(m.group(1))
-
-            self.errors_count = len(error_pattern.findall(log_content))
-
-            logger.info(
-                f"[{self.task_id}] 指标解析: pages={self.pages_crawled}, "
-                f"items={self.items_scraped}, errors={self.errors_count}"
-            )
+            metrics = parse_metrics(log_content)
+            self.pages_crawled, self.items_scraped, self.errors_count = metrics.as_tuple()
+            self.close_reason = metrics.reason
         except Exception as e:
             logger.error(f"[{self.task_id}] 指标解析失败: {e}")
+        return metrics
 
     def cleanup_workspace(self):
         """清理远程工作目录"""
@@ -900,72 +833,69 @@ class SshExecutor:
             ssh_conn.close()
             raise
 
-    def _monitor_process(self, task_id: str, process: SshSpiderProcess, timeout: int):
-        """
-        监控远程进程直到完成（在单独线程中运行）
-        """
-        try:
-            # 轮询进程状态
-            import time
-            deadline = time.time() + timeout
+    # 远程探活连续失败多少次才判失败（避免一次瞬时网络错误就把任务判死，R9）
+    MONITOR_MAX_PROBE_FAILURES = 6
 
-            while time.time() < deadline:
-                alive, _, _ = process.ssh.exec_command(
-                    f"kill -0 {process.remote_pid} 2>/dev/null && echo alive || echo dead"
-                )
+    def _monitor_process(self, task_id: str, process: SshSpiderProcess, timeout: Optional[int]):
+        """监控远程进程直到完成（在单独线程中运行）"""
+        import time
+        try:
+            deadline = time.time() + timeout if timeout and timeout > 0 else None
+            probe_failures = 0
+            error_message = None
+
+            while deadline is None or time.time() < deadline:
+                try:
+                    alive, _, _ = process.ssh.exec_command(
+                        f"kill -0 {_q(str(process.remote_pid))} 2>/dev/null && echo alive || echo dead"
+                    )
+                    probe_failures = 0
+                except Exception as e:
+                    probe_failures += 1
+                    logger.warning(f"[{task_id}] 远程探活失败 {probe_failures} 次: {e}")
+                    if probe_failures >= self.MONITOR_MAX_PROBE_FAILURES:
+                        raise
+                    time.sleep(5)
+                    continue
                 if 'dead' in alive.strip():
                     break
-                time.sleep(5)  # 每 5 秒检查一次
-
+                if process.status == TaskStatus.CANCELLED:
+                    return  # 已被用户停止，stop_task 负责回写
+                time.sleep(5)
             else:
-                # 超时
                 logger.warning(f"[{task_id}] 远程任务超时 ({timeout}s)")
-                process.stop(timeout=5)
+                process.stop(timeout=10)
                 process.status = TaskStatus.TIMEOUT
                 process.finished_at = cn_now()
+                error_message = f"任务超时 ({timeout}s)"
 
-            # 进程结束后的处理
+            metrics = process.parse_metrics_from_logs()
+
             if process.status not in [TaskStatus.TIMEOUT, TaskStatus.CANCELLED]:
                 process.finished_at = cn_now()
-                # 优先读取退出码判断成功/失败
                 exit_code_out, _, _ = process.ssh.exec_command(
-                    f"cat {process.workspace}/exit.code 2>/dev/null || echo ''"
+                    f"cat {_q(process.workspace + '/exit.code')} 2>/dev/null || echo ''"
                 )
                 exit_code = exit_code_out.strip()
-                if exit_code.isdigit():
-                    process.status = (
-                        TaskStatus.SUCCESS if int(exit_code) == 0 else TaskStatus.FAILED
-                    )
-                else:
-                    # 兜底：按日志关键字判断
-                    log_tail, _, _ = process.ssh.exec_command(
-                        f"tail -10 {process.workspace}/task.log 2>/dev/null || echo ''"
-                    )
-                    process.status = (
-                        TaskStatus.FAILED
-                        if ('Traceback' in log_tail or 'Error' in log_tail)
-                        else TaskStatus.SUCCESS
-                    )
+                process.exit_code = int(exit_code) if exit_code.isdigit() else None
+                ok, reason = judge_result(process.exit_code, metrics)
+                process.status = TaskStatus.SUCCESS if ok else TaskStatus.FAILED
+                error_message = reason
 
-            # 解析指标
-            process.parse_metrics_from_logs()
-
-            # 更新数据库
             self._update_task_completion(
                 task_id,
                 process.status,
                 process.finished_at or cn_now(),
                 process.pages_crawled,
                 process.items_scraped,
-                process.errors_count
+                process.errors_count,
+                error_message=error_message,
             )
-
             logger.info(
                 f"[{task_id}] 远程任务完成: status={process.status.value}, "
-                f"pages={process.pages_crawled}, items={process.items_scraped}"
+                f"pages={process.pages_crawled}, items={process.items_scraped}, "
+                f"reason={process.close_reason}"
             )
-
-            # 延迟清理
             Thread(
                 target=self._delayed_cleanup,
                 args=(task_id,),
@@ -982,7 +912,7 @@ class SshExecutor:
                 TaskStatus.FAILED,
                 process.finished_at,
                 0, 0, 0,
-                error_message=str(e)
+                error_message=f"远程监控失败: {e}"
             )
 
     def _delayed_cleanup(self, task_id: str):

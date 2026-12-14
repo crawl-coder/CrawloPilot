@@ -94,10 +94,11 @@ def update_task_completion(
                 db.commit()
 
         # 告警事件发布（Wave C 引擎 + 兼容旧 webhook）
+        # 事件名与规则类型对齐：failed → task_failed，timeout → task_timeout
         if status in (TaskStatus.FAILED, TaskStatus.TIMEOUT):
             try:
-                from app.services.alert_engine import publish
-                publish(status.value, {
+                from app.services.alert_engine import publish, task_event_name
+                publish(task_event_name(status), {
                     "target_id": task.id,
                     "target_name": task.spider_name or "",
                     "spider_id": task.spider_id,

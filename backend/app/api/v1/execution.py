@@ -4,12 +4,12 @@
 提供任务执行、停止、状态查询、日志查看等接口
 """
 
+import asyncio
 import logging
-import re
-from datetime import datetime, timedelta
+from datetime import timedelta
 from app.core.time_utils import cn_now
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Body, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -42,74 +42,15 @@ def _is_remote_mode(task) -> bool:
     return dm_val in ('ssh', 'docker', 'agent')
 
 
-def _filter_logs(logs: str, level: Optional[str] = None, since: Optional[str] = None) -> str:
-    """对日志文本做 level 关键词与 since 时间窗口过滤。
-
-    - level: 匹配行内级别关键词（ERROR/WARN/INFO 等，大小写不敏感）
-    - since: 仅保留最近一段时间内的行（解析行首时间戳，如 `1h`/`30m`/`1d`）
-    """
-    if not logs:
-        return logs
-    lines = logs.split('\n')
-
-    # level 关键词过滤
-    if level:
-        kw = level.strip().upper()
-        allowed = []
-        for ln in lines:
-            up = ln.upper()
-            if kw == 'ERROR' and ('ERROR' in up or ' TRACE' in up and ' Traceback' in ln):
-                allowed.append(ln)
-            elif kw == 'WARN' and ('WARN' in up or 'WARNING' in up):
-                allowed.append(ln)
-            elif kw == 'INFO' and ('INFO' in up or 'INFO' in up):
-                allowed.append(ln)
-            else:
-                allowed.append(ln) if kw not in ('ERROR', 'WARN', 'INFO') else None
-        lines = allowed
-
-    # since 时间窗口过滤（解析行首时间戳）
-    if since:
-        m = re.fullmatch(r'(\d+)([smhd])', since.strip())
-        if m:
-            num = int(m.group(1))
-            unit = m.group(2)
-            seconds = num * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[unit]
-            cutoff = cn_now() - timedelta(seconds=seconds)
-            kept = []
-            for ln in lines:
-                ts = _extract_log_ts(ln)
-                if ts is None or ts >= cutoff:
-                    kept.append(ln)
-            lines = kept
-
-    return '\n'.join(lines)
+def _mode_value(task) -> str:
+    dm = getattr(task, 'deploy_mode', None)
+    if dm is None:
+        return 'local'
+    return dm.value if hasattr(dm, "value") else str(dm)
 
 
-def _extract_log_ts(line: str):
-    """尝试从日志行首解析时间戳，返回 datetime 或 None。
-
-    支持两种格式：`2026-08-08 12:00:00`（完整）与 `12:00:00`（仅时间，
-    视为今天的该时刻）。
-    """
-    if not line:
-        return None
-    # 完整格式：YYYY-MM-DD HH:MM:SS
-    m = re.match(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
-    if m:
-        try:
-            return datetime.strptime(m.group(1), '%Y-%m-%d %H:%M:%S')
-        except ValueError:
-            return None
-    # 仅时间格式：HH:MM:SS（按今天处理）
-    m2 = re.match(r'^(\d{2}:\d{2}:\d{2})', line)
-    if m2:
-        try:
-            today = cn_now().date()
-            return datetime.combine(today, datetime.strptime(m2.group(1), '%H:%M:%S').time())
-        except ValueError:
-            return None
-    return None
+# 单次日志请求最多返回的行数
+MAX_LOG_TAIL = 10000
 
 
 @router.post("/tasks", response_model=TaskResponse)
@@ -130,7 +71,7 @@ async def create_and_execute_task(
     - **cpu_limit**: CPU 限制
     - **timeout**: 超时时间
     """
-    from app.services.task_service import create_and_run_task
+    from app.services.task_service import create_and_run_task, DistributedNotAvailable
 
     get_spider_for_user(db, current_user, task_data.spider_id)
     try:
@@ -145,7 +86,10 @@ async def create_and_execute_task(
             distribution_mode=task_data.distribution_mode or "standalone",
             shared_redis_url=task_data.shared_redis_url,
             worker_count=task_data.worker_count or 1,
+            actor=current_user,
         )
+    except DistributedNotAvailable as e:
+        raise HTTPException(status_code=501, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -170,26 +114,18 @@ async def create_and_execute_task(
 
 @router.post("/tasks/distributed")
 async def create_distributed_tasks(
-    spider_id: int,
-    node_ids: list,
+    spider_id: Optional[int] = None,
+    node_ids: Optional[List[int]] = Body(None, embed=True),
     shared_redis_url: str = None,
     worker_count: int = 1,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """模式 C：同时部署到多个节点，共享 Redis 队列（Crawlo Consumer Group 负载均衡）"""
-    from app.services.task_service import create_distributed_task
-    get_spider_for_user(db, current_user, spider_id)
-    try:
-        result = create_distributed_task(
-            db, spider_id, node_ids,
-            distribution_mode="multi_node_distributed",
-            shared_redis_url=shared_redis_url,
-            worker_count=worker_count,
-        )
-        return result
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    """模式 C（多节点共享队列）：V3 重做，当前返回 501"""
+    from app.services.task_service import DISTRIBUTED_UNAVAILABLE_MESSAGE
+    if spider_id is not None:
+        get_spider_for_user(db, current_user, spider_id)
+    raise HTTPException(status_code=501, detail=DISTRIBUTED_UNAVAILABLE_MESSAGE)
 
 
 @router.post("/tasks/{task_id}/pause")
@@ -260,37 +196,27 @@ async def stop_task(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """停止任务"""
+    """停止任务（RUNNING / PENDING / PAUSED）
+
+    找得到执行器句柄才停止；Agent 任务写停止标记（排队中的直接取消）；
+    找不到句柄时返回 409，任务状态保持不变（不再无条件写 CANCELLED）。
+    """
     get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    
-    # 检查任务状态
-    if task.status not in [TaskStatus.PENDING.value, TaskStatus.RUNNING.value]:
-        raise HTTPException(status_code=400, detail=f"Cannot stop task in {task.status} status")
-    
-    executor = _get_executor_for_task(task)
-    ok = await executor.stop_task(task_id)
-    if not ok:
-        # 进程不存在时仍将数据库状态置为取消，保证记录可收敛
-        task.status = TaskStatus.CANCELLED
-        task.finished_at = cn_now()
-        db.commit()
-        logger.warning(f"Stop task {task_id}: process not found, marked CANCELLED")
-        return {
-            "message": "Task marked as cancelled",
-            "task_id": task_id,
-        }
-    
+
+    from app.services.task_service import stop_task_instance, TaskStopError
+    try:
+        result = await stop_task_instance(db, task)
+    except TaskStopError as e:
+        logger.warning(f"Stop task {task_id} 失败: {e}")
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+
     from app.services.audit_service import record_audit
     record_audit("POST", f"/execution/tasks/{task_id}/stop", user_id=current_user.id, username=current_user.username,
                  resource_type="task", resource_id=str(task_id))
-
-    return {
-        "message": "Stop task requested",
-        "task_id": task_id,
-    }
+    return result
 
 
 @router.get("/tasks/{task_id}/status", response_model=TaskStatusResponse)
@@ -371,23 +297,31 @@ async def get_task_logs(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    logs_text = ''
+    from app.services.task_logs import make_line_filter, read_tail_lines, tail_text, task_log_path
 
-    # 有进程（本地 PID / 远程 PID / 容器 ID）时从对应执行器获取日志
-    if _is_remote_mode(task):
+    tail = max(1, min(int(tail or 100), MAX_LOG_TAIL))
+    predicate = make_line_filter(level, since)
+    mode = _mode_value(task)
+    log_path = task_log_path(task.id)
+    lines = []
+
+    if mode != 'ssh' and log_path.exists():
+        # 本地 / Agent / 已结束的 Docker 任务：读落盘文件尾部（先过滤再取末尾 N 行，不整读）
+        lines = await asyncio.to_thread(read_tail_lines, log_path, tail, predicate)
+    elif _is_remote_mode(task):
+        # 运行中的 SSH / Docker 任务：日志在远端，过滤时多取一些再截取
+        fetch = tail if predicate is None else min(tail * 20, MAX_LOG_TAIL * 2)
         try:
             executor = _get_executor_for_task(task)
-            logs_text = executor.get_task_logs(task_id, tail=tail)
+            text = await asyncio.to_thread(executor.get_task_logs, str(task.id), fetch)
+            lines = tail_text(text or '', tail, predicate)
         except Exception as e:
             logger.warning(f"获取执行器日志失败: {e}")
 
-    # 二次过滤：level 关键词 + since 时间窗口（针对本地文件日志）
-    logs_text = _filter_logs(logs_text, level=level, since=since)
-
     return TaskLogResponse(
         task_id=task_id,
-        logs=logs_text,
-        total_lines=len(logs_text.split('\n')) if logs_text else 0
+        logs='\n'.join(lines),
+        total_lines=len(lines),
     )
 
 
@@ -634,7 +568,10 @@ async def retry_task(
     if task.status not in TERMINAL_STATUSES:
         raise HTTPException(status_code=400, detail="运行中的任务不能重试，请先停止")
 
-    from app.services.task_service import create_and_run_task
+    from app.services.task_service import create_and_run_task, AGENT_TIMEOUT_ENV
+    prev = task.stats if isinstance(task.stats, dict) else {}
+    prev_env = dict(prev.get("env") or {})
+    prev_env.pop(AGENT_TIMEOUT_ENV, None)  # 由 create_and_run_task 按新任务重新注入
     try:
         result = create_and_run_task(
             db,
@@ -644,6 +581,12 @@ async def retry_task(
             expected_run_at=None,
             memory_limit=task.memory_limit,  # 保留原任务 Docker 资源限制
             cpu_limit=task.cpu_limit,
+            # 保留原任务的参数、环境变量与超时（0 表示不限）
+            task_args=prev.get("args"),
+            task_env=prev_env or None,
+            timeout_seconds=prev["timeout_seconds"] if prev.get("timeout_seconds") is not None
+            else (0 if "timeout_seconds" in prev else None),
+            actor=current_user,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -665,7 +608,7 @@ async def delete_task(
         raise HTTPException(status_code=404, detail="Task not found")
     
     # 如果任务正在运行,先按部署模式停止对应执行器
-    if task.status in [TaskStatus.PENDING.value, TaskStatus.RUNNING.value]:
+    if task.status in [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.PAUSED]:
         try:
             from app.services.executor_registry import get_executor_for_task
             executor = get_executor_for_task(task)

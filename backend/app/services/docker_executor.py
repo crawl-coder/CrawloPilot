@@ -16,7 +16,6 @@ import io
 import asyncio
 import hashlib
 import os
-import re
 import shlex
 import time
 import uuid
@@ -32,6 +31,8 @@ from threading import Thread
 from app.core.database import SessionLocal
 from app.models import TaskInstance, TaskStatus, Spider, DeployMode
 from app.services.docker_service import DockerService
+from app.services.crawlo_command import build_run_command, project_subdir
+from app.services.crawlo_metrics import parse_metrics, judge_result
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,7 @@ class DockerTaskConfig:
     node_host: str = ""
     node_port: int = 2375
     docker_host: Optional[str] = None  # 显式连接地址（如 unix socket），优先于 tcp://host:port
-    timeout: int = 3600
+    timeout: Optional[int] = None  # 秒，None 或 0 表示不限（由 task_service 统一解析后下发）
     memory_limit: str = "512m"
     cpu_limit: float = 1.0
     args: Optional[str] = None  # 追加到容器启动命令末尾
@@ -254,48 +255,8 @@ def _ensure_base_image(docker: DockerService) -> str:
 
 
 def parse_crawler_metrics(log_text: str) -> tuple:
-    """从容器日志解析 pages/items/errors（兼容 mock 与 crawlo 统计格式）"""
-    pages = items = errors = 0
-    if not log_text:
-        return pages, items, errors
-
-    crawled_pattern = re.compile(
-        r"(?:Crawled|crawled|已爬取)\s+(\d+)\s+(?:pages?|页).*?(\d+)\s+(?:items?|条)",
-        re.IGNORECASE,
-    )
-    alt_pattern = re.compile(r"(\d+)\s+pages?.*?(\d+)\s+items?", re.IGNORECASE)
-    # crawlo 1.7.x 统计 key 带 crawlo: 前缀，兼容旧格式
-    crawlo_items_pattern = re.compile(r"['\"]crawlo:item_successful_count['\"]\s*:\s*(\d+)")
-    crawlo_items_legacy = re.compile(r"['\"]item_successful_count['\"]\s*:\s*(\d+)")
-    crawlo_pages_pattern = re.compile(r"['\"]crawlo:response_received_count['\"]\s*:\s*(\d+)")
-    crawlo_pages_legacy = re.compile(r"['\"]response_received_count['\"]\s*:\s*(\d+)")
-    error_pattern = re.compile(r"\[(?:ERROR|WARNING)\]", re.IGNORECASE)
-
-    matches = list(crawled_pattern.finditer(log_text))
-    if matches:
-        pages = int(matches[-1].group(1))
-        items = int(matches[-1].group(2))
-    else:
-        alt_matches = list(alt_pattern.finditer(log_text))
-        if alt_matches:
-            pages = int(alt_matches[-1].group(1))
-            items = int(alt_matches[-1].group(2))
-
-    if not items:
-        m = crawlo_items_pattern.search(log_text)
-        if not m:
-            m = crawlo_items_legacy.search(log_text)
-        if m:
-            items = int(m.group(1))
-    if not pages:
-        m = crawlo_pages_pattern.search(log_text)
-        if not m:
-            m = crawlo_pages_legacy.search(log_text)
-        if m:
-            pages = int(m.group(1))
-
-    errors = len(error_pattern.findall(log_text))
-    return pages, items, errors
+    """从容器日志解析 (pages, items, errors)——统一走 crawlo_metrics"""
+    return parse_metrics(log_text).as_tuple()
 
 
 class DockerExecutor:
@@ -378,18 +339,22 @@ class DockerExecutor:
             env.update(config.env)
             run_kwargs = {}
             extra_args = shlex.split(config.args) if config.args else []
-            if config.entry_file:
-                # 显式入口文件优先：精确执行 python <entry_file>
-                run_kwargs["entrypoint"] = ["python", config.entry_file]
-                run_kwargs["command"] = extra_args
-            elif project_dockerfile:
-                # 项目 Dockerfile 自带启动逻辑（ENTRYPOINT/CMD），不覆盖
+            if project_dockerfile and not config.entry_file:
+                # 项目 Dockerfile 且未指定入口：沿用其 ENTRYPOINT/CMD（兼容）
                 logger.info(f"[{config.task_id}] 使用项目 Dockerfile 的启动命令")
                 if extra_args:
                     run_kwargs["command"] = extra_args
             else:
-                # 内置模板默认入口 run.py
-                run_kwargs["command"] = ["python", "run.py"] + extra_args
+                # 统一命令：空 / run.py → python -m crawlo.cli run <spider>；其他脚本 → python <entry>
+                run_kwargs["entrypoint"] = build_run_command(
+                    "python", config.spider_name_to_run or config.spider_name,
+                    config.entry_file, extra_args,
+                )
+                run_kwargs["command"] = []
+                if not project_dockerfile:
+                    # 内置模板把代码放在 /app；crawlo.cli 需在含 crawlo.cfg 的目录执行
+                    sub = project_subdir(config.code_dir, config.entry_file)
+                    run_kwargs["working_dir"] = f"/app/{sub}" if sub else "/app"
 
             container = docker.create_container(
                 image=tag,
@@ -443,15 +408,23 @@ class DockerExecutor:
         docker = entry["docker"]
 
         try:
-            deadline = time.time() + config.timeout
+            deadline = time.time() + config.timeout if config.timeout and config.timeout > 0 else None
             exit_code = None
             status = TaskStatus.TIMEOUT
+            probe_failures = 0
 
-            while time.time() < deadline:
+            while deadline is None or time.time() < deadline:
                 try:
                     info = docker.get_container(container_id)
-                except Exception:
-                    info = None
+                    probe_failures = 0
+                except Exception as e:
+                    # 瞬时网络错误不立即判失败（R9），连续失败 6 次（约 30 秒）才放弃
+                    probe_failures += 1
+                    logger.warning(f"[{config.task_id}] 查询容器失败 {probe_failures} 次: {e}")
+                    if probe_failures >= 6:
+                        raise
+                    time.sleep(5)
+                    continue
                 if info is None:
                     # 容器已不存在（可能是正常结束被清理，或被 stop_task 移除）
                     # 若任务已被显式取消，则不覆盖为 FAILED（避免取消后状态被监控线程改写）
@@ -461,7 +434,7 @@ class DockerExecutor:
                     break
                 if info.get("status") == "exited":
                     exit_code = info.get("exit_code")
-                    status = TaskStatus.SUCCESS if exit_code == 0 else TaskStatus.FAILED
+                    status = None  # 收集日志后按退出码 + Crawlo 关闭原因判定
                     break
                 time.sleep(5)
 
@@ -479,7 +452,16 @@ class DockerExecutor:
             except Exception as e:
                 logger.warning(f"[{config.task_id}] 获取容器日志失败: {e}")
 
-            pages, items, errors = parse_crawler_metrics(logs_text)
+            metrics = parse_metrics(logs_text)
+            pages, items, errors = metrics.as_tuple()
+            error_message = None
+            if status is None:
+                ok, error_message = judge_result(exit_code, metrics)
+                status = TaskStatus.SUCCESS if ok else TaskStatus.FAILED
+            elif status == TaskStatus.TIMEOUT:
+                error_message = f"任务超时 ({config.timeout}s)"
+            elif status == TaskStatus.FAILED:
+                error_message = "容器已不存在（被外部删除？）"
 
             self._update_task_completion(
                 config.task_id,
@@ -490,6 +472,7 @@ class DockerExecutor:
                 errors,
                 container_id=container_id,
                 logs=logs_text,
+                error_message=error_message,
             )
             logger.info(
                 f"[{config.task_id}] Docker 任务完成: status={status.value}, "

@@ -142,8 +142,9 @@ def _apply_payload(sched: Schedule, payload: dict):
     """把 payload 应用到 Schedule 行（含类型切换时清理无关字段）"""
     if "name" in payload and payload["name"] is not None:
         sched.name = payload["name"]
-    if "node_id" in payload and payload["node_id"] is not None:
-        sched.node_id = payload["node_id"]
+    if "node_id" in payload:
+        # 显式传 null 表示清空节点（改回本地执行）
+        sched.node_id = payload["node_id"] or None
     if "timezone" in payload and payload["timezone"]:
         sched.timezone = payload["timezone"]
     if "max_concurrency" in payload and payload["max_concurrency"] is not None:
@@ -472,8 +473,15 @@ async def run_schedule_now(
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可运行")
     from app.services.scheduler_service import get_scheduler_service
-    get_scheduler_service().run_now(sched.id)
-    return {"message": "已触发立即执行", "schedule_id": sched.id}
+    result = get_scheduler_service().run_now(sched.id) or {}
+    if not result.get("ok"):
+        # 被并发守卫拦截返回 409，其余创建失败返回 400；不再谎报成功
+        raise HTTPException(
+            status_code=409 if result.get("blocked") else 400,
+            detail=f"立即执行失败：{result.get('reason') or '未知原因'}",
+        )
+    return {"message": "已触发立即执行", "schedule_id": sched.id,
+            "task_id": result.get("task_id"), "mode": result.get("mode")}
 
 
 @router.get("/{schedule_id}/history")

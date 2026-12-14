@@ -128,6 +128,13 @@ async def lifespan(app: FastAPI):
         yield
         return
 
+    # 启动告警引擎（Wave C）：必须在启动对账之前注册，否则对账收敛僵尸任务发布的事件无人处理
+    try:
+        from app.services.alert_engine import init_alert_engine
+        init_alert_engine()
+    except Exception as e:
+        logger.warning(f"告警引擎启动失败（不影响正常运行）: {e}")
+
     # 启动任务对账：扫描遗留 PENDING/RUNNING 任务，收敛僵尸（A1+A2）
     try:
         from app.core.database import SessionLocal
@@ -161,13 +168,6 @@ async def lifespan(app: FastAPI):
 
     # 启动 TaskStateStore 心跳 reaper（Wave D：定期检查心跳过期的 running 任务）
     reaper_task = asyncio.create_task(_task_state_reaper_loop())
-
-    # 启动告警引擎（Wave C）
-    try:
-        from app.services.alert_engine import init_alert_engine
-        init_alert_engine()
-    except Exception as e:
-        logger.warning(f"告警引擎启动失败（不影响正常运行）: {e}")
 
     yield
 

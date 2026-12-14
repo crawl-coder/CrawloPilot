@@ -33,6 +33,7 @@ class RunSpiderRequest(BaseModel):
     cpu_limit: Optional[float] = None   # Docker CPU 配额（核数）
     args: Optional[str] = None          # 命令行参数，如 "-a start_date=2026-08-01"
     env: Optional[Dict[str, str]] = None  # 额外环境变量
+    timeout_seconds: Optional[int] = None  # 超时（秒），0 = 不限；未填取爬虫配置或默认值
 
 
 
@@ -302,6 +303,8 @@ async def run_spider(
             cpu_limit=body.cpu_limit,
             task_args=body.args,
             task_env=body.env,
+            timeout_seconds=body.timeout_seconds,
+            actor=current_user,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -336,31 +339,24 @@ async def stop_spider(
         # 停止该爬虫所有运行中的任务
         target_tasks = db.query(TaskInstance).filter(
             TaskInstance.spider_id == spider_id,
-            TaskInstance.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING])
+            TaskInstance.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.PAUSED])
         ).all()
     
     stopped = []
     errors = []
     
+    from app.services.task_service import TaskStopError, stop_task_instance
+
     for task in target_tasks:
         try:
-            # 按部署模式分发对应执行器（docker/ssh/agent/local），
-            # 避免 docker 任务只调 local executor 导致容器/远程进程无法真正停止
-            from app.services.executor_registry import get_executor_for_task
-            executor = get_executor_for_task(task)
-            await executor.stop_task(str(task.id))
-
-            # executor 已更新数据库状态，这里作为兜底
-            if task.status not in [TaskStatus.CANCELLED, TaskStatus.SUCCESS, TaskStatus.FAILED]:
-                task.status = TaskStatus.CANCELLED
-                task.finished_at = cn_now()
-                if task.started_at:
-                    task.duration = (task.finished_at - task.started_at).total_seconds()
+            # 统一停止逻辑：找得到句柄才停；找不到时不改状态（不再无条件写 CANCELLED）
+            await stop_task_instance(db, task)
             stopped.append(str(task.id))
-            
+        except TaskStopError as e:
+            errors.append(f"Task {task.id}: {e}")
         except Exception as e:
             errors.append(f"Task {task.id}: {str(e)}")
-    
+
     db.commit()
     
     return {

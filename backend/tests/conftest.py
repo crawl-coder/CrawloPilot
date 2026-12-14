@@ -44,6 +44,7 @@ os.environ.update({
     "ALLOW_OPEN_REGISTER": "false",
     "BACKGROUND_TASKS_ENABLED": "false",   # 不起调度器 / 健康检查 / reaper / 告警引擎
     "UPLOAD_DIR": str(_UPLOAD_DIR),
+    "LOCAL_EXECUTOR_ENABLED": "true",      # 本地执行默认关闭；测试里开启（开启后仍仅管理员可用）
 })
 # 不能让外部环境里的这些值漏进来
 for _name in ("REDIS_URL", "ALERT_WEBHOOK_URL", "SECRET_KEY", "API_PREFIX"):

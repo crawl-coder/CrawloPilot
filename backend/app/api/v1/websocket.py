@@ -185,21 +185,22 @@ async def task_websocket(websocket: WebSocket, task_id: str):
             elif mtype == "resume":
                 ok = await executor.resume_task(task_id)
             else:
-                ok = await executor.stop_task(task_id)
-                if not ok:
-                    # 进程不存在：兜底将数据库置为取消
-                    db = SessionLocal()
-                    try:
-                        task = _get_task(db, task_id)
-                        if task:
-                            from app.models import TaskStatus
-                            task.status = TaskStatus.CANCELLED
-                            from datetime import datetime
-                            task.finished_at = cn_now()
-                            db.commit()
+                # 统一停止逻辑（与 REST 一致）：找不到句柄时不改状态，返回原因
+                from app.services.task_service import TaskStopError, stop_task_instance
+                db = SessionLocal()
+                try:
+                    task = _get_task(db, task_id)
+                    if task is None:
+                        ok = False
+                    else:
+                        try:
+                            await stop_task_instance(db, task)
                             ok = True
-                    finally:
-                        db.close()
+                        except TaskStopError as e:
+                            await send({"type": "error", "message": str(e)})
+                            continue
+                finally:
+                    db.close()
 
             if not ok:
                 await send({"type": "error", "message": f"{mtype} failed: process not found"})

@@ -4,7 +4,13 @@
 事件驱动：task_updater / node_service / task_reconciler 在关键状态变更时调用
 `evaluate_rules(event_type, payload)`，引擎遍历匹配规则并触发告警。
 
-规则冷却：同一规则在 cooldown_minutes 内不重复触发（按 rule_id + target_id 去重）。
+规则冷却：同一规则在 cooldown_minutes 内不重复触发。
+- 任务类规则（task_failed / task_timeout / consecutive_failures / success_rate）按 rule_id + 爬虫去重
+  （同一爬虫连续失败只告警一次，而不是每个任务各告一次）；
+- 其他规则按 rule_id + target_id 去重。
+
+事件名与规则类型一致（``task_failed`` / ``task_timeout`` / ``node_offline`` / ``zombie_converged``）。
+任务失败 / 超时事件同时评估 ``consecutive_failures`` 与 ``success_rate`` 规则。
 """
 import logging
 import threading
@@ -26,10 +32,40 @@ logger = logging.getLogger(__name__)
 
 _handlers = []
 
+# 任务终态 → 事件名（= 规则类型值）
+TASK_EVENT_NAMES = {
+    "failed": AlertRuleType.TASK_FAILED.value,
+    "timeout": AlertRuleType.TASK_TIMEOUT.value,
+}
+
+# 任务类规则：冷却按爬虫去重
+TASK_RULE_TYPES = frozenset({
+    AlertRuleType.TASK_FAILED,
+    AlertRuleType.TASK_TIMEOUT,
+    AlertRuleType.CONSECUTIVE_FAILURES,
+    AlertRuleType.SUCCESS_RATE,
+})
+
+
+def task_event_name(status) -> str:
+    """TaskStatus / 状态字符串 → 告警事件名"""
+    value = status.value if hasattr(status, "value") else str(status)
+    return TASK_EVENT_NAMES.get(value, value)
+
+
+def _rule_types_for_event(event_type: str):
+    """事件会评估哪些规则类型"""
+    types = [event_type]
+    if event_type in (AlertRuleType.TASK_FAILED.value, AlertRuleType.TASK_TIMEOUT.value):
+        types += [AlertRuleType.CONSECUTIVE_FAILURES.value, AlertRuleType.SUCCESS_RATE.value]
+    valid = {t.value for t in AlertRuleType}
+    return [AlertRuleType(t) for t in types if t in valid]
+
 
 def subscribe(handler):
-    """注册事件处理器（引擎初始化时调用）"""
-    _handlers.append(handler)
+    """注册事件处理器（引擎初始化时调用；同一处理器只注册一次）"""
+    if handler not in _handlers:
+        _handlers.append(handler)
 
 
 def publish(event_type: str, payload: Dict[str, Any]):
@@ -47,9 +83,12 @@ def evaluate_rules(event_type: str, payload: Dict[str, Any]):
     """遍历匹配规则并触发告警（后台线程执行，不阻塞主流程）"""
     db = SessionLocal()
     try:
+        rule_types = _rule_types_for_event(event_type)
+        if not rule_types:
+            return
         rules = (
             db.query(AlertRule)
-            .filter(AlertRule.enabled == True, AlertRule.rule_type == event_type)
+            .filter(AlertRule.enabled == True, AlertRule.rule_type.in_(rule_types))
             .all()
         )
         now = cn_now()
@@ -61,8 +100,12 @@ def evaluate_rules(event_type: str, payload: Dict[str, Any]):
                 if rule.project_id and payload.get("project_id") != rule.project_id:
                     continue
 
-                # 冷却期检查
-                if _in_cooldown(db, rule.id, payload.get("target_id"), now, rule.cooldown_minutes):
+                # 冷却期检查（任务类规则按爬虫去重）
+                if rule.rule_type in TASK_RULE_TYPES and payload.get("spider_id"):
+                    if _in_cooldown_by_spider(db, rule.id, payload.get("spider_id"), now,
+                                              rule.cooldown_minutes):
+                        continue
+                elif _in_cooldown(db, rule.id, payload.get("target_id"), now, rule.cooldown_minutes):
                     continue
 
                 # 规则评估
@@ -73,7 +116,7 @@ def evaluate_rules(event_type: str, payload: Dict[str, Any]):
                 # 写入告警记录
                 record = AlertRecord(
                     rule_id=rule.id,
-                    event_type=event_type,
+                    event_type=rule.rule_type.value,
                     target_id=payload.get("target_id"),
                     target_name=payload.get("target_name"),
                     message=message,
@@ -140,6 +183,18 @@ def _in_cooldown(db, rule_id, target_id, now, cooldown_minutes) -> bool:
     return db.query(q.exists()).scalar()
 
 
+def _in_cooldown_by_spider(db, rule_id, spider_id, now, cooldown_minutes) -> bool:
+    """任务类规则：冷却期内同一爬虫（任意任务）已触发过同规则"""
+    cutoff = now - timedelta(minutes=cooldown_minutes)
+    task_ids = db.query(TaskInstance.id).filter(TaskInstance.spider_id == spider_id)
+    q = db.query(AlertRecord).filter(
+        AlertRecord.rule_id == rule_id,
+        AlertRecord.created_at >= cutoff,
+        AlertRecord.target_id.in_(task_ids),
+    )
+    return db.query(q.exists()).scalar()
+
+
 def _count_recent_failures(db, spider_id, window_minutes, now) -> int:
     """统计近 N 分钟内某爬虫的连续失败次数（从最近一次成功算起）"""
     if not spider_id:
@@ -183,7 +238,7 @@ def _calc_success_rate(db, spider_id, window_minutes, now) -> Optional[float]:
 def _msg_task_failed(payload) -> str:
     return (f"任务失败：{payload.get('target_name', '')} "
             f"(task_id={payload.get('target_id')}) "
-            f"{payload.get('error_message', '')[:200]}")
+            f"{(payload.get('error_message') or '')[:200]}")
 
 
 def _msg_task_timeout(payload) -> str:
@@ -200,7 +255,7 @@ def _msg_node_offline(payload) -> str:
 def _msg_zombie_converged(payload) -> str:
     return (f"僵尸任务清理：{payload.get('target_name', '')} "
             f"(task_id={payload.get('target_id')}) "
-            f"{payload.get('error_message', '')[:200]}")
+            f"{(payload.get('error_message') or '')[:200]}")
 
 
 def _send_notifications(record: AlertRecord, rule: AlertRule):
