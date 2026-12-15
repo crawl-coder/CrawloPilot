@@ -419,6 +419,7 @@
 </template>
 
 <script setup>
+import { fetchAllPages } from '@/utils/pagination'
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -534,9 +535,9 @@ const outcomeMeta = {
 const loadOptions = async () => {
   try {
     const [spiders, nodes, projects, servers] = await Promise.all([
-      getSpiders({ limit: 1000 }),
+      fetchAllPages(getSpiders),
       getNodes(),
-      getProjects({ limit: 1000 }),
+      fetchAllPages(getProjects),
       getServers({ limit: 200 })
     ])
     const items = spiders?.items ?? spiders ?? []

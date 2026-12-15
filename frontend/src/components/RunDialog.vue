@@ -130,9 +130,6 @@
             <el-input-number v-model="form.cpus" :min="0" :max="64" :step="0.5" :precision="1" placeholder="CPU 核"
                              controls-position="right" style="margin-left: 8px" />
           </el-form-item>
-          <el-form-item label="代码版本">
-            <el-switch v-model="form.useLatest" active-text="使用最新代码打包" inactive-text="沿用最近一个版本" />
-          </el-form-item>
           <el-form-item label="附加参数">
             <el-input v-model="form.args" placeholder="整串命令行参数（兼容旧用法，追加到命令末尾）" />
           </el-form-item>
@@ -173,7 +170,7 @@ const submitting = ref(false)
 const blank = () => ({
   kind: 'server', serverId: null, labels: [{ key: '', value: '' }], nodeId: null,
   mode: 'standalone', workerCount: 2, clusterConnectionId: null, projectName: '',
-  settings: [], spiderArgs: [], env: [], timeout: null, memory: '', cpus: null, useLatest: true, args: ''
+  settings: [], spiderArgs: [], env: [], timeout: null, memory: '', cpus: null, args: ''
 })
 const form = reactive(blank())
 const showDistributed = computed(() => clusterConnections.value.length > 0 && canUseDistributed.value)
@@ -253,8 +250,8 @@ const submit = async () => {
     spider_id: spider.id,
     settings: toObject(form.settings),
     spider_args: toObject(form.spiderArgs),
-    env: toObject(form.env),
-    use_latest_code: form.useLatest
+    env: toObject(form.env)
+    // V3：运行固定使用项目当前版本（"最新代码" = 当前版本），不再提供 use_latest_code 开关
   }
   if (form.timeout !== null && form.timeout !== undefined && form.timeout !== '') body.timeout_seconds = form.timeout
   const resources = {}

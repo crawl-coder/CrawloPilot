@@ -235,6 +235,7 @@
 </template>
 
 <script setup>
+import { fetchAllPages } from '@/utils/pagination'
 import { ref, reactive, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -332,7 +333,7 @@ const loadTasks = async () => {
 
 const loadSpiders = async () => {
   try {
-    const res = await getSpiders({ limit: 1000 })
+    const res = await fetchAllPages(getSpiders)
     spiders.value = Array.isArray(res) ? res : (res.items || [])
   } catch (error) {
     console.error('加载爬虫列表失败', error)

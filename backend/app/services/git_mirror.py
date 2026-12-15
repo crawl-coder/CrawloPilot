@@ -113,25 +113,86 @@ def _text(data: bytes) -> str:
     return (data or b"").decode("utf-8", errors="replace").strip()
 
 
-def resolve_project_credential(db, project) -> SimpleNamespace:
-    """项目 Git 凭据：project.git_credential_id → GitCredential（解密）；未配置则匿名"""
-    cred_id = getattr(project, "git_credential_id", None)
-    if cred_id and db is not None:
-        from app.models import GitCredential
-        cred = db.query(GitCredential).filter(
-            GitCredential.id == cred_id,
-            GitCredential.is_active == True,  # noqa: E712
-        ).first()
-        if cred is not None:
-            return SimpleNamespace(
-                git_auth_type=(getattr(cred, "auth_type", None) or "password"),
-                git_username=decrypt_or_plain(getattr(cred, "username", None)),
-                git_password=decrypt_or_plain(getattr(cred, "password", None)),
-                git_ssh_key=decrypt_or_plain(getattr(cred, "ssh_key", None)),
-                git_passphrase=decrypt_or_plain(getattr(cred, "passphrase", None)),
-            )
+def _anonymous_credential() -> SimpleNamespace:
     return SimpleNamespace(git_auth_type="password", git_username=None, git_password=None,
                            git_ssh_key=None, git_passphrase=None)
+
+
+def _user_active(user) -> bool:
+    from app.models import UserStatus
+    status = getattr(user, "status", None)
+    return status is None or status == UserStatus.ACTIVE or status == "active"
+
+
+def check_project_credential_usable(db, project, cred, *, actor_user_id: Optional[int] = None) -> None:
+    """同步前复核项目已绑定凭据能否发往项目仓库；不通过抛 GitSyncError（不发送凭据）。
+
+    规则（与 credential_service.resolve_spider_git_credentials 对齐）：
+    - 主机：cred.host 非空时必须等于项目 git_url 的主机；
+      cred.host 为空时仅当触发同步的用户是平台管理员才可用，系统内部调用（自动同步，无触发人）一律拒绝；
+    - team 凭据：凭据团队必须等于项目当前团队；
+    - personal 凭据：所有者必须仍存在、启用，且仍是项目团队成员（模型未记录"谁绑定的"；
+      绑定 / 修改 git_url 时 API 层已要求调用者就是所有者）；
+    - platform 凭据：绑定时已要求管理员，这里只校验主机。
+    """
+    from app.services.credential_service import parse_git_host
+    git_url = getattr(project, "git_url", None)
+    label = f"Git 凭据 #{cred.id}"
+    if cred.host:
+        actual = parse_git_host(git_url)
+        expected = str(cred.host).strip().lower()
+        if not actual or actual != expected:
+            raise GitSyncError(
+                f"{label} 仅允许用于主机 {expected}，与项目仓库主机 {actual or '未知'} 不一致，已拒绝同步（未发送凭据）")
+    else:
+        admin = False
+        if actor_user_id and db is not None:
+            from app.core.permissions import Perm, as_principal
+            from app.models import User
+            user = db.get(User, actor_user_id)
+            if user is not None and _user_active(user):
+                admin = as_principal(user, db).has(Perm.PLATFORM_CREDENTIALS)
+        if not admin:
+            raise GitSyncError(f"{label} 未绑定主机，仅管理员触发的同步可用，已拒绝同步（未发送凭据）")
+    scope = cred.scope or "platform"
+    team_id = getattr(project, "team_id", None)
+    if scope == "team":
+        if cred.team_id is None or team_id is None or int(cred.team_id) != int(team_id):
+            raise GitSyncError(f"{label} 不属于项目所在团队，已拒绝同步（未发送凭据）")
+    elif scope == "personal":
+        from app.core.permissions import as_principal
+        from app.models import User
+        owner = db.get(User, cred.owner_user_id) if (db is not None and cred.owner_user_id) else None
+        if owner is None or not _user_active(owner):
+            raise GitSyncError(f"{label} 的所有者不存在或已停用，已拒绝同步（未发送凭据）")
+        if team_id is None or not as_principal(owner, db).permissions(int(team_id)):
+            raise GitSyncError(f"{label} 的所有者已不是项目团队成员，已拒绝同步（未发送凭据）")
+    elif scope != "platform":
+        raise GitSyncError(f"{label} 作用域未知：{scope}，已拒绝同步")
+
+
+def resolve_project_credential(db, project, *, actor_user_id: Optional[int] = None) -> SimpleNamespace:
+    """项目 Git 凭据：project.git_credential_id → GitCredential（复核主机 / 作用域后解密）；未配置则匿名。
+
+    绑定的凭据已停用 / 删除 / 主机或作用域不匹配 → 抛 GitSyncError，不回退匿名、不发送凭据。"""
+    cred_id = getattr(project, "git_credential_id", None)
+    if not cred_id:
+        return _anonymous_credential()
+    if db is None:
+        raise GitSyncError("无法校验项目绑定的 Git 凭据，已拒绝同步")
+    from app.models import GitCredential
+    cred = db.query(GitCredential).filter(GitCredential.id == cred_id).first()
+    if cred is None or not cred.is_active:
+        raise GitSyncError(f"项目绑定的 Git 凭据 #{cred_id} 已停用或已删除，已拒绝同步；"
+                           "请在项目设置里重新选择凭据或清空")
+    check_project_credential_usable(db, project, cred, actor_user_id=actor_user_id)
+    return SimpleNamespace(
+        git_auth_type=(getattr(cred, "auth_type", None) or "password"),
+        git_username=decrypt_or_plain(getattr(cred, "username", None)),
+        git_password=decrypt_or_plain(getattr(cred, "password", None)),
+        git_ssh_key=decrypt_or_plain(getattr(cred, "ssh_key", None)),
+        git_passphrase=decrypt_or_plain(getattr(cred, "passphrase", None)),
+    )
 
 
 def _sshify_url(url: str, cred: SimpleNamespace) -> str:
@@ -333,7 +394,7 @@ def sync_project_git(
         raise GitSyncError("项目未配置 Git 仓库地址")
     target_ref = validate_ref(ref or getattr(project, "git_ref", None) or "main")
     subdir = validate_subdir(getattr(project, "subdir", None))
-    cred = resolve_project_credential(db, project)
+    cred = resolve_project_credential(db, project, actor_user_id=created_by)
     if log:
         log(f"开始同步 {git_url} @ {target_ref}")
 

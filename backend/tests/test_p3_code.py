@@ -317,7 +317,10 @@ def test_run_uses_project_current_revision_and_pins_old(client, admin_token, mak
     # 自动发现的爬虫（发布 v1 时创建）；为旧脚本入口设置 entry_file 后用本地执行器运行
     spiders = client.get(f"{API}/spiders", params={"project_id": project["id"]}, headers=h).json()["items"]
     news = next(s for s in spiders if s["name"] == "news")
-    spider = client.put(f"{API}/spiders/{news['id']}", json={"entry_file": "main.py"}, headers=h).json()
+    # （API 已不允许设置脚本入口；直接写库模拟存量数据，存量仍可运行）
+    db_session.get(Spider, news["id"]).entry_file = "main.py"
+    db_session.commit()
+    spider = client.get(f"{API}/spiders/{news['id']}", headers=h).json()
     assert spider["name"] == "news" and spider["module"] == "hello.spiders.s0"
 
     # 用本机/旧本地执行器跑当前版本：没有 project_X/spider_Y 代码目录，从项目当前版本的代码包运行

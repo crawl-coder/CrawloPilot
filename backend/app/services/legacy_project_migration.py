@@ -107,6 +107,145 @@ def _store_artifact(pack, upload_path: Path):
     return final, final.stat().st_size
 
 
+def _group_project_spiders(p, proj_spiders) -> tuple:
+    """分组：同一 git_url + git_branch 合并；上传型（或不同仓库）各拆一个。
+    返回 (group_order, group_map)，Git 分组排在前面（第一个分组复用原项目行）。迁移与 dry-run 共用。"""
+    group_order: List[tuple] = []
+    group_map: Dict[tuple, dict] = OrderedDict()
+    project_git_url = (p.get("git_url") or "").strip()
+    for sp in proj_spiders:
+        sp_git_url = (sp.get("git_url") or "").strip()
+        effective_url = sp_git_url or project_git_url
+        if effective_url:
+            branch = ((sp.get("git_branch") or "").strip() if sp_git_url else "") or "main"
+            key = ("git", effective_url, branch)
+            source_type, git_url, git_ref = "git", effective_url, branch
+        else:
+            key = ("upload", int(sp["id"]))
+            source_type, git_url, git_ref = "upload", None, None
+        if key not in group_map:
+            group_map[key] = {
+                "source_type": source_type, "git_url": git_url, "git_ref": git_ref,
+                "git_credential_id": sp.get("git_credential_id"),
+                "spiders": [],
+            }
+            group_order.append(key)
+        grp = group_map[key]
+        grp["spiders"].append(dict(sp))
+        if grp.get("git_credential_id") is None and sp.get("git_credential_id"):
+            grp["git_credential_id"] = sp.get("git_credential_id")
+
+    # Git 分组优先复用原项目行（上传型 / 其他仓库拆为新项目）
+    group_order = [k for k in group_order if k[0] == "git"] + [k for k in group_order if k[0] != "git"]
+    return group_order, group_map
+
+
+def _code_dir_usable(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def plan_legacy_projects(bind, upload_dir: Optional[str] = None) -> List[dict]:
+    """决策 8 的 dry-run：只读统计 p3_code 会怎样拆分 / 合并存量项目，不写库、不打包。
+
+    可在 p3_code 之前（project 还没有 source_type 列）或之后（只看 source_type 为空的旧项目）调用。
+    返回每个旧项目一条：
+    {"old_project_id", "old_project_name", "team_id", "groups": [
+        {"project_name", "reuse_existing", "source_type", "git_url", "git_ref",
+         "spiders": [{"id", "name"}], "package_first_revision", "first_revision_from_spider",
+         "missing_code_dirs": [{"id", "name", "path"}]}]}
+    path 是相对 UPLOAD_DIR 的路径（不输出本机绝对路径）。
+    """
+    upload_path = Path(os.path.abspath(upload_dir or __import__("app.core.config", fromlist=["settings"]).settings.UPLOAD_DIR))
+    insp = sa.inspect(bind)
+    tables = set(insp.get_table_names())
+    if "project" not in tables or "spider" not in tables:
+        return []
+    md = sa.MetaData()
+    project = sa.Table("project", md, autoload_with=bind)
+    spider = sa.Table("spider", md, autoload_with=bind)
+    q = sa.select(project).order_by(project.c.id)
+    if "source_type" in project.c:
+        q = q.where(project.c.source_type.is_(None))
+    legacy_projects = bind.execute(q).mappings().all()
+    if not legacy_projects:
+        return []
+    used_names = {r[0] for r in bind.execute(sa.select(project.c.name)) if r[0]}
+    spiders_by_project: Dict[int, list] = {}
+    for sp in bind.execute(sa.select(spider).order_by(spider.c.id)).mappings().all():
+        if sp["project_id"] is not None:
+            spiders_by_project.setdefault(int(sp["project_id"]), []).append(dict(sp))
+
+    out: List[dict] = []
+    for p in legacy_projects:
+        old_pid = int(p["id"])
+        proj_spiders = spiders_by_project.get(old_pid, [])
+        group_order, group_map = _group_project_spiders(p, proj_spiders)
+        item = {"old_project_id": old_pid, "old_project_name": p["name"], "team_id": p.get("team_id"),
+                "groups": []}
+        if not group_order:
+            project_git_url = (p.get("git_url") or "").strip()
+            item["groups"].append({
+                "project_name": p["name"], "reuse_existing": True,
+                "source_type": "git" if project_git_url else "upload",
+                "git_url": project_git_url or None, "git_ref": "main" if project_git_url else None,
+                "spiders": [], "package_first_revision": False, "first_revision_from_spider": None,
+                "missing_code_dirs": [],
+            })
+            out.append(item)
+            continue
+        for idx, key in enumerate(group_order):
+            grp = group_map[key]
+            primary = grp["spiders"][0]
+            if idx == 0:
+                name = p["name"]
+            else:
+                name = _unique_project_name(f"{p['name']}/{primary['name']}", used_names, str(primary["id"]))
+            missing, first_from = [], None
+            for sp in grp["spiders"]:
+                rel = f"project_{old_pid}/spider_{sp['id']}"
+                if _code_dir_usable(upload_path / rel):
+                    if first_from is None:
+                        first_from = int(sp["id"])
+                else:
+                    missing.append({"id": int(sp["id"]), "name": sp["name"], "path": rel})
+            item["groups"].append({
+                "project_name": name, "reuse_existing": idx == 0,
+                "source_type": grp["source_type"], "git_url": grp["git_url"],
+                "git_ref": (grp["git_ref"] or "main") if grp["source_type"] == "git" else None,
+                "spiders": [{"id": int(sp["id"]), "name": sp["name"]} for sp in grp["spiders"]],
+                "package_first_revision": first_from is not None,
+                "first_revision_from_spider": first_from,
+                "missing_code_dirs": missing,
+            })
+        out.append(item)
+    return out
+
+
+ORPHAN_SAMPLE_SIZE = 10
+
+
+def plan_orphan_resources(bind, sample_size: int = ORPHAN_SAMPLE_SIZE) -> Dict[str, dict]:
+    """第 8 节"找不到项目的资源"：列出 team_id 为空的爬虫 / 调度 / 运行（计数 + id 样本），只读不改。
+    表或 team_id 列不存在时跳过该项。返回 {"spider": {"count", "sample_ids"}, ...}（只含 count > 0 的项）。"""
+    insp = sa.inspect(bind)
+    tables = set(insp.get_table_names())
+    out: Dict[str, dict] = {}
+    for label, tname in (("spider", "spider"), ("schedule", "schedule"), ("run", "task_instance")):
+        if tname not in tables:
+            continue
+        cols = {c["name"] for c in insp.get_columns(tname)}
+        if "team_id" not in cols:
+            continue
+        t = sa.table(tname, sa.column("id"), sa.column("team_id"))
+        cond = t.c.team_id.is_(None)
+        count = bind.execute(sa.select(sa.func.count()).select_from(t).where(cond)).scalar() or 0
+        if not count:
+            continue
+        ids = [int(r[0]) for r in bind.execute(sa.select(t.c.id).where(cond).order_by(t.c.id).limit(sample_size))]
+        out[label] = {"count": int(count), "sample_ids": ids}
+    return out
+
+
 def migrate_legacy_projects(bind=None, upload_dir: Optional[str] = None) -> dict:
     """幂等迁移存量项目 / 爬虫 / 代码版本。返回统计信息。
 
@@ -169,34 +308,8 @@ def migrate_legacy_projects(bind=None, upload_dir: Optional[str] = None) -> dict
         proj_spiders = spiders_by_project.get(old_pid, [])
         base_row = {k: p[k] for k in p.keys() if k in project.c}
         base_row["source_type"] = None  # 占位，下面每个分组覆盖
-        # 分组：同一 git_url + git_branch 合并；上传型（或不同仓库）各拆一个
-        group_order: List[tuple] = []
-        group_map: Dict[tuple, dict] = OrderedDict()
         project_git_url = (p.get("git_url") or "").strip()
-        for sp in proj_spiders:
-            sp_git_url = (sp.get("git_url") or "").strip()
-            effective_url = sp_git_url or project_git_url
-            if effective_url:
-                branch = ((sp.get("git_branch") or "").strip() if sp_git_url else "") or "main"
-                key = ("git", effective_url, branch)
-                source_type, git_url, git_ref = "git", effective_url, branch
-            else:
-                key = ("upload", int(sp["id"]))
-                source_type, git_url, git_ref = "upload", None, None
-            if key not in group_map:
-                group_map[key] = {
-                    "source_type": source_type, "git_url": git_url, "git_ref": git_ref,
-                    "git_credential_id": sp.get("git_credential_id"),
-                    "spiders": [],
-                }
-                group_order.append(key)
-            grp = group_map[key]
-            grp["spiders"].append(dict(sp))
-            if grp.get("git_credential_id") is None and sp.get("git_credential_id"):
-                grp["git_credential_id"] = sp.get("git_credential_id")
-
-        # Git 分组优先复用原项目行（上传型 / 其他仓库拆为新项目）
-        group_order = [k for k in group_order if k[0] == "git"] + [k for k in group_order if k[0] != "git"]
+        group_order, group_map = _group_project_spiders(p, proj_spiders)
         if not group_order:
             # 空项目：按 project.git_url 判断来源
             source_type = "git" if project_git_url else "upload"

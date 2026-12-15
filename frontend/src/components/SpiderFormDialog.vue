@@ -246,6 +246,7 @@
 </template>
 
 <script setup>
+import { fetchAllPages } from '@/utils/pagination'
 import { ref, reactive, computed, watch, nextTick, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { createSpider, updateSpider } from '@/api/spider'
@@ -476,7 +477,7 @@ const loadExistingSchedule = async (spiderId) => {
 
 const loadProjects = async () => {
   try {
-    const response = await getProjects({ skip: 0, limit: 1000 })
+    const response = await fetchAllPages(getProjects)
     projects.value = response.items || []
   } catch (error) {
     projects.value = []

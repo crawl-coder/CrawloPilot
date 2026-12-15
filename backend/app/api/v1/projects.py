@@ -79,12 +79,22 @@ def _validate_source_fields(db: Session, data: dict, existing: Optional[Project]
             data["git_ref"] = "main"
         else:
             data["git_ref"] = _check_git_ref(data["git_ref"])
-    if "git_credential_id" in data and data["git_credential_id"]:
-        _check_git_credential(
-            db, data["git_credential_id"], actor=actor,
-            team_id=data.get("team_id", getattr(existing, "team_id", None)),
-            git_url=data.get("git_url", getattr(existing, "git_url", None)),
+    if existing is None:
+        if data.get("git_credential_id"):
+            _check_git_credential(db, data["git_credential_id"], actor=actor,
+                                  team_id=data.get("team_id"), git_url=data.get("git_url"))
+    else:
+        # 更新：只要最终生效的 git_url / git_credential_id / source_type 任一变化且最终仍绑定凭据，
+        # 就按最终的 git_url、项目团队、调用者重新校验凭据引用（防止只改 git_url 把已绑定凭据外发到别的主机）
+        final_cred = data["git_credential_id"] if "git_credential_id" in data else existing.git_credential_id
+        changed = any(
+            key in data and data[key] != getattr(existing, key, None)
+            for key in ("git_url", "git_credential_id", "source_type")
         )
+        final_url = data["git_url"] if "git_url" in data else existing.git_url
+        # 最终没有 git_url 时凭据无处可发（同步时 resolve_project_credential 仍会按主机拒绝）
+        if final_cred and changed and final_url:
+            _check_git_credential(db, final_cred, actor=actor, team_id=existing.team_id, git_url=final_url)
     if "subdir" in data and data["subdir"] is not None:
         data["subdir"] = _check_subdir(data["subdir"])
     if "source_type" in data:
@@ -200,7 +210,7 @@ def get_project(
 @router.patch("/{project_id}", response_model=ProjectInDB)
 @audit_action("project.update", "project")
 @requires(Perm.PROJECT_WRITE, Perm.PROJECT_DELETE)
-def update_project(
+async def update_project(
     project_id: int,
     project_data: ProjectUpdate,
     db: Session = Depends(get_db),
@@ -217,6 +227,15 @@ def update_project(
     _validate_source_fields(db, update_data, existing=project, actor=current_user)
     if update_data.get("status") is not None:
         update_data["status"] = ProjectStatus(update_data["status"])
+    if update_data.get("status") == ProjectStatus.DELETED:
+        # 改为"已删除"与 DELETE 同语义：级联停用调度 / 取消排队 / 停止运行中
+        update_data.pop("status")
+        changes = diff_changes(project, update_data)
+        for key, value in update_data.items():
+            setattr(project, key, value)
+        await _delete_project_cascade(db, project, audit, extra_changes=changes)
+        db.refresh(project)
+        return project
     changes = diff_changes(project, update_data)
     for key, value in update_data.items():
         setattr(project, key, value)
@@ -226,20 +245,100 @@ def update_project(
     return project
 
 
+def _cascade_project_delete(db: Session, project: Project) -> dict:
+    """删除项目的同一事务内级联（不提交）：
+    - 停用项目下所有启用中的调度（enabled=False，清空 next_fire_at / next_run_time）；
+    - 排队中（PENDING）的运行经 run_state.transition 转 CANCELLED；
+    - Agent v1 运行中（RUNNING / PAUSED）的运行转 STOPPING（desired_state=stop），由 Agent 终止进程后回报；
+    - 旧执行器运行中的运行返回 id 列表，由调用方在提交后经停止服务处理。
+    返回统计（写入审计 changes）。"""
+    from sqlalchemy import or_
+    from app.models import Schedule, Spider, TaskInstance, TaskStatus
+    from app.services import run_state
+
+    disabled = []
+    for sched in (db.query(Schedule)
+                  .filter(Schedule.project_id == project.id, Schedule.enabled == True,  # noqa: E712
+                          Schedule.deleted_at.is_(None)).all()):
+        sched.enabled = False
+        sched.next_fire_at = None
+        sched.next_run_time = None
+        disabled.append(sched.id)
+    db.flush()
+
+    spider_ids = db.query(Spider.id).filter(Spider.project_id == project.id)
+    runs = (db.query(TaskInstance.id, TaskInstance.status, TaskInstance.deploy_mode)
+            .filter(or_(TaskInstance.project_id == project.id, TaskInstance.spider_id.in_(spider_ids)),
+                    TaskInstance.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.PAUSED]))
+            .order_by(TaskInstance.id).all())
+    cancelled, stopping, legacy_running, failed = [], [], [], {}
+    for run_id, run_status, deploy_mode in runs:
+        run_status = run_status if isinstance(run_status, TaskStatus) else TaskStatus(run_status)
+        mode = getattr(deploy_mode, "value", deploy_mode) or "local"
+        try:
+            if run_status == TaskStatus.PENDING:
+                if run_state.transition(db, run_id, {TaskStatus.PENDING}, TaskStatus.CANCELLED, commit=False,
+                                        desired_state="stop", finish_reason="project_deleted",
+                                        error_message="项目已删除，排队中的运行已取消"):
+                    cancelled.append(run_id)
+            elif mode == "agent":
+                if run_state.transition(db, run_id, {TaskStatus.RUNNING, TaskStatus.PAUSED}, TaskStatus.STOPPING,
+                                        commit=False, event={"reason": "project_deleted"}):
+                    stopping.append(run_id)
+            else:
+                legacy_running.append(run_id)
+        except Exception as e:  # noqa: BLE001  单个运行失败不阻止删除
+            failed[str(run_id)] = str(e)[:200]
+    return {"disabled_schedules": disabled, "cancelled_runs": cancelled, "stopping_runs": stopping,
+            "legacy_running": legacy_running, "stop_failed": failed}
+
+
+async def _stop_legacy_runs(db: Session, run_ids, failed: dict) -> list:
+    """旧执行器运行中的运行：走现有停止服务（找不到句柄等失败只记录，不阻止删除）"""
+    from app.models import TaskInstance
+    from app.services.task_service import TaskStopError, stop_task_instance
+    stopped = []
+    for run_id in run_ids:
+        task = db.get(TaskInstance, run_id)
+        if task is None:
+            continue
+        try:
+            await stop_task_instance(db, task)
+            stopped.append(run_id)
+        except TaskStopError as e:
+            failed[str(run_id)] = str(e)[:200]
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            failed[str(run_id)] = f"停止失败: {e}"[:200]
+    return stopped
+
+
+async def _delete_project_cascade(db: Session, project: Project, audit: AuditContext,
+                                  extra_changes: Optional[dict] = None) -> dict:
+    old_status = project.status
+    project.status = ProjectStatus.DELETED
+    stats = _cascade_project_delete(db, project)
+    db.commit()  # 项目状态 + 调度停用 + 排队取消 + Agent 运行 STOPPING 同一事务提交
+    legacy = stats.pop("legacy_running")
+    stats["legacy_stopped"] = await _stop_legacy_runs(db, legacy, stats["stop_failed"]) if legacy else []
+    changes = dict(extra_changes or {})
+    changes["status"] = {"from": getattr(old_status, "value", old_status), "to": "deleted"}
+    changes["cascade"] = {"from": None, "to": stats}
+    audit.log(resource=project, changes=changes)
+    db.commit()
+    return stats
+
+
 @router.delete("/{project_id}")
 @audit_action("project.delete", "project")
 @requires(Perm.PROJECT_DELETE)
-def delete_project(
+async def delete_project(
     project_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_principal),
     audit: AuditContext = Depends(get_audit),
 ):
+    """删除项目（软删除）：同时停用调度、取消排队运行、停止运行中的运行（停止失败不阻止删除，记入审计）"""
     project = get_project_for_user(db, current_user, project_id, Perm.PROJECT_DELETE)
-
-    old_status = project.status
-    project.status = ProjectStatus.DELETED
-    audit.log(resource=project, changes={"status": {"from": getattr(old_status, "value", old_status),
-                                                    "to": "deleted"}})
-    db.commit()
-    return {"message": "删除成功", "id": project_id}
+    stats = await _delete_project_cascade(db, project, audit)
+    return {"message": "删除成功", "id": project_id, **stats}

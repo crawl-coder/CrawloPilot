@@ -4,7 +4,7 @@
 所有创建运行的地方都经 ``create_run``：
 - ``POST /api/v1/runs``（新入口）；
 - ``POST /spiders/{id}/run``、``POST /execution/tasks``（旧入口，保留一个版本作别名）；
-- 调度触发（``scheduler_service._fire_schedule``）与手动重试（``task_service.retry_run``）。
+- 调度触发（``schedule_engine.tick`` / ``fire_direct``）与手动重试（``task_service.retry_run``）。
 
 目标（target）：
 
@@ -32,7 +32,8 @@ from typing import Any, Optional
 from app.core.config import settings as app_settings
 from app.core.time_utils import cn_now
 from app.models import (
-    ClusterConnection, DeployMode, Project, RunWorker, Server, Spider, SpiderStatus, TaskInstance, TaskStatus,
+    ClusterConnection, DeployMode, Project, ProjectStatus, RunWorker, Server, Spider, SpiderStatus, TaskInstance,
+    TaskStatus,
 )
 from app.services.cluster_service import (
     CLUSTER_REDIS_REF_PREFIX, default_project_name, validate_project_name,
@@ -238,6 +239,22 @@ def _resolve_server(db, server_id: int, team_id: Optional[int]) -> Server:
 
 # ==================== 创建 ====================
 
+PROJECT_DELETED_MESSAGE = "爬虫所属项目已删除，不能创建运行"
+
+
+def ensure_project_not_deleted(db, spider_id) -> None:
+    """已删除项目（及其下爬虫）不能再创建运行（手动 / 调度 / 重试 / 断点续爬统一在这里拒绝）。"""
+    try:
+        sid = int(spider_id)
+    except (TypeError, ValueError):
+        return
+    row = (db.query(Project.status)
+           .join(Spider, Spider.project_id == Project.id)
+           .filter(Spider.id == sid).first())
+    if row is not None and getattr(row[0], "value", row[0]) == ProjectStatus.DELETED.value:
+        raise RunCreateError(PROJECT_DELETED_MESSAGE, 404)
+
+
 def create_run(
     db,
     *,
@@ -276,6 +293,7 @@ def create_run(
     - 失败抛 RunCreateError（带状态码）或 ValueError（400）。"""
     from app.services import task_service
 
+    ensure_project_not_deleted(db, spider_id)
     tgt = normalize_target(target, node_id)
     settings, spider_args, env = check_params(settings, spider_args, env)
     from app.services.run_params import merge_run_params

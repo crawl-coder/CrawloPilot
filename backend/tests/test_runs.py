@@ -74,7 +74,19 @@ def code_spider(make_spider, upload_dir):
     """make(files: dict, **spider_fields) -> (spider dict, code_dir)"""
     def _make(files, **fields):
         fields.setdefault("max_concurrent", 0)
+        entry = fields.pop("entry_file", None)
         spider = make_spider(**fields)
+        if entry:
+            # 存量脚本入口爬虫（API 已不允许新建，直接写库模拟存量数据；存量仍可运行）
+            from app.core.database import SessionLocal
+            from app.models import Spider
+            db = SessionLocal()
+            try:
+                db.get(Spider, spider["id"]).entry_file = entry
+                db.commit()
+            finally:
+                db.close()
+            spider["entry_file"] = entry
         code = upload_dir / f"project_{spider['project_id']}" / f"spider_{spider['id']}"
         code.mkdir(parents=True, exist_ok=True)
         for name, content in files.items():

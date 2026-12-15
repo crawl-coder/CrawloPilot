@@ -262,6 +262,7 @@ import Pagination from '@/components/Pagination.vue'
 import { notifyError } from '@/api/request'
 import { getProjects } from '@/api/project'
 import { getSpiders } from '@/api/spider'
+import { fetchAllPages } from '@/utils/pagination'
 import { useUserStore } from '@/stores/user'
 import {
   getAlertRules, createAlertRule, updateAlertRule, deleteAlertRule,
@@ -423,8 +424,8 @@ const onTeamChange = () => {
 const loadOptions = async () => {
   try {
     const [projRes, spiderRes, chRes] = await Promise.all([
-      getProjects({ limit: 1000 }),
-      getSpiders({ limit: 1000 }),
+      fetchAllPages(getProjects),
+      fetchAllPages(getSpiders),
       getAlertChannels(),
     ])
     projects.value = projRes.items || projRes || []

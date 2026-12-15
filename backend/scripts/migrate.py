@@ -4,6 +4,8 @@
 用法（在 backend/ 目录下）：
     python scripts/migrate.py                    # 迁移 + 初始化默认数据
     python scripts/migrate.py --check            # 只检查：打印库的状态与切换计划，不做任何修改
+                                                 # （p3_code 之前还会列出存量项目拆分 / 合并清单，
+                                                 #   以及 team_id 为空的资源；--format json 输出 JSON）
     python scripts/migrate.py --accept-unresolved  # 存量库切换时，把无法自动处理的差异记为已知，继续切换
     python scripts/migrate.py --skip-init        # 不运行 init_db.py
 
@@ -480,8 +482,71 @@ def switch_legacy(engine, state: DbState, *, check_only: bool, accept_unresolved
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------------
+# 决策 8：p3_code 之前的存量项目拆分 / 合并清单（dry-run，只读）
+# ---------------------------------------------------------------------------
+P3_CODE_REVISION = "p3_code"
+
+
+def p3_code_pending(state: DbState) -> bool:
+    """库是否还没执行 p3_code（存量项目拆分 / 合并尚未发生）。空库没有数据，视为不需要。"""
+    if state.kind == "empty":
+        return False
+    if state.kind in ("legacy", "unversioned"):
+        return True
+    if state.kind != "current":
+        return False
+    script = ScriptDirectory.from_config(alembic_config())
+    for version in state.versions:
+        if any(r.revision == P3_CODE_REVISION for r in script.iterate_revisions(version, "base")):
+            return False
+    return True
+
+
+def _format_legacy_table(plan: list, orphans: dict, log=print) -> None:
+    if plan:
+        log(f"[migrate] p3_code 将拆分 / 合并的存量项目（{len(plan)} 个旧项目，dry-run，未做任何修改）：")
+        for item in plan:
+            log(f"    旧项目 #{item['old_project_id']} {item['old_project_name']}（team_id={item['team_id']}）")
+            for g in item["groups"]:
+                origin = "复用原项目" if g["reuse_existing"] else "新建项目"
+                source = f"git {g['git_url']} @ {g['git_ref']}" if g["source_type"] == "git" else "upload"
+                spiders = ", ".join(f"{s['name']}#{s['id']}" for s in g["spiders"]) or "（无爬虫）"
+                first = (f"打包第一个版本（来自爬虫 #{g['first_revision_from_spider']} 的代码目录）"
+                         if g["package_first_revision"] else "不打包版本（没有可用代码目录）")
+                log(f"      -> {g['project_name']}  [{origin}] 来源 {source}")
+                log(f"         爬虫：{spiders}")
+                log(f"         {first}")
+                for m in g["missing_code_dirs"]:
+                    log(f"         ! 找不到代码目录：爬虫 {m['name']}#{m['id']}（UPLOAD_DIR/{m['path']}）")
+    if orphans:
+        log("[migrate] team_id 为空的资源（找不到所属项目 / 团队；不会自动修改，见升级须知）：")
+        labels = {"spider": "爬虫", "schedule": "调度", "run": "运行"}
+        for key, info in orphans.items():
+            sample = ", ".join(str(i) for i in info["sample_ids"])
+            log(f"    {labels.get(key, key)}：{info['count']} 条，id 样本 [{sample}]")
+
+
+def report_legacy_plan(engine, state: DbState, *, output_format: str = "table", log=print) -> dict:
+    """--check 时输出：p3_code 之前的存量项目拆分清单 + team_id 为空的资源清单。返回 dict（便于测试）。"""
+    from app.services.legacy_project_migration import plan_legacy_projects, plan_orphan_resources
+    result = {"p3_code_pending": p3_code_pending(state), "legacy_projects": [], "orphans": {}}
+    if state.kind == "empty":
+        return result
+    with engine.connect() as conn:
+        if result["p3_code_pending"]:
+            result["legacy_projects"] = plan_legacy_projects(conn)
+        result["orphans"] = plan_orphan_resources(conn)
+    if output_format == "json":
+        import json
+        log(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    else:
+        _format_legacy_table(result["legacy_projects"], result["orphans"], log)
+    return result
+
+
 def run(engine=None, *, check_only: bool = False, accept_unresolved: bool = False,
-        legacy_upgrade: bool = True, log=print) -> int:
+        legacy_upgrade: bool = True, log=print, output_format: str = "table") -> int:
     engine = engine or app_engine
     with engine.connect() as conn:
         state = detect_state(conn)
@@ -500,12 +565,16 @@ def run(engine=None, *, check_only: bool = False, accept_unresolved: bool = Fals
             head = ScriptDirectory.from_config(alembic_config()).get_current_head()
             log(f"[migrate] --check：head = {head}，"
                 f"{'已是最新' if state.versions == [head] else '需要 upgrade head'}；未做任何修改")
+            report_legacy_plan(engine, state, output_format=output_format, log=log)
             return EXIT_OK
         _upgrade_head(engine, log)
         return EXIT_OK
 
-    return switch_legacy(engine, state, check_only=check_only, accept_unresolved=accept_unresolved,
+    code = switch_legacy(engine, state, check_only=check_only, accept_unresolved=accept_unresolved,
                          legacy_upgrade=legacy_upgrade, log=log)
+    if check_only:
+        report_legacy_plan(engine, state, output_format=output_format, log=log)
+    return code
 
 
 def main(argv=None) -> int:
@@ -516,11 +585,13 @@ def main(argv=None) -> int:
     parser.add_argument("--skip-legacy-upgrade", action="store_true",
                         help="存量库切换前不跑旧迁移链的 upgrade heads")
     parser.add_argument("--skip-init", action="store_true", help="不运行 init_db.py")
+    parser.add_argument("--format", choices=("table", "json"), default="table",
+                        help="--check 时存量项目拆分清单 / team_id 为空资源清单的输出格式")
     args = parser.parse_args(argv)
 
     os.chdir(BACKEND_DIR)
     code = run(check_only=args.check, accept_unresolved=args.accept_unresolved,
-               legacy_upgrade=not args.skip_legacy_upgrade)
+               legacy_upgrade=not args.skip_legacy_upgrade, output_format=args.format)
     if code != EXIT_OK or args.check:
         return code
 

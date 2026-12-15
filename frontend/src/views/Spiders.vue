@@ -236,6 +236,7 @@
 </template>
 
 <script setup>
+import { fetchAllPages } from '@/utils/pagination'
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -324,9 +325,9 @@ onMounted(() => {
 
 const loadProjects = async () => {
   try {
-    const projectParams = { skip: 0, limit: 1000 }
+    const projectParams = {}
     if (userStore.currentTeamId) projectParams.team_id = userStore.currentTeamId
-    const response = await getProjects(projectParams)
+    const response = await fetchAllPages(getProjects, projectParams)
     // API 返回格式: {items: [...], total: N}
     projects.value = response.items || []
   } catch (error) {

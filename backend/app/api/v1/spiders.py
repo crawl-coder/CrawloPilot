@@ -250,6 +250,7 @@ async def create_spider(
 
     _param_data = spider_data.model_dump(exclude_unset=True)
     _validate_spider_params(db, _param_data)
+    _check_entry_file(spider_data.entry_file)
     new_spider = Spider(
         name=name,
         project_id=project.id,
@@ -288,6 +289,20 @@ async def create_spider(
     return SpiderOut.from_spider(new_spider)
 
 
+SCRIPT_ENTRY_REJECTED = "V3 只支持 Crawlo 爬虫（crawlo run）：entry_file 只能为空或 run.py，不支持自定义脚本入口"
+
+
+def _check_entry_file(value: Optional[str], *, current: Optional[str] = None) -> None:
+    """决策 2：不支持非 Crawlo 爬虫。entry_file 为空或为 run.py（规则同 crawlo_command.uses_crawlo_cli）才允许；
+    存量脚本入口保持可运行：修改时原样提交同一个值不报错，允许清空，但不允许改成另一个脚本。"""
+    from app.services.crawlo_command import uses_crawlo_cli
+    if uses_crawlo_cli(value):
+        return
+    if current is not None and str(value).strip() == str(current).strip():
+        return
+    raise HTTPException(status_code=422, detail=SCRIPT_ENTRY_REJECTED)
+
+
 @router.put("/{spider_id}", response_model=SpiderOut)
 @router.patch("/{spider_id}", response_model=SpiderOut)
 @audit_action("spider.update", "spider")
@@ -305,6 +320,8 @@ async def update_spider(
     # 更新字段
     update_data = spider_data.dict(exclude_unset=True)
     _validate_spider_params(db, update_data)
+    if "entry_file" in update_data:
+        _check_entry_file(update_data["entry_file"], current=spider.entry_file)
 
     # 校验 Git 凭据引用（显式传 null 表示清除引用）
     if "git_credential_id" in update_data and update_data["git_credential_id"] \
@@ -606,7 +623,7 @@ def _clone_compat(db: Session, current_user: Principal, audit: AuditContext, spi
     else:
         ref = spider.git_branch or "main"
         target = SimpleNamespace(
-            id=project.id, git_url=git_url, git_ref=ref, subdir=None,
+            id=project.id, team_id=project.team_id, git_url=git_url, git_ref=ref, subdir=None,
             git_credential_id=spider.git_credential_id or project.git_credential_id,
         )
     try:

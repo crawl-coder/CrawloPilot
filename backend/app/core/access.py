@@ -20,7 +20,7 @@ from sqlalchemy import false, or_
 from sqlalchemy.orm import Query, Session
 
 from app.core.permissions import Perm, Principal, as_principal, authorize, mark_denied
-from app.models import Project, Schedule, Spider, TaskInstance, Team
+from app.models import Project, ProjectStatus, Schedule, Spider, TaskInstance, Team
 
 
 def is_admin(user) -> bool:
@@ -30,6 +30,22 @@ def is_admin(user) -> bool:
     if isinstance(user, Principal):
         return user.is_superuser
     return bool(getattr(user, "is_superuser", False))
+
+
+def _live_project_filter():
+    """未删除的项目（status 为空的存量行视为未删除）。已删除项目及其爬虫 / 调度 / 版本 / 文件对外一律 404。"""
+    return or_(Project.status.is_(None), Project.status != ProjectStatus.DELETED)
+
+
+def _live_project_ids(db: Session):
+    return db.query(Project.id).filter(_live_project_filter())
+
+
+def is_project_deleted(project: Optional[Project]) -> bool:
+    if project is None:
+        return False
+    status_value = getattr(project.status, "value", project.status)
+    return status_value == ProjectStatus.DELETED.value
 
 
 def _not_found(detail: str):
@@ -107,6 +123,8 @@ def _filter_team(query: Query, column, team_ids: Optional[Set[int]]) -> Query:
 
 
 def scope_projects(query: Query, db: Session, user, perm: str = Perm.PROJECT_READ) -> Query:
+    """可见项目（排除已删除项目）"""
+    query = query.filter(_live_project_filter())
     return _filter_team(query, Project.team_id, as_principal(user, db).team_ids_with(perm))
 
 
@@ -115,6 +133,8 @@ def _visible_project_ids(db: Session, team_ids: Set[int]):
 
 
 def scope_spiders(query: Query, db: Session, user, perm: str = Perm.SPIDER_READ) -> Query:
+    """可见爬虫（排除已删除项目下的爬虫）"""
+    query = query.filter(or_(Spider.project_id.is_(None), Spider.project_id.in_(_live_project_ids(db))))
     team_ids = as_principal(user, db).team_ids_with(perm)
     if team_ids is None:
         return query
@@ -124,6 +144,8 @@ def scope_spiders(query: Query, db: Session, user, perm: str = Perm.SPIDER_READ)
 
 
 def scope_schedules(query: Query, db: Session, user, perm: str = Perm.SCHEDULE_READ) -> Query:
+    """可见调度（排除已删除项目下的调度）"""
+    query = query.filter(or_(Schedule.project_id.is_(None), Schedule.project_id.in_(_live_project_ids(db))))
     team_ids = as_principal(user, db).team_ids_with(perm)
     if team_ids is None:
         return query
@@ -179,6 +201,8 @@ def get_project_for_user(db: Session, user, project_id, perm: str = Perm.PROJECT
     p = as_principal(user, db)
     pid = _to_int(project_id)
     project = db.query(Project).filter(Project.id == pid).first() if pid is not None else None
+    if is_project_deleted(project):
+        raise _not_found("Project not found")
     _check(p, project_team_id(project), perm, "Project not found", resource=("project", pid))
     return project
 
@@ -187,6 +211,8 @@ def get_spider_for_user(db: Session, user, spider_id, perm: str = Perm.SPIDER_RE
     p = as_principal(user, db)
     sid = _to_int(spider_id)
     spider = db.query(Spider).filter(Spider.id == sid).first() if sid is not None else None
+    if spider is not None and is_project_deleted(spider.project):
+        raise _not_found("爬虫不存在")
     team_id = spider.project.team_id if spider is not None and spider.project is not None else None
     _check(p, team_id, perm, "爬虫不存在", resource=("spider", sid))
     return spider
@@ -219,6 +245,8 @@ def get_schedule_for_user(db: Session, user, schedule_id, perm: str = Perm.SCHED
     p = as_principal(user, db)
     sid = _to_int(schedule_id)
     sched = db.query(Schedule).filter(Schedule.id == sid).first() if sid is not None else None
+    if sched is not None and is_project_deleted(sched.project):
+        raise _not_found("调度不存在")
     team_id = sched.project.team_id if sched is not None and sched.project is not None else None
     _check(p, team_id, perm, "调度不存在", resource=("schedule", sid))
     return sched

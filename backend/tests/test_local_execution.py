@@ -29,12 +29,26 @@ def executor():
     le._local_executor = None
 
 
+def _set_entry_file(spider_id, entry):
+    from app.core.database import SessionLocal
+    from app.models import Spider
+    db = SessionLocal()
+    try:
+        db.get(Spider, spider_id).entry_file = entry
+        db.commit()
+    finally:
+        db.close()
+
+
 @pytest.fixture
 def code_spider(make_spider, upload_dir):
     """make(script, entry='main.py', **spider_fields) -> spider dict（代码写进 UPLOAD_DIR）"""
     def _make(script, entry="main.py", **fields):
         fields.setdefault("max_concurrent", 0)
-        spider = make_spider(entry_file=entry, **fields)
+        spider = make_spider(**fields)
+        # 存量脚本入口爬虫（API 已不允许新建，直接写库模拟存量数据；存量仍可运行）
+        _set_entry_file(spider["id"], entry)
+        spider["entry_file"] = entry
         code = upload_dir / f"project_{spider['project_id']}" / f"spider_{spider['id']}"
         code.mkdir(parents=True, exist_ok=True)
         (code / entry).write_text(script, encoding="utf-8")
