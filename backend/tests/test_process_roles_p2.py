@@ -2,13 +2,13 @@
 import asyncio
 import json
 import time
+from datetime import timedelta
 
 import pytest
 
 from conftest import API, auth
 from app.core.config import settings
-from app.core.time_utils import cn_now
-from app.models import Schedule, ScheduleType, Spider
+from app.models import Schedule
 
 
 # ---------------------------------------------------------------------------
@@ -95,19 +95,15 @@ def test_alert_engine_registered_in_every_role():
 
 
 # ---------------------------------------------------------------------------
-# 调度进程：DB 增量同步
+# 调度进程：DB 驱动的 next_fire_at（V3 P4 改为无内存 job）
 # ---------------------------------------------------------------------------
 @pytest.fixture
 def sched_proc():
-    """模拟独立的调度进程：一个新的 SchedulerService（SQLite 无选主锁，直接成为主实例）"""
+    """模拟调度进程里的 SchedulerService（不再有 APScheduler 内存 job）"""
     from app.services.scheduler_service import SchedulerService
     svc = SchedulerService()
     yield svc
     svc.shutdown()
-
-
-def _job(svc, sid):
-    return svc.scheduler.get_job(f"schedule-{sid}")
 
 
 def _create_schedule(client, token, spider_id, **body):
@@ -118,81 +114,60 @@ def _create_schedule(client, token, spider_id, **body):
 
 
 def test_api_role_sync_schedule_only_writes_db(client, admin_token, make_spider, monkeypatch):
-    """api 进程（调度器未启动）创建调度：不注册内存 job，但 next_run_time 按触发器算好写库"""
+    """api 进程创建调度：只写库 next_fire_at / next_run_time，不注册任何内存 job"""
     from app.services.scheduler_service import get_scheduler_service
     monkeypatch.setattr(settings, "PROCESS_ROLE", "api")
     spider = make_spider()
     data = _create_schedule(client, admin_token, spider["id"], schedule_type="cron", cron_expr="0 3 * * *")
     svc = get_scheduler_service()
-    assert not svc.is_leader and _job(svc, data["id"]) is None
-    assert data["next_run_time"]
+    assert not svc.is_leader and not hasattr(svc, "scheduler")
+    assert data["next_fire_at"] and data["next_run_time"]
 
 
-def test_scheduler_process_incremental_sync(client, admin_token, make_spider, db_session, sched_proc):
+def test_schedule_changes_update_next_fire_at(client, admin_token, make_spider, db_session, monkeypatch):
+    """创建 / 修改 / 停用 / 启用 / 软删除 都由 DB 列 next_fire_at 表达，不依赖内存同步"""
+    from app.services.scheduler_service import get_scheduler_service
+    from app.core.time_utils import utc_now
+    monkeypatch.setattr(settings, "PROCESS_ROLE", "api")
     spider = make_spider()
-    sched_proc.start()
-    assert sched_proc.is_leader
-    assert sched_proc.sync_from_db() == {"added": [], "updated": [], "removed": []}
+    data = _create_schedule(client, admin_token, spider["id"])
+    sid = data["id"]
+    row = db_session.get(Schedule, sid)
+    assert row.next_fire_at is not None and row.next_fire_at > utc_now()
+    # next_run_time 保持为 next_fire_at 的北京时间表示（兼容列）
+    assert row.next_run_time == row.next_fire_at + timedelta(hours=8)
 
-    # 新增（经 api 进程的接口写库）
-    sid = _create_schedule(client, admin_token, spider["id"])["id"]
-    out = sched_proc.sync_from_db()
-    assert out["added"] == [sid] and _job(sched_proc, sid) is not None
-    assert str(_job(sched_proc, sid).trigger.interval.total_seconds()) == "600.0"
-
-    # 没有定义变化（只有 next_run_time 等回写）：不重新注册
-    assert sched_proc.sync_from_db() == {"added": [], "updated": [], "removed": []}
-
-    # 修改
     resp = client.put(f"{API}/schedules/{sid}", json={"interval_seconds": 120}, headers=auth(admin_token))
     assert resp.status_code == 200, resp.text
-    out = sched_proc.sync_from_db()
-    assert out["updated"] == [sid]
-    assert _job(sched_proc, sid).trigger.interval.total_seconds() == 120
+    db_session.expire_all()
+    assert db_session.get(Schedule, sid).interval_seconds == 120
+    assert resp.json()["next_fire_at"]
 
-    # 改成 cron
     resp = client.put(f"{API}/schedules/{sid}", json={"schedule_type": "cron", "cron_expr": "5 4 * * *"},
                       headers=auth(admin_token))
     assert resp.status_code == 200, resp.text
-    assert sched_proc.sync_from_db()["updated"] == [sid]
-    assert "cron" in type(_job(sched_proc, sid).trigger).__name__.lower()
+    assert resp.json()["schedule_type"] == "cron"
 
-    # 停用 → 移除；启用 → 重新注册
-    assert client.post(f"{API}/schedules/{sid}/disable", headers=auth(admin_token)).status_code == 200
-    assert sched_proc.sync_from_db()["removed"] == [sid] and _job(sched_proc, sid) is None
-    assert client.post(f"{API}/schedules/{sid}/enable", headers=auth(admin_token)).status_code == 200
-    assert sched_proc.sync_from_db()["added"] == [sid] and _job(sched_proc, sid) is not None
+    # 停用清空 next_fire_at；启用重新计算
+    disabled = client.post(f"{API}/schedules/{sid}/disable", headers=auth(admin_token))
+    assert disabled.status_code == 200 and disabled.json()["next_fire_at"] is None
+    assert disabled.json()["next_run_time"] is None
+    enabled = client.post(f"{API}/schedules/{sid}/enable", headers=auth(admin_token))
+    assert enabled.status_code == 200 and enabled.json()["next_fire_at"] is not None
 
-    # 软删除 → 移除
+    # 软删除清空 next_fire_at
     assert client.delete(f"{API}/schedules/{sid}", headers=auth(admin_token)).status_code == 200
-    assert sched_proc.sync_from_db()["removed"] == [sid] and _job(sched_proc, sid) is None
+    db_session.expire_all()
+    row = db_session.get(Schedule, sid)
+    assert row.deleted_at is not None and row.next_fire_at is None
+    assert not get_scheduler_service().is_leader
 
 
-def test_scheduler_sync_detects_hard_delete_and_stale_watermark(make_spider, db_session, sched_proc):
-    """硬删除（行不在了）与 updated_at 早于水位线的修改（晚提交的事务）也能感知"""
-    spider = db_session.get(Spider, make_spider()["id"])
-
-    def _add(**kw):
-        s = Schedule(project_id=spider.project_id, spider_id=spider.id, spider_name=spider.name,
-                     schedule_type=ScheduleType.INTERVAL, interval_seconds=300, enabled=True, **kw)
-        db_session.add(s)
-        db_session.commit()
-        return s
-
-    a = _add()
+def test_scheduler_fixture_has_no_memory_jobs(sched_proc):
     sched_proc.start()
-    assert _job(sched_proc, a.id) is not None
-
-    # 水位线之后很久才提交、但 updated_at 很旧的新调度：兜底的 ID 比对补注册
-    old = cn_now().replace(year=2020)
-    b = _add(created_at=old, updated_at=old)
-    db_session.execute(Schedule.__table__.update().where(Schedule.id == b.id).values(updated_at=old))
-    db_session.commit()
-    assert sched_proc.sync_from_db()["added"] == [b.id]
-
-    db_session.delete(db_session.get(Schedule, a.id))
-    db_session.commit()
-    assert sched_proc.sync_from_db()["removed"] == [a.id] and _job(sched_proc, a.id) is None
+    assert sched_proc.is_leader
+    assert sched_proc.state()["jobs"] == 0
+    assert not hasattr(sched_proc, "scheduler")
 
 
 def test_scheduler_tick_writes_state_and_heartbeat(tmp_path, monkeypatch, sched_proc):

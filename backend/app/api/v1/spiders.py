@@ -116,6 +116,12 @@ def _validate_spider_params(db: Session, data: dict) -> None:
         if timeout < 0:
             raise HTTPException(status_code=422, detail="timeout_seconds 不能为负数（0 = 不限）")
         data["timeout_seconds"] = timeout
+    if "retry_policy" in data:
+        from app.services.schedule_engine import RetryPolicyError, normalize_retry_policy
+        try:
+            data["retry_policy"] = normalize_retry_policy(data["retry_policy"])
+        except RetryPolicyError as e:
+            raise HTTPException(status_code=422, detail=str(e))
 
 
 # ==================== 爬虫管理 ====================
@@ -324,6 +330,8 @@ async def delete_spider(
         from app.core.time_utils import cn_now
         sched.deleted_at = cn_now()
         sched.enabled = False
+        sched.next_fire_at = None
+        sched.next_run_time = None
     db.flush()
 
     # 解除任务历史对爬虫的外键引用（历史保留，仅断开关联）

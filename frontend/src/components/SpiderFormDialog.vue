@@ -86,6 +86,32 @@
 
       <div class="form-section">
         <span class="section-bar"></span>
+        <span class="section-title">失败自动重试</span>
+        <span class="section-sub">默认关闭（次数 = 1）；仅作用于调度触发的运行</span>
+      </div>
+
+      <el-form-item label="最大尝试次数">
+        <el-input-number v-model="spiderForm.retry_max_attempts" :min="1" :max="50" controls-position="right" />
+        <span class="form-tip inline">1 = 不重试；包含首次运行</span>
+      </el-form-item>
+
+      <el-form-item label="退避（秒）">
+        <el-input-number v-model="spiderForm.retry_backoff_seconds" :min="0" :max="2592000" :step="10" controls-position="right" />
+        <span class="form-tip inline">线性退避：第 k 次失败后等待 backoff × k 秒</span>
+      </el-form-item>
+
+      <el-form-item label="重试条件">
+        <el-checkbox-group v-model="spiderForm.retry_on">
+          <el-checkbox label="lost">节点丢失</el-checkbox>
+          <el-checkbox label="env_error">环境准备失败</el-checkbox>
+          <el-checkbox label="failed">一般失败</el-checkbox>
+          <el-checkbox label="timeout">超时</el-checkbox>
+        </el-checkbox-group>
+        <div class="form-tip">整任务重跑可能重复入库，请谨慎开启；默认仅节点丢失与环境准备失败。</div>
+      </el-form-item>
+
+      <div class="form-section">
+        <span class="section-bar"></span>
         <span class="section-title">定时调度</span>
         <span class="section-sub">可选；一个爬虫可配置多条调度（此表单维护一条）</span>
       </div>
@@ -121,6 +147,36 @@
             :disabled-date="(d) => d.getTime() < Date.now() - 86400000"
             style="width: 100%"
           />
+        </el-form-item>
+
+        <el-form-item label="时区">
+          <el-select v-model="spiderForm.schedule_timezone" filterable allow-create default-first-option style="width: 100%">
+            <el-option v-for="tz in scheduleTimezones" :key="tz" :label="tz" :value="tz" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="重叠策略">
+          <el-select v-model="spiderForm.schedule_overlap_policy" style="width: 100%">
+            <el-option label="跳过（默认）" value="skip" />
+            <el-option label="排队一个" value="queue" />
+            <el-option label="允许并行" value="allow" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="错过策略">
+          <el-select v-model="spiderForm.schedule_misfire_policy" style="width: 100%">
+            <el-option label="跳过（默认）" value="skip" />
+            <el-option label="补跑一次" value="run_once" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="错过宽限（秒）">
+          <el-input-number v-model="spiderForm.schedule_misfire_grace_seconds" :min="0" :max="2592000" :step="60" controls-position="right" />
+        </el-form-item>
+
+        <el-form-item label="调度超时（秒）">
+          <el-input-number v-model="spiderForm.schedule_timeout_seconds" :min="0" :step="60" controls-position="right" />
+          <span class="form-tip inline">0 = 不限</span>
         </el-form-item>
 
         <el-form-item label="运行目标">
@@ -214,6 +270,15 @@ const rowsOrDefault = (obj) => {
   return rows.length ? rows : [{ key: '', value: '' }]
 }
 
+const scheduleTimezones = [
+  'Asia/Shanghai', 'UTC', 'Asia/Tokyo', 'Asia/Singapore',
+  'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles'
+]
+
+const defaultRetryPolicy = () => ({
+  max_attempts: 1, backoff_seconds: 60, retry_on: ['lost', 'env_error']
+})
+
 const spiderForm = reactive({
   name: '',
   project_id: null,
@@ -224,11 +289,19 @@ const spiderForm = reactive({
   default_args: [{ key: '', value: '' }],
   default_settings: [{ key: '', value: '' }],
   default_env: [{ key: '', value: '' }],
+  retry_max_attempts: 1,
+  retry_backoff_seconds: 60,
+  retry_on: ['lost', 'env_error'],
   schedule_enabled: false,
   schedule_type: 'cron',
   cron_expr: '',
   interval_minutes: 60,
   run_at: null,
+  schedule_timezone: 'Asia/Shanghai',
+  schedule_overlap_policy: 'skip',
+  schedule_misfire_policy: 'skip',
+  schedule_misfire_grace_seconds: 3600,
+  schedule_timeout_seconds: 3600,
   schedule_target_kind: 'any',
   schedule_server_id: null,
   schedule_labels: [{ key: '', value: '' }],
@@ -267,6 +340,7 @@ const initForm = () => {
   existingSchedule.value = null
   if (props.spider) {
     const row = props.spider
+    const retry = row.retry_policy || defaultRetryPolicy()
     Object.assign(spiderForm, {
       name: row.name || '',
       project_id: row.project_id,
@@ -277,11 +351,19 @@ const initForm = () => {
       default_args: rowsOrDefault(row.default_args),
       default_settings: rowsOrDefault(row.default_settings),
       default_env: rowsOrDefault(row.default_env),
+      retry_max_attempts: retry.max_attempts ?? 1,
+      retry_backoff_seconds: retry.backoff_seconds ?? 60,
+      retry_on: Array.isArray(retry.retry_on) ? [...retry.retry_on] : ['lost', 'env_error'],
       schedule_enabled: false,
       schedule_type: 'cron',
       cron_expr: '0 * * * *',
       interval_minutes: 60,
       run_at: null,
+      schedule_timezone: 'Asia/Shanghai',
+      schedule_overlap_policy: 'skip',
+      schedule_misfire_policy: 'skip',
+      schedule_misfire_grace_seconds: 3600,
+      schedule_timeout_seconds: row.timeout_seconds ?? 3600,
       schedule_target_kind: 'any',
       schedule_server_id: null,
       schedule_labels: [{ key: '', value: '' }],
@@ -293,6 +375,7 @@ const initForm = () => {
     })
     loadExistingSchedule(row.id)
   } else {
+    const retry = defaultRetryPolicy()
     Object.assign(spiderForm, {
       name: '',
       project_id: props.defaultProjectId,
@@ -303,11 +386,19 @@ const initForm = () => {
       default_args: [{ key: '', value: '' }],
       default_settings: [{ key: '', value: '' }],
       default_env: [{ key: '', value: '' }],
+      retry_max_attempts: retry.max_attempts,
+      retry_backoff_seconds: retry.backoff_seconds,
+      retry_on: [...retry.retry_on],
       schedule_enabled: false,
       schedule_type: 'cron',
       cron_expr: '',
       interval_minutes: 60,
       run_at: null,
+      schedule_timezone: 'Asia/Shanghai',
+      schedule_overlap_policy: 'skip',
+      schedule_misfire_policy: 'skip',
+      schedule_misfire_grace_seconds: 3600,
+      schedule_timeout_seconds: 3600,
       schedule_target_kind: 'any',
       schedule_server_id: null,
       schedule_labels: [{ key: '', value: '' }],
@@ -334,6 +425,11 @@ const loadExistingSchedule = async (spiderId) => {
         ? Math.max(1, Math.round(sched.interval_seconds / 60))
         : 60
       spiderForm.run_at = sched.run_at ? new Date(sched.run_at + '+08:00') : null
+      spiderForm.schedule_timezone = sched.timezone || 'Asia/Shanghai'
+      spiderForm.schedule_overlap_policy = sched.overlap_policy || 'skip'
+      spiderForm.schedule_misfire_policy = sched.misfire_policy || 'skip'
+      spiderForm.schedule_misfire_grace_seconds = sched.misfire_grace_seconds ?? 3600
+      spiderForm.schedule_timeout_seconds = sched.timeout_seconds ?? 3600
       spiderForm.schedule_args = sched.args || ''
       spiderForm.schedule_settings = rowsOrDefault(sched.settings)
       spiderForm.schedule_spider_args = rowsOrDefault(sched.spider_args)
@@ -388,9 +484,11 @@ const syncSchedule = async (spiderId) => {
         intervalMinutes: spiderForm.interval_minutes,
         runAt: spiderForm.run_at
       }),
-      timezone: 'Asia/Shanghai',
-      max_concurrency: 1,
-      timeout_seconds: spiderForm.timeout_seconds ?? 3600,
+      timezone: spiderForm.schedule_timezone || 'Asia/Shanghai',
+      timeout_seconds: spiderForm.schedule_timeout_seconds ?? 3600,
+      overlap_policy: spiderForm.schedule_overlap_policy || 'skip',
+      misfire_policy: spiderForm.schedule_misfire_policy || 'skip',
+      misfire_grace_seconds: spiderForm.schedule_misfire_grace_seconds ?? 3600,
       enabled: true
     }
     if (spiderForm.schedule_args?.trim()) payload.args = spiderForm.schedule_args.trim()
@@ -436,6 +534,11 @@ const handleSubmit = async () => {
     const defaultSettings = mappingOrNull(spiderForm.default_settings)
     const defaultEnv = mappingOrNull(spiderForm.default_env)
     const timeout = spiderForm.timeout_seconds === '' ? null : spiderForm.timeout_seconds
+    const retryPolicy = {
+      max_attempts: spiderForm.retry_max_attempts ?? 1,
+      backoff_seconds: spiderForm.retry_backoff_seconds ?? 60,
+      retry_on: Array.isArray(spiderForm.retry_on) ? [...spiderForm.retry_on] : []
+    }
 
     if (isEdit.value) {
       const updateData = {
@@ -447,7 +550,8 @@ const handleSubmit = async () => {
         max_concurrent: spiderForm.max_concurrent,
         default_args: defaultArgs,
         default_settings: defaultSettings,
-        default_env: defaultEnv
+        default_env: defaultEnv,
+        retry_policy: retryPolicy
       }
       await updateSpider(props.spider.id, updateData)
       try {
@@ -467,7 +571,8 @@ const handleSubmit = async () => {
         max_concurrent: spiderForm.max_concurrent,
         default_args: defaultArgs,
         default_settings: defaultSettings,
-        default_env: defaultEnv
+        default_env: defaultEnv,
+        retry_policy: retryPolicy
       }
       const newSpider = await createSpider(payload)
       if (spiderForm.schedule_enabled) {

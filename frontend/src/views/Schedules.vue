@@ -31,7 +31,7 @@
 
     <!-- 调度列表 -->
     <el-card shadow="never" class="table-card">
-      <el-table v-loading="loading" :data="schedules" empty-text="暂无定时任务">
+      <el-table v-loading="loading" :data="pagedSchedules" empty-text="暂无定时任务">
         <el-table-column label="爬虫" min-width="180">
           <template #default="{ row }">
             <el-link type="primary" @click="goSpider(row)">{{ row.spider_name }}</el-link>
@@ -64,8 +64,21 @@
 
         <el-table-column label="下次运行" width="180">
           <template #default="{ row }">
-            <span v-if="row.enabled && row.next_run_time" class="nowrap">{{ formatDateTime(row.next_run_time) }}</span>
+            <span v-if="row.enabled && (row.next_fire_at || row.next_run_time)" class="nowrap">
+              {{ formatDateTime(row.next_fire_at || row.next_run_time) }}
+            </span>
             <span v-else>-</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="策略" width="150">
+          <template #default="{ row }">
+            <el-tag size="small" type="info" style="margin-right: 4px">
+              {{ overlapText(row.overlap_policy) }}
+            </el-tag>
+            <el-tag size="small" :type="row.misfire_policy === 'run_once' ? 'warning' : 'info'">
+              {{ misfireText(row.misfire_policy) }}
+            </el-tag>
           </template>
         </el-table-column>
 
@@ -96,7 +109,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="240" fixed="right">
+        <el-table-column label="操作" width="300" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
               <template v-if="canWrite(row)">
@@ -108,11 +121,20 @@
                   删除
                 </el-button>
               </template>
+              <el-button size="small" @click="showFires(row)">记录</el-button>
               <el-button size="small" @click="showHistory(row)">历史</el-button>
             </div>
           </template>
         </el-table-column>
       </el-table>
+      <Pagination
+        v-if="schedules.length > pageSize"
+        v-model:current-page="currentPage"
+        v-model:page-size="pageSize"
+        :total="schedules.length"
+        :page-sizes="[10, 20, 50, 100]"
+        @change="onPageChange"
+      />
     </el-card>
 
     <!-- 新建/编辑定时任务对话框 -->
@@ -179,6 +201,61 @@
           />
         </el-form-item>
 
+        <el-form-item label="时区">
+          <el-select
+            v-model="createForm.timezone"
+            filterable
+            allow-create
+            default-first-option
+            placeholder="Asia/Shanghai"
+            style="width: 100%"
+          >
+            <el-option v-for="tz in timezoneOptions" :key="tz" :label="tz" :value="tz" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="重叠策略">
+          <el-select v-model="createForm.overlap_policy" style="width: 100%">
+            <el-option label="跳过（默认，同调度 / 同爬虫有活跃运行则不触发）" value="skip" />
+            <el-option label="排队一个（最多再排 1 个等待运行）" value="queue" />
+            <el-option label="允许并行" value="allow" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="错过策略">
+          <el-select v-model="createForm.misfire_policy" style="width: 100%">
+            <el-option label="跳过（默认，只推进到下一次）" value="skip" />
+            <el-option label="补跑一次（用原定时刻触发一次）" value="run_once" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="错过宽限(秒)">
+          <el-input-number v-model="createForm.misfire_grace_seconds" :min="0" :max="2592000" :step="60" controls-position="right" />
+          <span class="hint inline">超时或错过一个周期即视为错过</span>
+        </el-form-item>
+
+        <el-form-item label="超时(秒)">
+          <el-input-number v-model="createForm.timeout_seconds" :min="0" :step="60" controls-position="right" />
+          <span class="hint inline">0 = 不限</span>
+        </el-form-item>
+
+        <el-form-item label="版本策略">
+          <el-select v-model="createForm.revision_policy" style="width: 100%">
+            <el-option label="跟随项目当前版本（默认）" value="follow_current" />
+            <el-option label="固定到指定版本（P4 仅保存校验，运行仍用当前版本）" value="pinned" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="createForm.revision_policy === 'pinned'" label="固定版本" required>
+          <el-select v-model="createForm.pinned_revision_id" filterable placeholder="选择代码版本" style="width: 100%">
+            <el-option
+              v-for="r in revisionOptions"
+              :key="r.id"
+              :label="`#${r.seq} ${r.message || r.digest?.slice(0, 8) || ''}`"
+              :value="r.id"
+            />
+          </el-select>
+        </el-form-item>
+
         <el-form-item label="运行目标">
           <el-radio-group v-model="createForm.target_kind">
             <el-radio-button value="server">指定服务器</el-radio-button>
@@ -237,6 +314,16 @@
         <el-form-item label="立即启用">
           <el-switch v-model="createForm.enabled" />
         </el-form-item>
+
+        <el-form-item label="运行预览">
+          <el-button :loading="previewLoading" @click="loadPreview">预览下次触发</el-button>
+          <div v-if="previewRuns.length" class="preview-list">
+            <div v-for="(t, i) in previewRuns" :key="i" class="preview-item">
+              {{ i + 1 }}. {{ formatDateTime(t) }}
+            </div>
+            <div class="hint">按当前表单的触发器与时区计算（{{ createForm.timezone }}）</div>
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="createVisible = false">取消</el-button>
@@ -245,6 +332,51 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- 触发记录抽屉（运行 / 跳过 / 失败及原因，分页） -->
+    <el-drawer
+      v-model="firesVisible"
+      :title="`触发记录 - ${firesSchedule?.spider_name || ''}`"
+      size="680px"
+    >
+      <div class="fires-toolbar">
+        <el-select v-model="firesOutcome" clearable placeholder="全部结果" style="width: 160px" @change="onFiresFilterChange">
+          <el-option v-for="(meta, key) in outcomeMeta" :key="key" :label="meta.label" :value="key" />
+        </el-select>
+        <el-button @click="loadFires">刷新</el-button>
+      </div>
+      <el-table v-loading="firesLoading" :data="fires" empty-text="暂无触发记录">
+        <el-table-column label="记录时间" width="165">
+          <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="计划时刻" width="165">
+          <template #default="{ row }">{{ formatDateTime(row.scheduled_for) }}</template>
+        </el-table-column>
+        <el-table-column label="结果" width="110">
+          <template #default="{ row }">
+            <el-tag :type="outcomeMeta[row.outcome]?.type || 'info'" size="small">
+              {{ outcomeMeta[row.outcome]?.label || row.outcome }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="尝试" width="70">
+          <template #default="{ row }">{{ row.attempt ?? '-' }}</template>
+        </el-table-column>
+        <el-table-column label="运行ID" width="80">
+          <template #default="{ row }">{{ row.run_id ?? '-' }}</template>
+        </el-table-column>
+        <el-table-column label="说明 / 原因" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.message || '-' }}</template>
+        </el-table-column>
+      </el-table>
+      <Pagination
+        v-model:current-page="firesPage"
+        v-model:page-size="firesPageSize"
+        :total="firesTotal"
+        :page-sizes="[10, 20, 50]"
+        @change="loadFires"
+      />
+    </el-drawer>
 
     <!-- 运行历史抽屉 -->
     <el-drawer
@@ -278,12 +410,12 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { notifyError } from '@/api/request'
+import { errorDetail, notifyError } from '@/api/request'
 import { useUserStore } from '@/stores/user'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import {
   getSchedules, createSchedule, updateSchedule, enableSchedule, disableSchedule,
-  runScheduleNow, deleteSchedule, getScheduleHistory
+  runScheduleNow, deleteSchedule, getScheduleHistory, getScheduleFires, previewSchedule
 } from '@/api/schedule'
 import { formatDateTime } from '@/utils/common'
 
@@ -295,13 +427,22 @@ import { getSpiders } from '@/api/spider'
 import { getNodes } from '@/api/node'
 import { getServers } from '@/api/server'
 import { getProjects } from '@/api/project'
+import { listRevisions } from '@/api/revision'
 import KeyValueTable from '@/components/KeyValueTable.vue'
+import Pagination from '@/components/Pagination.vue'
 import { agentStateMeta, toRows, toObject } from '@/utils/serverState'
 
 const router = useRouter()
 const loading = ref(false)
 const schedules = ref([])
 const filters = reactive({ enabled: undefined })
+const currentPage = ref(1)
+const pageSize = ref(20)
+
+const timeoutOptions = [
+  'Asia/Shanghai', 'UTC', 'Asia/Tokyo', 'Asia/Singapore',
+  'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles'
+]
 
 const togglingId = ref(null)
 const historyVisible = ref(false)
@@ -309,10 +450,23 @@ const historyLoading = ref(false)
 const history = ref([])
 const historySchedule = ref(null)
 
+const firesVisible = ref(false)
+const firesLoading = ref(false)
+const fires = ref([])
+const firesTotal = ref(0)
+const firesPage = ref(1)
+const firesPageSize = ref(20)
+const firesOutcome = ref('')
+const firesSchedule = ref(null)
+
+const previewLoading = ref(false)
+const previewRuns = ref([])
+
 const spiderOptions = ref([])
 const projectOptions = ref([])
 const nodeOptions = ref([])
 const serverOptions = ref([])
+const revisionOptions = ref([])
 const createVisible = ref(false)
 const creating = ref(false)
 const editingId = ref(null)
@@ -323,6 +477,13 @@ const createForm = reactive({
   cron_expr: '',
   interval_minutes: 60,
   run_at: null,
+  timezone: 'Asia/Shanghai',
+  overlap_policy: 'skip',
+  misfire_policy: 'skip',
+  misfire_grace_seconds: 3600,
+  timeout_seconds: 3600,
+  revision_policy: 'follow_current',
+  pinned_revision_id: null,
   target_kind: 'any',
   server_id: null,
   labels: [{ key: '', value: '' }],
@@ -334,10 +495,26 @@ const createForm = reactive({
   env: []
 })
 
+const timezoneOptions = timeoutOptions
+
 const filteredSpiderOptions = computed(() => {
   if (!createForm.project_id) return spiderOptions.value
   return spiderOptions.value.filter(s => s.project_id === createForm.project_id)
 })
+
+const pagedSchedules = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return schedules.value.slice(start, start + pageSize.value)
+})
+
+const outcomeMeta = {
+  created: { label: '已触发', type: 'success' },
+  retry: { label: '自动重试', type: 'warning' },
+  skipped_overlap: { label: '重叠跳过', type: 'info' },
+  skipped_misfire: { label: '错过跳过', type: 'info' },
+  skipped_retry: { label: '放弃重试', type: 'warning' },
+  failed: { label: '失败', type: 'danger' }
+}
 
 const loadOptions = async () => {
   try {
@@ -358,9 +535,31 @@ const loadOptions = async () => {
   }
 }
 
+const loadRevisions = async (projectId) => {
+  revisionOptions.value = []
+  if (!projectId) return
+  try {
+    const resp = await listRevisions(projectId, { limit: 100 })
+    revisionOptions.value = Array.isArray(resp?.items) ? resp.items : (Array.isArray(resp) ? resp : [])
+  } catch {
+    revisionOptions.value = []
+  }
+}
+
 const resetRows = (obj) => {
   const rows = toRows(obj)
   return rows.length ? rows : [{ key: '', value: '' }]
+}
+
+const resetFormExtras = () => {
+  createForm.timezone = 'Asia/Shanghai'
+  createForm.overlap_policy = 'skip'
+  createForm.misfire_policy = 'skip'
+  createForm.misfire_grace_seconds = 3600
+  createForm.timeout_seconds = 3600
+  createForm.revision_policy = 'follow_current'
+  createForm.pinned_revision_id = null
+  previewRuns.value = []
 }
 
 const openCreate = () => {
@@ -380,6 +579,8 @@ const openCreate = () => {
   createForm.spider_args = [{ key: '', value: '' }]
   createForm.settings = [{ key: '', value: '' }]
   createForm.env = [{ key: '', value: '' }]
+  resetFormExtras()
+  revisionOptions.value = []
   createVisible.value = true
 }
 
@@ -393,6 +594,14 @@ const openEdit = (row) => {
     ? Math.max(1, Math.round(row.interval_seconds / 60))
     : 60
   createForm.run_at = row.run_at ? row.run_at.slice(0, 19) : null
+  createForm.timezone = row.timezone || 'Asia/Shanghai'
+  createForm.overlap_policy = row.overlap_policy || 'skip'
+  createForm.misfire_policy = row.misfire_policy || 'skip'
+  createForm.misfire_grace_seconds = row.misfire_grace_seconds ?? 3600
+  createForm.timeout_seconds = row.timeout_seconds ?? 3600
+  createForm.revision_policy = row.revision_policy || 'follow_current'
+  createForm.pinned_revision_id = row.pinned_revision_id ?? null
+  previewRuns.value = []
   const target = row.target || null
   if (target?.server_id != null) {
     createForm.target_kind = 'server'
@@ -418,11 +627,47 @@ const openEdit = (row) => {
   createForm.spider_args = resetRows(row.spider_args)
   createForm.settings = resetRows(row.settings)
   createForm.env = resetRows(row.env)
+  loadRevisions(row.project_id)
   createVisible.value = true
 }
 
 const onProjectChange = () => {
   createForm.spider_id = null
+  createForm.pinned_revision_id = null
+  loadRevisions(createForm.project_id)
+}
+
+const loadPreview = async () => {
+  const params = {
+    schedule_type: createForm.schedule_type,
+    timezone: createForm.timezone || 'Asia/Shanghai',
+    count: 5
+  }
+  if (createForm.schedule_type === 'cron') {
+    if (!createForm.cron_expr?.trim()) {
+      ElMessage.warning('请先填写 Cron 表达式')
+      return
+    }
+    params.cron_expr = createForm.cron_expr.trim()
+  } else if (createForm.schedule_type === 'interval') {
+    params.interval_seconds = Math.round(createForm.interval_minutes * 60)
+  } else {
+    if (!createForm.run_at) {
+      ElMessage.warning('请先选择运行时间')
+      return
+    }
+    params.run_at = createForm.run_at
+  }
+  previewLoading.value = true
+  try {
+    const resp = await previewSchedule(params)
+    previewRuns.value = Array.isArray(resp?.runs) ? resp.runs : []
+    if (!previewRuns.value.length) ElMessage.info('没有未来的触发时间')
+  } catch (error) {
+    notifyError(error, '预览失败')
+  } finally {
+    previewLoading.value = false
+  }
 }
 
 const submitCreate = async () => {
@@ -430,9 +675,19 @@ const submitCreate = async () => {
     ElMessage.warning('请选择爬虫')
     return
   }
+  if (createForm.revision_policy === 'pinned' && !createForm.pinned_revision_id) {
+    ElMessage.warning('请选择固定版本')
+    return
+  }
   const payload = {
     schedule_type: createForm.schedule_type,
-    timezone: 'Asia/Shanghai',
+    timezone: createForm.timezone || 'Asia/Shanghai',
+    overlap_policy: createForm.overlap_policy,
+    misfire_policy: createForm.misfire_policy,
+    misfire_grace_seconds: createForm.misfire_grace_seconds ?? 3600,
+    timeout_seconds: createForm.timeout_seconds ?? 3600,
+    revision_policy: createForm.revision_policy,
+    pinned_revision_id: createForm.revision_policy === 'pinned' ? createForm.pinned_revision_id : null,
     enabled: createForm.enabled
   }
   if (!editingId.value) {
@@ -505,18 +760,25 @@ const submitCreate = async () => {
 const loadSchedules = async () => {
   loading.value = true
   try {
-    const params = {}
+    const params = { limit: 200 }
     if (filters.enabled !== undefined && filters.enabled !== null) {
       params.enabled = filters.enabled
     }
     const teamId = useUserStore().currentTeamId
     if (teamId) params.team_id = teamId   // 按当前团队过滤
     schedules.value = await getSchedules(params)
+    if (currentPage.value > 1 && (currentPage.value - 1) * pageSize.value >= schedules.value.length) {
+      currentPage.value = 1
+    }
   } catch (error) {
     notifyError(error, '加载定时任务失败')
   } finally {
     loading.value = false
   }
+}
+
+const onPageChange = () => {
+  // 分页由 pagedSchedules 计算，无需重新请求
 }
 
 const toggle = async (row) => {
@@ -539,11 +801,49 @@ const toggle = async (row) => {
 
 const runNow = async (row) => {
   try {
-    await runScheduleNow(row.id)
-    ElMessage.success('已触发立即执行')
+    const resp = await runScheduleNow(row.id, { silent: true })
+    const runId = resp?.run_id || resp?.task_id
+    ElMessage.success(runId ? `已触发立即执行（运行 #${runId}）` : '已触发立即执行')
   } catch (error) {
-    notifyError(error, '触发失败')
+    // 明确展示后端拒绝原因（如重叠策略 / 并发守卫 409、目标不可用 400）
+    ElMessage.error(errorDetail(error, '立即执行失败'))
   }
+}
+
+const loadFires = async () => {
+  if (!firesSchedule.value) return
+  firesLoading.value = true
+  try {
+    const params = {
+      skip: (firesPage.value - 1) * firesPageSize.value,
+      limit: firesPageSize.value
+    }
+    if (firesOutcome.value) params.outcome = firesOutcome.value
+    const resp = await getScheduleFires(firesSchedule.value.id, params)
+    fires.value = Array.isArray(resp?.items) ? resp.items : []
+    firesTotal.value = resp?.total || 0
+  } catch (error) {
+    notifyError(error, '加载触发记录失败')
+    fires.value = []
+    firesTotal.value = 0
+  } finally {
+    firesLoading.value = false
+  }
+}
+
+const onFiresFilterChange = () => {
+  firesPage.value = 1
+  loadFires()
+}
+
+const showFires = (row) => {
+  firesSchedule.value = row
+  firesOutcome.value = ''
+  firesPage.value = 1
+  fires.value = []
+  firesTotal.value = 0
+  firesVisible.value = true
+  loadFires()
 }
 
 const remove = async (row) => {
@@ -583,6 +883,8 @@ const goSpider = (row) => {
 
 const typeText = (t) => ({ cron: 'Cron', interval: '间隔', once: '一次' }[t] || t)
 const typeTagType = (t) => ({ cron: 'primary', interval: 'success', once: 'warning' }[t] || 'info')
+const overlapText = (p) => ({ skip: '重叠跳过', queue: '排队一个', allow: '允许并行' }[p] || p || '重叠跳过')
+const misfireText = (p) => ({ skip: '错过跳过', run_once: '补跑一次' }[p] || p || '错过跳过')
 const statusText = (s) => ({
   success: '成功', failed: '失败', cancelled: '已取消', timeout: '超时', stopping: '停止中', lost: '失联',
   running: '运行中', pending: '待执行', skipped: '跳过'
@@ -672,6 +974,24 @@ onMounted(() => {
   color: var(--el-text-color-secondary);
   line-height: 1.6;
   margin-top: 4px;
+}
+.hint.inline {
+  margin: 0 0 0 8px;
+}
+.preview-list {
+  margin-top: 8px;
+  width: 100%;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+.preview-item {
+  line-height: 1.8;
+  font-family: var(--cp-mono-font, 'SF Mono', Menlo, Consolas, monospace);
+}
+.fires-toolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 .hint code {
   background: var(--cp-page-bg, #f5f7fa);

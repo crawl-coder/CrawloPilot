@@ -166,8 +166,10 @@ class Settings(BaseSettings):
     #   api          ：只提供 HTTP API；调度定义修改只写库，由 scheduler 进程同步
     #   scheduler    ：不提供 HTTP（python -m app.worker / scripts/run_scheduler.py），运行调度器与周期任务；单副本
     PROCESS_ROLE: str = "all"
-    # 调度进程从 DB 同步调度定义（按 updated_at 增量）与选主重试的周期
+    # 兼容保留：旧版调度定义增量同步 / 选主重试周期（心跳宽限也参考它）
     SCHEDULER_SYNC_INTERVAL_SECONDS: int = 15
+    # V3 P4 调度引擎周期（app/worker.py 周期任务调用 schedule_engine.tick / retry_tick）
+    SCHEDULER_TICK_INTERVAL_SECONDS: int = 5
     # 调度进程心跳文件（compose 健康检查 `python -m app.worker --healthcheck` 读取）；空 = 系统临时目录下的默认文件
     SCHEDULER_HEARTBEAT_FILE: str = ""
 

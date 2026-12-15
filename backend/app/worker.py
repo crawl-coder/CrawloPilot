@@ -12,8 +12,9 @@
 告警引擎是进程内事件订阅（不是周期任务），所有角色都注册：api 进程里 Agent 上报的终态、scheduler 进程里
 reaper 判定的 LOST 都要能触发告警（P3 改为消费 event_outbox 后再收敛到一个进程）。
 
-调度定义的传播：api 进程只写库；调度进程每 ``SCHEDULER_SYNC_INTERVAL_SECONDS`` 秒按 ``updated_at``
-增量同步（见 ``SchedulerService.sync_from_db``），并全量比对启用中的调度 ID 以感知删除 / 停用。
+调度引擎（V3 P4）：事实来源是数据库 ``schedule.next_fire_at``；调度进程每
+``SCHEDULER_TICK_INTERVAL_SECONDS`` 秒调用 ``SchedulerService.tick()``（触发 + 错过补偿 + 自动重试），
+不再有 APScheduler 内存 job 与定义增量同步。api 进程只写库。
 """
 from __future__ import annotations
 
@@ -167,21 +168,28 @@ def write_heartbeat_file(path: Optional[str], state: dict) -> None:
         logger.warning(f"写调度心跳文件失败 {path}: {e}")
 
 
-async def _scheduler_sync_loop(scheduler_service):
-    """选主 + 调度定义增量同步：每 SCHEDULER_SYNC_INTERVAL_SECONDS 秒一次。
+async def _schedule_engine_loop(scheduler_service):
+    """V3 P4 调度引擎循环：每 SCHEDULER_TICK_INTERVAL_SECONDS 秒一轮。
 
-    - 未持有选主锁：尝试获取（备实例在主实例退出后接管）；
-    - 持有锁：确认锁连接仍然有效（连接断开时 MySQL 自动释放锁，此时停止本地调度器重新竞选），
-      再从 DB 增量同步调度定义；
-    - 每轮写心跳文件（SCHEDULER_HEARTBEAT_FILE）。"""
-    interval = max(1, int(settings.SCHEDULER_SYNC_INTERVAL_SECONDS))
+    一轮 = schedule_engine.tick()（到期触发 / 重叠策略 / 错过补偿）+ retry_tick()（自动重试）。
+    并发安全由 SELECT ... FOR UPDATE SKIP LOCKED（MySQL）+ 条件 UPDATE（CAS）+ 运行槽位唯一键保证。
+    每轮写心跳文件（SCHEDULER_HEARTBEAT_FILE）。"""
+    interval = max(1, int(settings.SCHEDULER_TICK_INTERVAL_SECONDS))
     while True:
         try:
-            await asyncio.to_thread(scheduler_service.tick)
+            result = await asyncio.to_thread(scheduler_service.tick)
+            fires = result.get("created") or []
+            skipped = (result.get("skipped_overlap") or []) + (result.get("skipped_misfire") or [])
+            if fires or skipped or result.get("failed"):
+                logger.info(f"调度引擎: 触发 {len(fires)}，跳过 {len(skipped)}，失败 {len(result.get('failed') or [])}")
         except Exception as e:
-            logger.warning(f"调度定义同步失败: {e}")
+            logger.warning(f"调度引擎 tick 失败: {e}")
         write_heartbeat_file(settings.scheduler_heartbeat_path, scheduler_service.state())
         await asyncio.sleep(interval)
+
+
+# 旧名称兼容（外部脚本 / 测试可能引用；内部行为已改为 DB 驱动引擎）
+_scheduler_sync_loop = _schedule_engine_loop
 
 
 # ==================== 启停 ====================
@@ -236,13 +244,13 @@ def start_background_tasks() -> BackgroundTasks:
     bg.tasks.append(asyncio.create_task(_task_log_cleanup_loop()))
     bg.tasks.append(asyncio.create_task(_maintenance_loop()))
 
-    # 定时调度器（进程内 APScheduler + MySQL 选主锁）；定义变化由同步循环从 DB 增量拉取
+    # V3 P4 调度引擎（DB next_fire_at 驱动，无 APScheduler 内存 job）
     from app.services.scheduler_service import get_scheduler_service
     scheduler_service = get_scheduler_service()
     scheduler_service.start()
     bg.scheduler_service = scheduler_service
-    bg.tasks.append(asyncio.create_task(_scheduler_sync_loop(scheduler_service)))
-    logger.info("后台任务已启动：调度器、reaper、代码包回收、节点健康检查、日志清理、数据治理")
+    bg.tasks.append(asyncio.create_task(_schedule_engine_loop(scheduler_service)))
+    logger.info("后台任务已启动：调度引擎、reaper、代码包回收、节点健康检查、日志清理、数据治理")
     return bg
 
 
@@ -281,7 +289,9 @@ def check_heartbeat_file(path: Optional[str] = None, max_age: Optional[float] = 
     if not path:
         return False, "未配置 SCHEDULER_HEARTBEAT_FILE"
     if max_age is None:
-        max_age = max(30, 3 * int(settings.SCHEDULER_SYNC_INTERVAL_SECONDS))
+        base = max(int(settings.SCHEDULER_SYNC_INTERVAL_SECONDS),
+                   int(getattr(settings, "SCHEDULER_TICK_INTERVAL_SECONDS", 5) or 5))
+        max_age = max(30, 3 * base)
     try:
         state = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:

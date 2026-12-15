@@ -272,6 +272,7 @@ def sync_spiders_for_revision(db: Session, project: Project, rev: CodeRevision) 
                               Schedule.deleted_at.is_(None)).all()):
             sched.enabled = False
             sched.next_run_time = None
+            sched.next_fire_at = None
             stats["disabled_schedules"].append({
                 "id": sched.id, "name": sched.name, "spider_id": sp.id, "spider_name": sp.name,
                 "reason": f"爬虫 {sp.name} 在当前版本中已不存在（missing），已禁用调度",

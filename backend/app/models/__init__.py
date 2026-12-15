@@ -377,7 +377,10 @@ class ScheduleType(str, enum.Enum):
 
 class Schedule(Base):
     __tablename__ = "schedule"
-    
+    __table_args__ = (
+        Index("ix_schedule_next_fire_at", "next_fire_at"),
+    )
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128))  # 调度名称（可空，默认"爬虫名-周期"）
     project_id = Column(BigInteger, ForeignKey("project.id"), nullable=False)
@@ -397,8 +400,20 @@ class Schedule(Base):
     run_at = Column(DateTime)  # once 触发时间
     timezone = Column(String(64), default="Asia/Shanghai")
     priority = Column(Integer, default=5)
-    max_concurrency = Column(Integer, default=1)
+    max_concurrency = Column(Integer, default=1)  # 已废弃（保留列）；重叠由 overlap_policy 控制
     timeout_seconds = Column(Integer, default=3600)
+    # ---- V3 P4：调度引擎（计划 4.3 / 5.5） ----
+    overlap_policy = Column(String(16), nullable=False, default="skip", server_default="skip")  # skip|queue|allow
+    misfire_policy = Column(String(16), nullable=False, default="skip", server_default="skip")  # skip|run_once
+    misfire_grace_seconds = Column(Integer, nullable=False, default=3600, server_default="3600")
+    # 间隔调度的相位锚点（UTC naive）；回填自 created_at（北京时间转 UTC）
+    anchor_at = Column(DateTime, nullable=True)
+    # 下次触发时刻（UTC naive，唯一事实来源）；next_run_time 仅作为兼容列同步为北京时间 naive
+    next_fire_at = Column(DateTime, nullable=True)
+    revision_policy = Column(String(16), nullable=False, default="follow_current",
+                             server_default="follow_current")  # follow_current|pinned
+    pinned_revision_id = Column(BigInteger, ForeignKey("code_revision.id", name="fk_schedule_pinned_revision_id"),
+                                nullable=True)
     retry_strategy = Column(JSON)  # 旧字段：只读兼容（args / 旧 env / settings / spider_args）
     # V3 P3：调度级参数覆盖（四层合并的第三层）
     spider_args = Column(JSON, nullable=True)
@@ -606,7 +621,10 @@ class RunEvent(Base):
 
 
 class ScheduleFire(Base):
-    """调度触发记录（计划 4.3）。P1 只由现有调度器写入：created / skipped_overlap / failed。"""
+    """调度触发记录（计划 4.3 / 5.5）。
+
+    outcome：created / retry / skipped_overlap / skipped_misfire / skipped_retry / failed。
+    """
     __tablename__ = "schedule_fire"
     __table_args__ = (
         Index("ix_schedule_fire_schedule_created", "schedule_id", "created_at"),
@@ -614,8 +632,9 @@ class ScheduleFire(Base):
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     schedule_id = Column(BigInteger, nullable=False)
-    scheduled_for = Column(DateTime, nullable=True)
+    scheduled_for = Column(DateTime, nullable=True)  # 计划触发时刻（北京时间 naive，与既有列约定一致）
     outcome = Column(String(32), nullable=False)
+    attempt = Column(Integer, nullable=True)  # 第几次尝试（自动重试写入 attempt+1；run-now 为空）
     run_id = Column(BigInteger, nullable=True)
     message = Column(Text, nullable=True)
     created_at = Column(DateTime, default=cn_now)

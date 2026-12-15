@@ -4,23 +4,23 @@
 一爬虫可配置多条调度。POST /schedules 始终新增，修改走 PUT /schedules/{id}，
 启停走 enable/disable。列表页复用同一套接口。
 """
-from datetime import datetime, timedelta
-from app.core.time_utils import cn_now
+from datetime import datetime, timezone as dt_timezone
+from app.core.time_utils import cn_now, cn_to_utc_naive, utc_now
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
-from app.models import Node, Schedule, ScheduleType, Spider, TaskInstance, User
+from app.models import CodeRevision, Node, Schedule, ScheduleFire, ScheduleType, Spider, TaskInstance, User
 from app.core.access import get_schedule_for_user, get_spider_for_user, scope_schedules
-from app.core.audit import AuditContext, audit_action, diff_changes, get_audit
+from app.core.audit import AuditContext, audit_action, diff_changes, get_audit, no_audit
 from app.core.permissions import Perm
+from app.services import schedule_engine
 
 router = APIRouter(prefix="/schedules", tags=["定时任务"])
 
@@ -28,7 +28,7 @@ router = APIRouter(prefix="/schedules", tags=["定时任务"])
 # ==================== Schemas ====================
 
 class ScheduleCreate(BaseModel):
-    """创建/更新调度（对同一爬虫 upsert，V1 一对一）"""
+    """创建调度（一爬虫可多条，始终新增；修改走 PUT/PATCH）"""
     spider_id: int
     name: Optional[str] = None
     node_id: Optional[int] = None  # 旧执行器节点（target 为空时生效）
@@ -39,8 +39,14 @@ class ScheduleCreate(BaseModel):
     interval_seconds: Optional[int] = None
     run_at: Optional[datetime] = None
     timezone: str = "Asia/Shanghai"
-    max_concurrency: int = 1
     timeout_seconds: int = 3600
+    # V3 P4 调度引擎选项
+    overlap_policy: str = "skip"             # skip | queue | allow
+    misfire_policy: str = "skip"             # skip | run_once
+    misfire_grace_seconds: int = 3600
+    anchor_at: Optional[datetime] = None     # 间隔调度相位锚点（可空，默认 created_at）
+    revision_policy: str = "follow_current"  # follow_current | pinned（P4 只建列与校验）
+    pinned_revision_id: Optional[int] = None
     enabled: bool = True
     description: Optional[str] = None
     args: Optional[str] = None      # 命令行参数（触发时追加到启动命令）
@@ -58,8 +64,13 @@ class ScheduleUpdate(BaseModel):
     interval_seconds: Optional[int] = None
     run_at: Optional[datetime] = None
     timezone: Optional[str] = None
-    max_concurrency: Optional[int] = None
     timeout_seconds: Optional[int] = None
+    overlap_policy: Optional[str] = None
+    misfire_policy: Optional[str] = None
+    misfire_grace_seconds: Optional[int] = None
+    anchor_at: Optional[datetime] = None
+    revision_policy: Optional[str] = None
+    pinned_revision_id: Optional[int] = None
     enabled: Optional[bool] = None
     description: Optional[str] = None
     args: Optional[str] = None
@@ -82,8 +93,14 @@ class ScheduleOut(BaseModel):
     interval_seconds: Optional[int] = None
     run_at: Optional[datetime] = None
     timezone: str
-    max_concurrency: int
     timeout_seconds: int
+    overlap_policy: str = "skip"
+    misfire_policy: str = "skip"
+    misfire_grace_seconds: int = 3600
+    anchor_at: Optional[datetime] = None
+    next_fire_at: Optional[datetime] = None
+    revision_policy: str = "follow_current"
+    pinned_revision_id: Optional[int] = None
     enabled: bool
     next_run_time: Optional[datetime] = None
     last_run_at: Optional[datetime] = None
@@ -102,16 +119,38 @@ class ScheduleOut(BaseModel):
         from_attributes = True
 
 
+class PreviewRequest(BaseModel):
+    count: int = 5
+
+
 # ==================== 工具函数 ====================
 
 def _to_cn_naive(dt: datetime, tz: str) -> datetime:
-    """输入时间按调度时区解释，转北京时间（Asia/Shanghai）naive 存储
-
-    数据库时间统一中国时区，调度 run_at/next_run_time 不再存 UTC。
-    """
+    """输入时间按调度时区解释，转北京时间（Asia/Shanghai）naive 存储"""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=ZoneInfo(tz))
     return dt.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+
+
+def _to_utc_naive(dt: Optional[datetime], tz: str) -> Optional[datetime]:
+    """输入时间 → UTC naive（next_fire_at / anchor_at 约定）。
+
+    带时区的时间按绝对时刻转 UTC；naive 时间按调度时区解释（与 run_at 输入一致）。
+    """
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo(tz))
+    return dt.astimezone(dt_timezone.utc).replace(tzinfo=None)
+
+
+def _aware_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """把库里的 UTC naive 时间标成带时区的 UTC（接口输出，前端按绝对时刻展示）"""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=dt_timezone.utc)
+    return dt.astimezone(dt_timezone.utc)
 
 
 def _next_schedule_seq(db, spider_id: int) -> int:
@@ -151,6 +190,52 @@ def _validate_payload(schedule_type: str, cron_expr, interval_seconds, run_at, t
         raise HTTPException(status_code=400, detail=f"不支持的调度类型: {schedule_type}")
 
 
+def _validate_policies(overlap_policy, misfire_policy, misfire_grace_seconds):
+    """校验 P4 策略字段，非法抛 HTTPException(400)"""
+    if overlap_policy is not None and overlap_policy not in schedule_engine.OVERLAP_POLICIES:
+        raise HTTPException(status_code=400,
+                            detail=f"overlap_policy 只能是 {' / '.join(schedule_engine.OVERLAP_POLICIES)}")
+    if misfire_policy is not None and misfire_policy not in schedule_engine.MISFIRE_POLICIES:
+        raise HTTPException(status_code=400,
+                            detail=f"misfire_policy 只能是 {' / '.join(schedule_engine.MISFIRE_POLICIES)}")
+    if misfire_grace_seconds is not None:
+        try:
+            grace = int(misfire_grace_seconds)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="misfire_grace_seconds 必须是整数")
+        if grace < 0 or grace > 30 * 86400:
+            raise HTTPException(status_code=400, detail="misfire_grace_seconds 超出范围（0..2592000）")
+
+
+def _validate_revision_policy(db, project_id, revision_policy, pinned_revision_id,
+                              spider_id=None):
+    """校验 revision_policy / pinned_revision_id（P4 只建列与校验；运行仍用当前版本）"""
+    policy = revision_policy or "follow_current"
+    if policy not in schedule_engine.REVISION_POLICIES:
+        raise HTTPException(status_code=400,
+                            detail=f"revision_policy 只能是 {' / '.join(schedule_engine.REVISION_POLICIES)}")
+    if policy == "pinned":
+        if pinned_revision_id in (None, "", 0, "0"):
+            raise HTTPException(status_code=400, detail="revision_policy=pinned 时必须指定 pinned_revision_id")
+        try:
+            pinned_id = int(pinned_revision_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="pinned_revision_id 必须是整数")
+        rev = db.query(CodeRevision).get(pinned_id)
+        if rev is None:
+            raise HTTPException(status_code=400, detail="pinned_revision_id 对应的代码版本不存在")
+        if rev.project_id is not None and int(rev.project_id) != int(project_id):
+            raise HTTPException(status_code=400, detail="代码版本不属于该项目")
+        if rev.spider_id is not None and spider_id is not None and int(rev.spider_id) != int(spider_id):
+            raise HTTPException(status_code=400, detail="代码版本不属于该爬虫")
+        if rev.status != "ready":
+            raise HTTPException(status_code=400, detail=f"代码版本状态为 {rev.status}，不可用")
+        return "pinned", pinned_id
+    if pinned_revision_id not in (None, "", 0, "0"):
+        raise HTTPException(status_code=400, detail="revision_policy=follow_current 时不能指定 pinned_revision_id")
+    return "follow_current", None
+
+
 def _apply_payload(sched: Schedule, payload: dict):
     """把 payload 应用到 Schedule 行（含类型切换时清理无关字段）"""
     if "name" in payload and payload["name"] is not None:
@@ -160,14 +245,25 @@ def _apply_payload(sched: Schedule, payload: dict):
         sched.node_id = payload["node_id"] or None
     if "timezone" in payload and payload["timezone"]:
         sched.timezone = payload["timezone"]
-    if "max_concurrency" in payload and payload["max_concurrency"] is not None:
-        sched.max_concurrency = payload["max_concurrency"]
     if "timeout_seconds" in payload and payload["timeout_seconds"] is not None:
         sched.timeout_seconds = payload["timeout_seconds"]
     if "description" in payload:
         sched.description = payload["description"]
     if "enabled" in payload:
         sched.enabled = payload["enabled"]
+    if "overlap_policy" in payload and payload["overlap_policy"] is not None:
+        sched.overlap_policy = payload["overlap_policy"]
+    if "misfire_policy" in payload and payload["misfire_policy"] is not None:
+        sched.misfire_policy = payload["misfire_policy"]
+    if "misfire_grace_seconds" in payload and payload["misfire_grace_seconds"] is not None:
+        sched.misfire_grace_seconds = int(payload["misfire_grace_seconds"])
+    if "revision_policy" in payload and payload["revision_policy"] is not None:
+        sched.revision_policy = payload["revision_policy"]
+    if "pinned_revision_id" in payload:
+        sched.pinned_revision_id = payload["pinned_revision_id"] or None
+    if "anchor_at" in payload:
+        tz = sched.timezone or "Asia/Shanghai"
+        sched.anchor_at = _to_utc_naive(payload["anchor_at"], tz)
 
     new_type = payload.get("schedule_type")
     if new_type and new_type != sched.schedule_type.value:
@@ -203,8 +299,15 @@ def _serialize(sched: Schedule) -> ScheduleOut:
         interval_seconds=sched.interval_seconds,
         run_at=sched.run_at,
         timezone=sched.timezone or "Asia/Shanghai",
-        max_concurrency=sched.max_concurrency or 1,
-        timeout_seconds=sched.timeout_seconds or 3600,
+        timeout_seconds=sched.timeout_seconds if sched.timeout_seconds is not None else 3600,
+        overlap_policy=sched.overlap_policy or "skip",
+        misfire_policy=sched.misfire_policy or "skip",
+        misfire_grace_seconds=(sched.misfire_grace_seconds
+                               if sched.misfire_grace_seconds is not None else 3600),
+        anchor_at=_aware_utc(sched.anchor_at),
+        next_fire_at=_aware_utc(sched.next_fire_at),
+        revision_policy=sched.revision_policy or "follow_current",
+        pinned_revision_id=sched.pinned_revision_id,
         enabled=sched.enabled,
         next_run_time=sched.next_run_time,
         last_run_at=sched.last_run_at,
@@ -329,6 +432,24 @@ async def list_schedules(
     ]
 
 
+def _preview_next_fires(sched_like: Schedule, count: int, now_utc: Optional[datetime] = None) -> list:
+    """按新引擎计算未来 N 次触发时间（返回调度时区 aware datetime）"""
+    try:
+        limit = min(max(int(count or 5), 1), 50)
+    except (TypeError, ValueError):
+        limit = 5
+    cur = schedule_engine._as_utc_naive(now_utc) or utc_now()
+    tz = schedule_engine.schedule_timezone(sched_like)
+    runs = []
+    for _ in range(limit):
+        nxt = schedule_engine.compute_next_fire(sched_like, cur)
+        if nxt is None:
+            break
+        runs.append(nxt.replace(tzinfo=dt_timezone.utc).astimezone(tz))
+        cur = nxt
+    return runs
+
+
 @router.get("/preview")
 async def preview_schedule(
     schedule_type: str,
@@ -336,35 +457,24 @@ async def preview_schedule(
     interval_seconds: Optional[int] = None,
     run_at: Optional[datetime] = None,
     timezone: str = "Asia/Shanghai",
+    anchor_at: Optional[datetime] = None,
     count: int = 5,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """预览下次 N 次运行时间"""
+    """预览下次 N 次运行时间（按新调度引擎的时区 / 锚点规则计算）"""
     _validate_payload(schedule_type, cron_expr, interval_seconds, run_at, timezone)
-    tz = ZoneInfo(timezone)
-    try:
-        if schedule_type == "cron":
-            trigger = CronTrigger.from_crontab(cron_expr, timezone=tz)
-        elif schedule_type == "interval":
-            trigger = IntervalTrigger(seconds=interval_seconds)
-        else:
-            trigger = None
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"触发规则无效: {e}")
-
-    if schedule_type == "once":
-        return {"runs": [run_at], "timezone": timezone}
-
-    now = datetime.now(tz)
-    runs = []
-    for _ in range(min(max(count, 1), 20)):
-        next_time = trigger.get_next_fire_time(None, now)
-        if next_time is None:
-            break
-        runs.append(next_time)
-        now = next_time + timedelta(seconds=1)
-    return {"runs": runs, "timezone": timezone}
+    now_cn = cn_now()
+    dummy = Schedule(
+        schedule_type=ScheduleType(schedule_type),
+        cron_expr=cron_expr if schedule_type == "cron" else None,
+        interval_seconds=interval_seconds if schedule_type == "interval" else None,
+        run_at=_to_cn_naive(run_at, timezone) if schedule_type == "once" and run_at else None,
+        timezone=timezone,
+        anchor_at=_to_utc_naive(anchor_at, timezone) if anchor_at is not None else None,
+        created_at=now_cn,
+    )
+    return {"runs": _preview_next_fires(dummy, count), "timezone": timezone}
 
 
 @router.post("", response_model=ScheduleOut, status_code=201)
@@ -390,7 +500,13 @@ async def create_schedule(
         data.schedule_type, data.cron_expr, data.interval_seconds, data.run_at, data.timezone,
         require_future_once=data.enabled,
     )
+    _validate_policies(data.overlap_policy, data.misfire_policy, data.misfire_grace_seconds)
+    revision_policy, pinned_revision_id = _validate_revision_policy(
+        db, spider.project_id, data.revision_policy, data.pinned_revision_id, spider_id=spider.id)
 
+    created_at = cn_now()
+    anchor_at = (_to_utc_naive(data.anchor_at, data.timezone) if data.anchor_at is not None
+                 else cn_to_utc_naive(created_at))
     sched = Schedule(
         name=data.name or f"{spider.name}-调度-{_next_schedule_seq(db, spider.id)}",
         project_id=spider.project_id,
@@ -405,11 +521,17 @@ async def create_schedule(
         interval_seconds=data.interval_seconds if data.schedule_type == "interval" else None,
         run_at=_to_cn_naive(data.run_at, data.timezone) if data.schedule_type == "once" and data.run_at else None,
         timezone=data.timezone,
-        max_concurrency=data.max_concurrency,
         timeout_seconds=data.timeout_seconds,
+        overlap_policy=data.overlap_policy,
+        misfire_policy=data.misfire_policy,
+        misfire_grace_seconds=data.misfire_grace_seconds,
+        anchor_at=anchor_at,
+        revision_policy=revision_policy,
+        pinned_revision_id=pinned_revision_id,
         enabled=data.enabled,
         description=data.description,
         created_by=current_user.id,
+        created_at=created_at,
         retry_strategy=legacy,
         spider_args=sched_spider_args,
         settings=sched_settings,
@@ -421,8 +543,29 @@ async def create_schedule(
               changes={k: {"from": None, "to": v} for k, v in data.dict().items() if v is not None})
     db.commit()
     from app.services.scheduler_service import get_scheduler_service
-    get_scheduler_service().sync_schedule(sched.id)
+    get_scheduler_service().sync_schedule(sched.id, recompute=True)
     return _reload_schedule(sched.id)
+
+
+@router.post("/{schedule_id}/preview")
+@no_audit("只读预览，不修改调度")
+async def preview_schedule_by_id(
+    schedule_id: int,
+    body: Optional[PreviewRequest] = None,
+    count: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按新引擎预览该调度未来 N 次触发时间"""
+    get_schedule_for_user(db, current_user, schedule_id)
+    sched = _get_schedule_or_404(db, schedule_id)
+    n = count if count is not None else (body.count if body is not None else 5)
+    return {
+        "schedule_id": sched.id,
+        "timezone": sched.timezone or schedule_engine.DEFAULT_TZ,
+        "runs": _preview_next_fires(sched, n),
+        "next_fire_at": _aware_utc(sched.next_fire_at),
+    }
 
 
 @router.get("/{schedule_id}", response_model=ScheduleOut)
@@ -458,6 +601,20 @@ async def update_schedule(
     for k in extra_keys:
         if k in payload:
             changes[k] = {"from": old_params[k], "to": payload[k]}
+    # V3 P4：策略 / 版本策略校验（在应用前计算最终值）
+    if any(k in payload for k in ("overlap_policy", "misfire_policy", "misfire_grace_seconds")):
+        _validate_policies(
+            payload.get("overlap_policy", sched.overlap_policy),
+            payload.get("misfire_policy", sched.misfire_policy),
+            payload.get("misfire_grace_seconds", sched.misfire_grace_seconds),
+        )
+    eff_policy = payload.get("revision_policy") or sched.revision_policy or "follow_current"
+    eff_pinned = (payload["pinned_revision_id"] if "pinned_revision_id" in payload
+                  else sched.pinned_revision_id)
+    eff_policy, eff_pinned = _validate_revision_policy(
+        db, sched.project_id, eff_policy, eff_pinned, spider_id=sched.spider_id)
+    payload["revision_policy"] = eff_policy
+    payload["pinned_revision_id"] = eff_pinned
     if "target" in payload:
         changes["target"] = {"from": sched.target, "to": payload["target"]}
         team_id = sched.project.team_id if sched.project else sched.team_id
@@ -511,8 +668,11 @@ async def update_schedule(
         raise HTTPException(status_code=400, detail="once 类型的运行时间必须是将来的时间")
     audit.log(resource=sched, changes=changes)
     db.commit()
+    trigger_fields = ("schedule_type", "cron_expr", "interval_seconds", "run_at", "timezone",
+                      "anchor_at", "enabled")
+    recompute = any(k in payload for k in trigger_fields)
     from app.services.scheduler_service import get_scheduler_service
-    get_scheduler_service().sync_schedule(sched.id)
+    get_scheduler_service().sync_schedule(sched.id, recompute=recompute)
     return _reload_schedule(sched.id)
 
 
@@ -529,12 +689,12 @@ async def delete_schedule(
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除")
-    from app.services.scheduler_service import get_scheduler_service
-    get_scheduler_service().remove_schedule(sched.id)
     # B3：软删除（设置 deleted_at），不再置空 task_instance.schedule_id
     # 任务历史完整保留调度关联，调度 history 接口仍可查询
     sched.deleted_at = cn_now()
     sched.enabled = False
+    sched.next_fire_at = None
+    sched.next_run_time = None
     audit.log(resource=sched)
     db.commit()
     return {"message": "调度已删除"}
@@ -556,7 +716,7 @@ async def enable_schedule(
     sched.enabled = True
     db.commit()
     from app.services.scheduler_service import get_scheduler_service
-    get_scheduler_service().sync_schedule(sched.id)
+    get_scheduler_service().sync_schedule(sched.id, recompute=True)
     return _reload_schedule(sched.id)
 
 
@@ -568,17 +728,16 @@ async def disable_schedule(
     current_user: User = Depends(get_current_user),
     audit: AuditContext = Depends(get_audit),
 ):
-    """停用：保留行、置 enabled=false、移除 job（不删配置）"""
+    """停用：保留行、置 enabled=false、清空 next_fire_at（不删配置）"""
     get_schedule_for_user(db, current_user, schedule_id, Perm.SCHEDULE_WRITE)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可启停")
     audit.log(resource=sched, changes={"enabled": {"from": bool(sched.enabled), "to": False}})
     sched.enabled = False
+    sched.next_fire_at = None
     sched.next_run_time = None
     db.commit()
-    from app.services.scheduler_service import get_scheduler_service
-    get_scheduler_service().remove_schedule(sched.id)
     db.refresh(sched)
     return _serialize(sched)
 
@@ -591,7 +750,7 @@ async def run_schedule_now(
     current_user: User = Depends(get_current_user),
     audit: AuditContext = Depends(get_audit),
 ):
-    """立即执行一次（不改变周期；schedule:write）"""
+    """立即执行一次（不改变周期 / 不经过 next_fire_at；schedule:write）"""
     get_schedule_for_user(db, current_user, schedule_id, Perm.SCHEDULE_WRITE)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
@@ -599,15 +758,55 @@ async def run_schedule_now(
     from app.services.scheduler_service import get_scheduler_service
     result = get_scheduler_service().run_now(sched.id) or {}
     if not result.get("ok"):
-        # 被并发守卫拦截返回 409，其余创建失败返回 400；不再谎报成功
+        # 被重叠策略 / 并发守卫拦截返回 409，其余创建失败返回 400
         raise HTTPException(
             status_code=409 if result.get("blocked") else 400,
             detail=f"立即执行失败：{result.get('reason') or '未知原因'}",
         )
-    audit.log(resource=sched, detail=f"task_id={result.get('task_id')}")
+    run_id = result.get("run_id") or result.get("task_id")
+    audit.log(resource=sched, detail=f"task_id={run_id}")
     db.commit()
     return {"message": "已触发立即执行", "schedule_id": sched.id,
-            "task_id": result.get("task_id"), "mode": result.get("mode")}
+            "task_id": result.get("task_id"), "run_id": run_id, "mode": result.get("mode")}
+
+
+@router.get("/{schedule_id}/fires")
+async def schedule_fires(
+    schedule_id: int,
+    outcome: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 20,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """该调度的触发记录（分页）：运行、跳过、失败及原因"""
+    from app.core.pagination import clamp_pagination
+    skip, limit = clamp_pagination(skip, limit, default_limit=20)
+    get_schedule_for_user(db, current_user, schedule_id)
+    _get_schedule_or_404(db, schedule_id)
+    q = db.query(ScheduleFire).filter(ScheduleFire.schedule_id == schedule_id)
+    if outcome:
+        q = q.filter(ScheduleFire.outcome == outcome)
+    total = q.count()
+    fires = (q.order_by(ScheduleFire.created_at.desc(), ScheduleFire.id.desc())
+             .offset(skip).limit(limit).all())
+    return {
+        "total": total,
+        "skip": skip,
+        "limit": limit,
+        "items": [
+            {
+                "id": f.id,
+                "created_at": f.created_at,
+                "scheduled_for": f.scheduled_for,
+                "outcome": f.outcome,
+                "attempt": f.attempt,
+                "run_id": f.run_id,
+                "message": f.message,
+            }
+            for f in fires
+        ],
+    }
 
 
 @router.get("/{schedule_id}/history")
