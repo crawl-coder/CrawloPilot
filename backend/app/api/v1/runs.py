@@ -23,7 +23,7 @@ from app.core.dependencies import get_current_user
 from app.core.permissions import Perm
 from app.core.time_utils import cn_now
 from app.models import (
-    CodeRevision, Node, Project, RunWorker, Schedule, Server, Spider, TaskInstance, TaskStatus,
+    ClusterConnection, CodeRevision, Node, Project, RunWorker, Schedule, Server, Spider, TaskInstance, TaskStatus,
 )
 
 router = APIRouter(prefix="/runs", tags=["运行"])
@@ -44,6 +44,13 @@ class RunCreateIn(BaseModel):
     resources: Optional[Dict[str, Any]] = Field(None, description='{"memory": "512m", "cpus": 1.0}')
     use_latest_code: bool = True
     revision_id: Optional[int] = None
+    # V3 P4 分布式运行
+    mode: str = Field("standalone", description="standalone | distributed")
+    worker_count: Optional[int] = Field(None, ge=1, le=64)
+    cluster_connection_id: Optional[int] = None
+    project_name: Optional[str] = Field(None, max_length=64, description="Crawlo PROJECT_NAME；空 = 从项目 / 爬虫生成")
+    resume_from_run_id: Optional[int] = None
+    checkpoint_dir: Optional[str] = Field(None, max_length=512)
 
 
 def _value(v):
@@ -80,6 +87,11 @@ def _row(run: TaskInstance, spider_name, project_name, schedule_name, server_nam
         "node_name": node_name,
         "target": run.target,
         "deploy_mode": _value(run.deploy_mode),
+        "distribution_mode": run.distribution_mode or "standalone",
+        "worker_count": run.worker_count or 1,
+        "cluster_connection_id": run.cluster_connection_id,
+        "crawlo_project_name": run.project_name,
+        "degraded": bool(isinstance(run.stats, dict) and run.stats.get("degraded")),
         "status": _value(run.status),
         "desired_state": run.desired_state,
         "trigger": run.trigger,
@@ -174,6 +186,9 @@ async def create_run(
             timeout_seconds=body.timeout_seconds, resources=body.resources,
             use_latest_code=body.use_latest_code, revision_id=body.revision_id,
             actor=current_user, trigger=trigger, background_tasks=background_tasks, allow_local=False,
+            mode=body.mode, worker_count=body.worker_count, cluster_connection_id=body.cluster_connection_id,
+            project_name=body.project_name, resume_from_run_id=body.resume_from_run_id,
+            checkpoint_dir=body.checkpoint_dir,
         )
     except RunCreateError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e))
@@ -183,7 +198,8 @@ async def create_run(
         raise HTTPException(status_code=400, detail=str(e))
     run_id = result["task_id"]
     audit.log(resource_type="task", resource_id=run_id, resource_name=spider.name,
-              detail=f"spider_id={spider.id}, target={result.get('target') or {'node_id': body.node_id}}")
+              detail=f"spider_id={spider.id}, target={result.get('target') or {'node_id': body.node_id}}, "
+                     f"mode={body.mode}, workers={body.worker_count or 1}")
     db.commit()
     data = _detail(db, run_id)
     data["message"] = result.get("message")
@@ -250,7 +266,33 @@ def _detail(db: Session, run_id: int) -> dict:
     rev = db.get(CodeRevision, run.revision_id) if run.revision_id else None
     server = db.get(Server, run.server_id) if run.server_id else None
     workers = db.query(RunWorker).filter(RunWorker.run_id == run.id).order_by(RunWorker.id).all()
+    worker_server_names = {}
+    worker_server_ids = {w.server_id for w in workers if w.server_id}
+    if worker_server_ids:
+        worker_server_names = {
+            sid: name for sid, name in db.query(Server.id, Server.name).filter(Server.id.in_(worker_server_ids)).all()
+        }
+    cluster_conn = None
+    if run.cluster_connection_id:
+        from app.core.crypto import decrypt_text
+        from app.services.cluster_service import parse_redis_endpoint
+        conn = db.get(ClusterConnection, run.cluster_connection_id)
+        if conn is not None:
+            ep = parse_redis_endpoint(decrypt_text(conn.redis_url_enc))
+            cluster_conn = {
+                "id": conn.id, "name": conn.name, "team_id": conn.team_id, "is_active": bool(conn.is_active),
+                "host": ep["host"], "port": ep["port"],
+            }
     data.update({
+        "distribution_mode": run.distribution_mode or "standalone",
+        "worker_count": run.worker_count or 1,
+        "cluster_connection_id": run.cluster_connection_id,
+        "cluster_connection": cluster_conn,
+        "crawlo_project_name": run.project_name,
+        "redis_namespace": run.redis_namespace,
+        "resume_from_run_id": run.resume_from_run_id,
+        "checkpoint_dir": run.checkpoint_dir,
+        "degraded": bool(isinstance(run.stats, dict) and run.stats.get("degraded")),
         "stats": run.stats,
         "settings": run.settings,
         "spider_args": run.spider_args,
@@ -268,9 +310,11 @@ def _detail(db: Session, run_id: int) -> dict:
                     "admin_state": server.admin_state, "agent_state": server.agent_state,
                     "agent_version": server.agent_version}
                    if server else ({"id": None, "name": run.server_name} if run.server_name else None)),
-        "workers": [{"worker_id": w.worker_id, "server_id": w.server_id, "status": w.status,
+        "workers": [{"worker_id": w.worker_id, "server_id": w.server_id,
+                     "server_name": worker_server_names.get(w.server_id) if w.server_id else None,
+                     "status": w.status, "claimed_at": _iso(w.claimed_at),
                      "exit_code": w.exit_code, "last_heartbeat_at": _iso(w.last_heartbeat_at),
-                     "log_bytes": w.log_bytes} for w in workers],
+                     "log_path": w.log_path, "log_bytes": w.log_bytes} for w in workers],
     })
     # V3 P2：结构化指标视图（Crawlo 1.8 统计记录 / 旧执行器解析）、与上次成功运行的对比、时间线
     from app.services.run_metrics import build_metrics, compare_with_previous, timeline

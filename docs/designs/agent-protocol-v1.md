@@ -295,6 +295,9 @@
 - 未 hello：409 `hello_required`。版本不达标：426。
 - 重试：网络错误、超时直接再调；若上次其实已经领到（响应丢失），这次会以 `redelivered: true` 返回同一个运行（6.3）。
 - 客户端断开时服务端停止等待（不会在断开后继续领取）。
+- V3 P4 分布式：一次分布式运行（`mode=distributed`）有 N 个 `run_worker`，每次 claim 只领取其中一个；
+  响应里的 run spec 带 `worker_id`（`w0`..`w{N-1}`）与 `worker_index`（见 16 节）。`holding` 的每一项可带可选
+  `worker_id`（缺省 `w0`）。
 
 ### 5.5 `GET /artifacts/{sha256}`
 
@@ -311,8 +314,11 @@
 请求：
 
 ```json
-{"attempt": 1, "events": [{"seq": 1, "type": "accepted", "at": "2026-12-15T09:00:01+08:00", "data": {}}]}
+{"attempt": 1, "worker_id": "w0", "events": [{"seq": 1, "type": "accepted", "at": "2026-12-15T09:00:01+08:00", "data": {}}]}
 ```
+
+`worker_id` 为 V3 P4 可选增量字段（缺省 `w0`）：分布式运行按 `(run_id, attempt, worker_id, seq)` 去重，
+各 worker 的 `seq` 各自从 1 开始；单机请求可省略。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -338,9 +344,10 @@
 **Agent 必须按 `seq` 顺序串行发送**（同一运行同一时间只有一个 events 请求在途），失败原样重发。
 409 `lease_lost`：运行不属于本服务器、`attempt` 不符、已终态（且该事件不是重复）、或未被领取。附 `run_status`。
 
-### 5.7 `PUT /runs/{run_id}/logs?attempt=<int>&offset=<int>`
+### 5.7 `PUT /runs/{run_id}/logs?attempt=<int>&offset=<int>[&worker_id=<str>]`
 
 请求体：原始字节（`application/octet-stream`），≤ `AGENT_LOG_CHUNK_MAX_BYTES`。`offset` 是这块数据第一个字节在该运行日志流里的位置。
+分布式运行用可选查询参数 `worker_id` 指定 worker（缺省 `w0`），日志分别落在 `run_worker` 对应文件。
 
 响应：`{"next_offset": 1234, "truncated": false}`。规则见 8.4。
 
@@ -439,7 +446,10 @@ UPDATE task_instance
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `run_id`, `attempt` | int | 之后所有按运行的请求都带这一对；`attempt` 是该运行的尝试序号（P1 的重试会新建运行并 +1） |
-| `mode` | string | P2 只有 `standalone`；分布式见"待定" |
+| `mode` | string | `standalone` 或 `distributed`（V3 P4） |
+| `worker_id` | string | 可选（V3 P4 增量，缺省 `w0`）：分布式 worker 标识 `w0..w{N-1}` |
+| `worker_index` | int | 可选（V3 P4 增量，缺省 0）：worker 序号 |
+| `cluster` | object | 仅 `mode=distributed`：`{"project_name", "spider", "redis_url"}`，供 Agent 执行 `crawlo cluster` 控制命令 |
 | `desired_state` | string | 领取时的期望状态，通常 `run`；之后的变化走指令 |
 | `command` | object | 结构化命令（7.2），**不下发 shell 字符串** |
 | `cwd_rel` | string | 进程工作目录，相对于代码包解出的 `code/` 目录；`""` 表示 `code/` 本身。不允许 `..`（Agent 校验） |
@@ -462,6 +472,7 @@ UPDATE task_instance
 
 ```text
 argv = [<python>, "-m", "crawlo.cli", "run", <spider>]
+       + ["--mode", <mode>]                        若 command.mode 存在（分布式 = distributed）
        + ["--fresh"]                               若 fresh 为 true
        + ["-s", "K=V"] 对 settings 按 K 升序逐个    V 中的 "${RUN_DIR}" 替换为运行目录绝对路径
        + ["-a", "k=v"] 对 spider_args 按 k 升序逐个
@@ -479,6 +490,12 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 - `settings`、`spider_args` 的值都已是字符串（布尔为 `True`/`False`，None 为 `None`，对象为紧凑 JSON）。
 - 平台强制项：`STATS_RECORD_DIR=${RUN_DIR}/stats`（Crawlo 结束时把统计记录写成 JSON，8.2 读取）、`CRON_ENABLED=False`；与用户 settings 同名时平台覆盖。**不加** `STATS_BACKEND`。
 - `fresh`：除断点恢复（`trigger=resume`）外都为 true，避免残留断点被静默续上（计划 5.7）。
+  分布式运行的**每个 worker 都带 `--fresh`**（Crawlo 的 `--fresh` 只清除该 worker 工作目录下本地的检查点文件，
+  去重指纹与队列在共享 Redis，各 worker 同时带无副作用；`trigger=resume` 时所有 worker 都不带）。
+- 分布式运行的 `command` 额外有可选字段 `"mode": "distributed"`；`settings` 中包含平台注入的
+  `PROJECT_NAME`、`REDIS_URL`（领取时按运行的集群连接解密解析，只出现在发往 Agent 的 spec 中，不落库明文）、
+  `CRON_ENABLED=False`；`DISTRIBUTED_SERIALIZATION_COMPAT` 配置非空时还会带
+  `QUEUE_SERIALIZATION_COMPAT=<值>`。
 - 参考实现：`backend/app/services/crawlo_command.py` 的 `build_command_spec()` / `argv_from_command()`，契约测试固定了顺序。
 
 ### 7.3 环境变量
@@ -523,6 +540,8 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 
 状态转换一律经 `run_state.transition` / `finish_run`（条件 UPDATE，终态不可覆盖，写 `event_outbox`）。
 每运行的 `seq` 从 1 开始；`accepted` 必须是第一条。
+分布式运行按 `(run_id, attempt, worker_id)` 分别维护事件流与 `seq`；worker 的 `finished` 只结束该 worker，
+`run` 的状态由服务端按全部 worker 的终态聚合（见 16 节）。
 
 ### 8.2 finished 的 data
 
@@ -590,9 +609,12 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 | `stop` | 运行处于 STOPPING（用户停止） | 对进程组发 SIGTERM（Crawlo 以 `shutdown` 关闭，按配置保存检查点）；`grace_s` 后仍未退出则 SIGKILL；退出后发 `finished`（`stopped=true`）。`checkpoint=true`（"停止并保留断点"，P2 尚无入口）时同样 SIGTERM |
 | `kill` | STOPPING 已超过 `grace_s + heartbeat_interval_s` 仍未结束 | 立即 SIGKILL 进程组（cgroup 可用时整组清理）；发 `finished`（`stopped=true`） |
 | `pause` | RUNNING 且 `desired_state=pause` | 分布式：`crawlo cluster pause`；单机：见"待定"。成功后发 `paused` 事件 |
-| `resume` | PAUSED 且 `desired_state=run` | 分布式：`crawlo cluster resume`；成功后发 `resumed` 事件 |
+| `resume` | PAUSED 且 `desired_state=run` | 分布式：`crawlo cluster resume`；单机：见"待定"。成功后发 `resumed` 事件 |
+| `cluster` | 分布式运行（V3 P4 增量）：由 `desired_state` 推导 | `action`: `pause`（RUNNING 且 desired_state=pause）\| `resume`（PAUSED 且 desired_state=run）\| `shutdown`（STOPPING）；可选 `state`。Agent 执行 `crawlo cluster <action> <project> <spider> --redis-url <spec.cluster.redis_url>`，`shutdown` 后同时对本地进程组发 SIGTERM；成功后发 `paused` / `resumed` / `finished(stopped=true)` 事件 |
 
-- `id` 格式 `<type>:<run_id>:<attempt>:<desired_state 变更时间戳>`，Agent 当作不透明字符串。
+- `id` 格式 `<type>:<run_id>:<attempt>:<desired_state 变更时间戳>`；分布式命令带 `worker_id` 字段，
+  `id` 末尾追加 `:<worker_id>`，cluster 类指令前缀为 `cluster_<action>`（如 `cluster_pause:123:1:1765760400:w0`）。
+  Agent 当作不透明字符串；单机旧格式不变。
 - **确认的含义是"已收到并开始执行"**，不等于执行完成；执行结果通过事件体现。Agent 收到同一 `id` 多次必须幂等。
 - 确认之后 `kill` 升级仍可能下发（不同 `id`）。
 - `cancel` 不在 commands 里：排队 / 准备中的运行被取消时控制面直接写 CANCELLED，Agent 通过 `kill_runs`（`action: cancel`）得知。
@@ -612,6 +634,8 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | `attempt_mismatch` | `attempt` 不是当前值 |
 | `not_claimed` | 运行处于排队中（未被任何服务器领取） |
 | 终态名（`success` / `failed` / `timeout` / `cancelled` / `lost`） | 控制面已判终态（用户取消、失联判 LOST、STOPPING 宽限期收敛等） |
+
+分布式运行的 kill_runs 额外带可选 `worker_id` 字段（Agent 按 `(run_id, attempt, worker_id)` 定位运行目录）。
 
 - `action=cancel`：Agent 上报的状态是 `preparing` —— 中止准备，不启动进程，删除运行目录，不再发事件。
 - `action=kill`：SIGKILL 进程组；尽力把剩余日志传完（终态运行仍接受日志，不属于本服务器的会 409）；**不再发事件**；然后从本地运行表删除。
@@ -758,3 +782,72 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | 14 | 运行心跳的细粒度（如进度、当前请求数） | 无；只有服务器心跳 | 心跳 `runs[]` 增加 `progress` 字段（等 Crawlo 单机统计快照，计划第 10 节第 3 项） |
 | 15 | 版本门槛对 heartbeat 的影响 | **已定（2026-12-15）**：heartbeat 不拒绝，只标 `upgrade_required` 并置 `incompatible`；enroll、hello、claim 仍 426 | — |
 | 16 | 服务端时间时区 | UTC+8、无后缀 | 全平台改 UTC 带 `Z` 时一并修改 |
+
+---
+
+## 16. 分布式运行扩展（V3 P4，v1 内的向后兼容增量）
+
+所有新增字段 / 指令类型都是**可选增量**：旧 Agent 忽略不认识的响应字段；收到不认识的指令（如 `cluster`）
+不确认并记日志（协议 11 节）。新 Agent 对 `mode != standalone` 的旧行为（报错 env_error）改为支持
+`standalone` / `distributed`。
+
+### 16.1 领取与标识
+
+- 一次分布式运行 = 一个 `run`（`mode=distributed`、`worker_count=N`）+ N 个 `run_worker`（`w0..w{N-1}`）。
+  每个 `run_worker` 是一个领取单元：服务器按空闲槽位逐次 claim，响应 `run` 带 `worker_id`、`worker_index`。
+- `holding` 元素与 hello / heartbeat 的 `runs[]`、`kill_runs[]`、`commands[]` 均增加可选 `worker_id`（缺省 `w0`）。
+- 响应丢失重发按 worker 粒度：已分配给本服务器但尚无任何事件的 `(run_id, attempt, worker_id)` 会原样重发；
+  一个 Agent 可在本地同时持有同一运行的不同 worker（互不占用同一槽位，每个 worker 占 1 个槽位）。
+- 分布式 worker 归属校验按 `run_worker.server_id`（同一 run 的 worker 可以落在不同服务器）。
+- Agent 本地目录：单机保持 `runs/<run_id>-<attempt>/`；分布式使用 `runs/<run_id>-<attempt>-<worker_id>/`，
+  每个 worker 独立进程组、独立日志、独立事件 seq（`events.jsonl` / `run.json` 都在各自目录）。
+
+### 16.2 run spec 新增字段与命令
+
+```json
+{
+  "mode": "distributed",
+  "worker_id": "w1",
+  "worker_index": 1,
+  "command": {
+    "kind": "crawlo", "spider": "news", "fresh": true, "mode": "distributed",
+    "settings": {"PROJECT_NAME": "proj", "REDIS_URL": "redis://...", "CRON_ENABLED": "False",
+                 "STATS_RECORD_DIR": "${RUN_DIR}/stats"},
+    "spider_args": {}, "args": []
+  },
+  "cluster": {"project_name": "proj", "spider": "news", "redis_url": "redis://..."}
+}
+```
+
+- `command.mode=distributed` → argv 在 `<spider>` 后插入 `--mode distributed`；其余顺序不变。
+- 每个 worker 的 `settings` 都含 `PROJECT_NAME`（Crawlo 命名空间）与领取时解析的 `REDIS_URL`；
+  `REDIS_URL` 在运行记录里只存 `cluster:<connection_id>` 引用占位符，数据库 / 运行接口都不返回密码；
+  Agent 日志、事件 `started.argv` 与运行日志里的 Redis 凭据按 `***` 脱敏。
+- `--fresh`：每个 worker 都带（见 7.2 说明）。
+- 每个 worker 独立上报事件（请求体顶层 `worker_id`）与日志（查询参数 `worker_id`）。
+
+### 16.3 控制指令与成功判定
+
+- 分布式暂停 / 恢复 / 停止不发 SIGSTOP，而是下发 `type="cluster"` 指令（`action`: `pause|resume|shutdown`）：
+  Agent 用该 worker 的运行环境执行
+  `<python> -m crawlo.cli cluster <action> <project> <spider> --redis-url <redis_url>`（参数含密码，日志脱敏）。
+  `pause` / `resume` 成功后发 `paused` / `resumed` 事件；`shutdown`（或旧式 `stop` 指令落在分布式运行时）
+  同时向本地进程组发 SIGTERM 并按 `grace_s` 强杀，worker 上报 `finished(stopped=true)`。
+- 控制面把同一 run 的 `cluster` 指令下发给每个持有该 run 活跃 worker 的服务器（每台服务器对该 run 一条，
+  绑定该服务器上一个活跃 worker），Agent 确认（`acks`）后不重发；STOPPING 宽限期后升级为 `kill`（本地 SIGKILL）。
+- worker 的 `finished` 判定与 8.3 相同（`STOPPING` 时一律 CANCELLED）；run 由服务端聚合：
+  - 全部 worker SUCCESS → SUCCESS；
+  - 部分 worker SUCCESS、其余失败 / 超时 / LOST → SUCCESS 且 `stats.degraded=true`（`stats.failed_workers` 列出失败 worker）；
+  - 全部失败 → FAILED（继承失败 worker 的 `failure_class`）；全部 TIMEOUT → TIMEOUT；全部 LOST → LOST；
+  - 用户停止（STOPPING）→ 全部 worker 退出后 CANCELLED；仍有 worker 未终态时 run 保持原状态 / RUNNING。
+- 对账按 `(run_id, worker_id)`：连续 `AGENT_MISSING_REPORTS_TO_LOST` 次心跳未上报的 worker 判 LOST
+  （`failure_class=agent_missing`，再聚合 run）；服务器失联宽限期满后其上活跃 worker 判 LOST（`server_lost`）。
+
+### 16.4 数据模型（迁移 `p4_distributed`）
+
+- 新表 `cluster_connection`：`team_id`（空 = 平台级）、`name`、`redis_url_enc`（Fernet 密文）、`description`、
+  `is_active`、`created_by`、时间；唯一键 `(team_id, name)`。
+- `task_instance`：+ `cluster_connection_id`、`project_name`、`resume_from_run_id`、`checkpoint_dir`。
+- `schedule`：+ `mode`（standalone|distributed，默认 standalone）、`worker_count`（存量回填 1）。
+- `run_worker`：+ `claimed_at`、`failure_class`、`error_message`（worker 独立结果）。
+- `run_event`：+ `worker_id`（默认 w0）；唯一键改为 `(run_id, attempt, worker_id, seq)`。

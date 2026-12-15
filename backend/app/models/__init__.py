@@ -291,6 +291,28 @@ class Secret(Base):
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
 
+class ClusterConnection(Base):
+    """分布式运行的集群 Redis 连接（V3 P4，计划 4.3 / 6.3）。
+
+    team_id 为空 = 平台级（仅平台管理员维护与使用）；redis_url_enc 使用 core.crypto Fernet 加密存放，
+    接口只返回脱敏信息（是否已设置、主机与端口），绝不回显明文或密文。
+    """
+    __tablename__ = "cluster_connection"
+    __table_args__ = (
+        UniqueConstraint("team_id", "name", name="uq_cluster_connection_team_name"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_cluster_connection_team_id"), nullable=True)
+    name = Column(String(128), nullable=False)
+    redis_url_enc = Column(Text, nullable=False)
+    description = Column(String(512), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default=true())
+    created_by = Column(BigInteger, ForeignKey("user.id", name="fk_cluster_connection_created_by"), nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
+
+
 class SpiderType(str, enum.Enum):
     CRAWLO = "crawlo"              # Crawlo 框架(主打)
     SCRAPY = "scrapy"              # Scrapy 框架
@@ -402,6 +424,9 @@ class Schedule(Base):
     priority = Column(Integer, default=5)
     max_concurrency = Column(Integer, default=1)  # 已废弃（保留列）；重叠由 overlap_policy 控制
     timeout_seconds = Column(Integer, default=3600)
+    # V3 P4 分布式调度：mode=standalone|distributed；worker_count 可空（存量回填 1）
+    mode = Column(String(16), nullable=False, default="standalone", server_default="standalone")
+    worker_count = Column(Integer, nullable=True, default=1)
     # ---- V3 P4：调度引擎（计划 4.3 / 5.5） ----
     overlap_policy = Column(String(16), nullable=False, default="skip", server_default="skip")  # skip|queue|allow
     misfire_policy = Column(String(16), nullable=False, default="skip", server_default="skip")  # skip|run_once
@@ -532,10 +557,16 @@ class TaskInstance(Base):
     process_id = Column(Integer)  # 本地进程 PID (非Docker模式)
     deploy_mode = Column(Enum(DeployMode), default=DeployMode.LOCAL)  # local / ssh / docker / agent
     # D4：Crawlo 分布式模式字段
-    distribution_mode = Column(String(32), default="standalone")  # standalone / single_node_distributed / multi_node_distributed
-    shared_redis_url = Column(String(256))  # 模式 C 共享 Redis 地址
-    worker_count = Column(Integer, default=1)  # 模式 B/C 每节点 Worker 进程数
-    redis_namespace = Column(String(128))  # Crawlo Redis Key 命名空间（{project}:{spider}）
+    distribution_mode = Column(String(32), default="standalone")  # standalone / distributed（V3 P4 统一为 distributed）
+    shared_redis_url = Column(String(256))  # 模式 C 共享 Redis 地址（旧字段；新代码不落明文）
+    worker_count = Column(Integer, default=1)  # 分布式 worker 数（run_worker 行数）
+    redis_namespace = Column(String(128))  # Crawlo Redis Key 命名空间（{project_name}:{spider}）
+    # ---- V3 P4 分布式运行（计划 4.3 / 6.3） ----
+    cluster_connection_id = Column(BigInteger, ForeignKey("cluster_connection.id",
+                                                          name="fk_task_instance_cluster_connection_id"), nullable=True)
+    project_name = Column(String(128), nullable=True)  # Crawlo PROJECT_NAME（分布式命名空间）
+    resume_from_run_id = Column(BigInteger, nullable=True)  # 断点续爬来源运行（后续任务使用）
+    checkpoint_dir = Column(String(512), nullable=True)  # 节点上检查点目录标识（仅记录）
     memory_limit = Column(String(16), nullable=True)  # Docker 内存限制，如 "512m" / "1g"
     cpu_limit = Column(Float, nullable=True)  # Docker CPU 配额（核数）
     workspace = Column(String(512))  # SSH模式服务器工作目录
@@ -586,8 +617,11 @@ class RunWorker(Base):
                     nullable=False, index=True)
     server_id = Column(BigInteger, nullable=True)  # P1 写 node_id（P2 合并为 server）
     worker_id = Column(String(64), nullable=False, default="w0")
+    claimed_at = Column(DateTime, nullable=True)  # 分布式：被某台服务器领取的时间（单机沿用 run.claimed_at）
     status = Column(String(16), nullable=True)
     exit_code = Column(Integer, nullable=True)
+    failure_class = Column(String(32), nullable=True)
+    error_message = Column(Text, nullable=True)
     last_heartbeat_at = Column(DateTime, nullable=True)
     log_path = Column(String(512), nullable=True)
     log_bytes = Column(BigInteger, nullable=True)  # Agent v1：已确认的日志字节 offset（含截断后丢弃的部分）
@@ -601,16 +635,17 @@ class RunWorker(Base):
 
 
 class RunEvent(Base):
-    """Agent 上报的运行事件（协议 v1 的 runs/{id}/events）：按 (run_id, attempt, seq) 去重，同时是事件流水。"""
+    """Agent 上报的运行事件（协议 v1 的 runs/{id}/events）：按 (run_id, attempt, worker_id, seq) 去重，同时是事件流水。"""
     __tablename__ = "run_event"
     __table_args__ = (
-        UniqueConstraint("run_id", "attempt", "seq", name="uq_run_event_run_attempt_seq"),
+        UniqueConstraint("run_id", "attempt", "worker_id", "seq", name="uq_run_event_run_attempt_worker_seq"),
     )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     run_id = Column(BigInteger, ForeignKey("task_instance.id", name="fk_run_event_run_id", ondelete="CASCADE"),
                     nullable=False)
     attempt = Column(Integer, nullable=False)
+    worker_id = Column(String(64), nullable=False, default="w0", server_default="w0")
     seq = Column(BigInteger, nullable=False)
     type = Column(String(32), nullable=False)
     server_id = Column(BigInteger, nullable=True)

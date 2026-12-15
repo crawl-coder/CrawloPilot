@@ -59,6 +59,40 @@
         <div class="hint warn">旧执行器（SSH / Docker / 旧 Agent）将在 3.1 删除；关闭 LEGACY_EXECUTORS 后不可用。</div>
       </el-form-item>
 
+      <template v-if="showDistributed">
+        <el-form-item label="运行模式">
+          <el-radio-group v-model="form.mode">
+            <el-radio-button value="standalone">单机</el-radio-button>
+            <el-radio-button value="distributed">分布式（多 worker 共享 Redis 队列）</el-radio-button>
+          </el-radio-group>
+          <div class="hint">分布式：一次运行创建 N 个 worker，由匹配的服务器 Agent 分别领取；可在运行详情暂停 / 恢复 / 停止集群。</div>
+        </el-form-item>
+        <template v-if="form.mode === 'distributed'">
+          <el-form-item label="集群连接" required>
+            <el-select v-model="form.clusterConnectionId" placeholder="选择 Redis 集群连接" style="width: 100%" :loading="loadingConnections">
+              <el-option v-for="c in clusterConnections" :key="c.id" :value="c.id"
+                         :label="`${c.name}（${c.host || '?'}:${c.port || '?'}，${c.team_id ? '团队级' : '平台级'}）`">
+                <div class="opt-row">
+                  <span>{{ c.name }} <span class="muted">{{ c.host }}:{{ c.port }}</span></span>
+                  <el-tag size="small" :type="c.team_id ? 'info' : 'warning'" effect="plain">
+                    {{ c.team_id ? '团队级' : '平台级' }}
+                  </el-tag>
+                </div>
+              </el-option>
+            </el-select>
+            <div class="hint">连接地址加密保存；运行记录只存引用，领取时由控制面解析。不显示 Redis 密码。</div>
+          </el-form-item>
+          <el-form-item label="Worker 数" required>
+            <el-input-number v-model="form.workerCount" :min="1" :max="64" controls-position="right" />
+            <span class="hint inline">目标服务器按空闲槽位合计需满足该数量（1..64）</span>
+          </el-form-item>
+          <el-form-item label="项目命名空间">
+            <el-input v-model="form.projectName" maxlength="64" placeholder="留空则由项目 / 爬虫名生成（字母数字下划线连字符）" />
+            <div class="hint">对应 Crawlo 的 <code>PROJECT_NAME</code>，决定 Redis Key 命名空间（crawlo:{project}:{spider}:*）。</div>
+          </el-form-item>
+        </template>
+      </template>
+
       <el-form-item label="Crawlo 设置">
         <KeyValueTable v-model="form.settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG（留空用默认）" add-label="设置（-s）" />
         <div class="hint">留空则用项目 / 爬虫 / 调度默认值；本次填写的键覆盖默认值（-s KEY=VALUE）。</div>
@@ -116,6 +150,8 @@ import { getServers } from '@/api/server'
 import { getNodes } from '@/api/node'
 import { createRun } from '@/api/run'
 import { runSpider } from '@/api/spider'
+import { listClusterConnections } from '@/api/cluster-connection'
+import { useUserStore } from '@/stores/user'
 import KeyValueTable from '@/components/KeyValueTable.vue'
 import { adminStateMeta, agentStateMeta, toObject } from '@/utils/serverState'
 
@@ -123,15 +159,21 @@ const visible = defineModel({ type: Boolean, default: false })
 const props = defineProps({ spider: { type: Object, default: null } })
 const emit = defineEmits(['started'])
 
+const userStore = useUserStore()
 const servers = ref([])
 const nodes = ref([])
+const clusterConnections = ref([])
 const loadingTargets = ref(false)
+const loadingConnections = ref(false)
 const submitting = ref(false)
 const blank = () => ({
   kind: 'server', serverId: null, labels: [{ key: '', value: '' }], nodeId: null,
+  mode: 'standalone', workerCount: 2, clusterConnectionId: null, projectName: '',
   settings: [], spiderArgs: [], env: [], timeout: null, memory: '', cpus: null, useLatest: true, args: ''
 })
 const form = reactive(blank())
+const showDistributed = computed(() => clusterConnections.value.length > 0 && canUseDistributed.value)
+const canUseDistributed = computed(() => userStore.isAdmin || userStore.canAny('credential:read'))
 const selectedServer = computed(() => servers.value.find((s) => s.id === form.serverId) || null)
 const cannotRun = computed(() => !!props.spider && (!!props.spider.missing || props.spider.enabled === false || props.spider.status === 'disabled'))
 const timeoutPlaceholder = computed(() => {
@@ -141,6 +183,16 @@ const timeoutPlaceholder = computed(() => {
 
 const onOpen = async () => {
   Object.assign(form, blank())
+  loadingConnections.value = true
+  try {
+    const list = await listClusterConnections({ include_inactive: false })
+    clusterConnections.value = Array.isArray(list) ? list.filter((c) => c.is_active !== false) : []
+    if (clusterConnections.value.length) form.clusterConnectionId = clusterConnections.value[0].id
+  } catch (e) {
+    clusterConnections.value = []
+  } finally {
+    loadingConnections.value = false
+  }
   loadingTargets.value = true
   try {
     const res = await getServers({ limit: 200 })
@@ -183,6 +235,16 @@ const submit = async () => {
     ElMessage.warning(form.kind === 'server' ? '请选择服务器' : '请至少填写一个标签')
     return
   }
+  if (showDistributed.value && form.mode === 'distributed') {
+    if (!form.clusterConnectionId) {
+      ElMessage.warning('请选择集群连接')
+      return
+    }
+    if (!form.workerCount || form.workerCount < 1) {
+      ElMessage.warning('Worker 数至少为 1')
+      return
+    }
+  }
   const body = {
     spider_id: spider.id,
     settings: toObject(form.settings),
@@ -196,6 +258,12 @@ const submit = async () => {
   if (form.cpus) resources.cpus = form.cpus
   if (Object.keys(resources).length) body.resources = resources
   if (form.args.trim()) body.args = form.args.trim()
+  if (showDistributed.value && form.mode === 'distributed') {
+    body.mode = 'distributed'
+    body.worker_count = form.workerCount
+    body.cluster_connection_id = form.clusterConnectionId
+    if (form.projectName && form.projectName.trim()) body.project_name = form.projectName.trim()
+  }
   for (const k of ['settings', 'spider_args', 'env']) if (!Object.keys(body[k]).length) delete body[k]
 
   submitting.value = true

@@ -80,6 +80,12 @@ const routes = [
         component: () => import('@/views/Schedules.vue')
       },
       {
+        path: 'dead-letters',
+        name: 'DeadLetters',
+        meta: { title: '死信管理', perm: 'task:read' },
+        component: () => import('@/views/DeadLetters.vue')
+      },
+      {
         path: 'users',
         name: 'Users',
         meta: { title: '用户管理', perm: 'platform:users' },

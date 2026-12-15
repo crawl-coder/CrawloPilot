@@ -184,6 +184,14 @@ app.include_router(spiders.router, prefix=settings.API_PREFIX)
 app.include_router(git_credentials.router, prefix=settings.API_PREFIX)
 app.include_router(secrets.router, prefix=settings.API_PREFIX)
 
+# 集群连接（V3 P4：分布式运行使用的 Redis 连接，加密存储、脱敏返回）
+from app.api.v1 import cluster_connections
+app.include_router(cluster_connections.router, prefix=settings.API_PREFIX)
+
+# 死信管理（V3 P4：按集群连接读写 Crawlo Redis Stream 死信流）
+from app.api.v1 import dead_letter
+app.include_router(dead_letter.router, prefix=settings.API_PREFIX)
+
 # 部署与节点
 from app.api.v1 import nodes, agent, servers
 app.include_router(nodes.router, prefix=settings.API_PREFIX)

@@ -139,6 +139,7 @@ def build_command_spec(
     legacy_args: Union[None, str, Sequence[str]] = None,
     fresh: bool = True,
     forced_settings: Optional[dict] = None,
+    mode: Optional[str] = None,
 ) -> dict:
     """生成 run spec 的 command 字段。
 
@@ -160,7 +161,7 @@ def build_command_spec(
         raise ValueError("缺少爬虫名，无法生成 crawlo run 命令")
     merged = {str(k): setting_value(v) for k, v in (settings or {}).items()}
     merged.update({str(k): setting_value(v) for k, v in (forced_settings or {}).items()})
-    return {
+    command = {
         "kind": "crawlo",
         "spider": spider_name,
         "fresh": bool(fresh),
@@ -168,6 +169,10 @@ def build_command_spec(
         "spider_args": {str(k): setting_value(v) for k, v in sorted((spider_args or {}).items())},
         "args": args,
     }
+    # V3 P4 可选增量字段：分布式运行 mode=distributed → argv 加 `--mode distributed`
+    if mode and mode != "standalone":
+        command["mode"] = str(mode)
+    return command
 
 
 def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
@@ -184,6 +189,8 @@ def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
     if kind != "crawlo":
         raise ValueError(f"未知的命令类型: {kind}")
     argv = [python, "-m", "crawlo.cli", "run", command["spider"]]
+    if command.get("mode"):
+        argv += ["--mode", str(command["mode"])]
     if command.get("fresh"):
         argv.append("--fresh")
     for key in sorted(command.get("settings") or {}):

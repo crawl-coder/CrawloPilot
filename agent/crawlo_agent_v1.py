@@ -238,6 +238,8 @@ def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
     if kind != "crawlo":
         raise ValueError(f"未知的命令类型: {kind}")
     argv = [python, "-m", "crawlo.cli", "run", command["spider"]]
+    if command.get("mode"):
+        argv += ["--mode", str(command["mode"])]
     if command.get("fresh"):
         argv.append("--fresh")
     for key in sorted(command.get("settings") or {}):
@@ -247,6 +249,42 @@ def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
         argv += ["-a", f"{key}={command['spider_args'][key]}"]
     argv += list(command.get("args") or [])
     return argv
+
+
+_REDIS_CRED_RE = re.compile(r"(rediss?://[^/@\s:]*:)([^@\s/]+)(@)")
+
+
+def mask_redis_url(url: Optional[str]) -> str:
+    """日志 / 事件展示用：隐藏 Redis 密码（保留 scheme、用户名、主机、端口）"""
+    if not url:
+        return ""
+    return _REDIS_CRED_RE.sub(r"\1***\3", str(url))
+
+
+def redact_redis_text(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return _REDIS_CRED_RE.sub(r"\1***\3", str(text))
+
+
+def redact_argv(argv: List[str]) -> List[str]:
+    return [redact_redis_text(a) for a in argv]
+
+
+def redact_for_spec(spec: dict, text: Optional[str]) -> str:
+    """按 spec.cluster.redis_url 额外隐藏完整地址与密码（即使输出单独打印了密码或 URL）"""
+    out = redact_redis_text(text)
+    if not out:
+        return out
+    cluster = (spec or {}).get("cluster") or {}
+    url = cluster.get("redis_url")
+    if url:
+        if url in out:
+            out = out.replace(url, mask_redis_url(url))
+        m = _REDIS_CRED_RE.match(str(url))
+        if m and m.group(2):
+            out = out.replace(m.group(2), "***")
+    return out
 
 
 def build_child_env(spec_env: Optional[dict], venv_dir: Optional[Path] = None,
@@ -796,8 +834,26 @@ class Run:
         return int(self.meta["attempt"])
 
     @property
-    def key(self) -> Tuple[int, int]:
-        return self.run_id, self.attempt
+    def worker_id(self) -> str:
+        return str(self.meta.get("worker_id") or (self.meta.get("spec") or {}).get("worker_id") or "w0")
+
+    @property
+    def worker_index(self) -> int:
+        idx = self.meta.get("worker_index")
+        if isinstance(idx, int):
+            return idx
+        wid = self.worker_id
+        if wid.startswith("w") and wid[1:].isdigit():
+            return int(wid[1:])
+        return 0
+
+    @property
+    def key(self) -> Tuple[int, int, str]:
+        return self.run_id, self.attempt, self.worker_id
+
+    @property
+    def distributed(self) -> bool:
+        return (self.spec.get("mode") or "standalone") == "distributed"
 
     @property
     def spec(self) -> dict:
@@ -891,6 +947,8 @@ class Run:
             return None
         item = {"run_id": self.run_id, "attempt": self.attempt, "state": st,
                 "log_offset": int(self.meta.get("log_offset") or 0)}
+        if self.distributed or self.worker_id != "w0":
+            item["worker_id"] = self.worker_id
         if self.meta.get("pid"):
             item["pid"] = int(self.meta["pid"])
         return item
@@ -904,6 +962,7 @@ class Run:
         self.controls.append((action, kw))
         if action in ("stop", "kill"):
             self.meta["stop_requested"] = True  # 准备阶段据此放弃启动
+            self.save()
         self.wake.set()
         proc = self.prep_proc
         if action in ("stop", "kill", "cancel") and proc is not None and proc.poll() is None:
@@ -1093,7 +1152,8 @@ class Agent:
             self.start_worker(run)
 
     def start_worker(self, run: Run) -> None:
-        t = threading.Thread(target=self.run_worker, args=(run,), name=f"run-{run.run_id}", daemon=True)
+        t = threading.Thread(target=self.run_worker, args=(run,),
+                             name=f"run-{run.run_id}-{run.worker_id}", daemon=True)
         run.thread = t
         t.start()
 
@@ -1110,7 +1170,8 @@ class Agent:
         caps: Dict[str, Any] = {"runtimes": runtimes, "pythons": sorted(self.pythons, key=lambda v: tuple(
             int(x) for x in v.split("."))), "isolation": "single_user", "dual_user": False,
             "cgroup_v2": os.path.exists("/sys/fs/cgroup/cgroup.controllers"),
-            "process_groups": True, "pause": "sigstop", "agent_protocol": PROTOCOL_VERSION}
+            "process_groups": True, "pause": "cluster_or_sigstop", "agent_protocol": PROTOCOL_VERSION,
+            "modes": ["standalone", "distributed"], "distributed": True}
         if self.python_override:
             caps["python_override"] = True
         dv = docker_version()
@@ -1189,42 +1250,59 @@ class Agent:
             self.handle_kill_run(kr)
         self.claim_wake.set()
 
+    def _run_key(self, payload: dict) -> Tuple[int, int, str]:
+        try:
+            return (int(payload.get("run_id")), int(payload.get("attempt") or 1),
+                    str(payload.get("worker_id") or "w0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid run key")
+
     def handle_command(self, cmd: dict) -> None:
         ctype, cid = cmd.get("type"), cmd.get("id")
-        if ctype not in ("stop", "kill", "pause", "resume") or not cid:
+        if ctype not in ("stop", "kill", "pause", "resume", "cluster") or not cid:
             log(f"不认识的指令 {cmd!r}：不确认", "WARN")
             return
+        action = None
+        control = ctype
+        if ctype == "cluster":
+            action = cmd.get("action")
+            if action not in ("pause", "resume", "shutdown", "state"):
+                log(f"不认识的 cluster 指令 {cmd!r}：不确认", "WARN")
+                return
+            control = {"pause": "pause", "resume": "resume",
+                       "shutdown": "stop", "state": "cluster_state"}[action]
         try:
-            key = (int(cmd.get("run_id")), int(cmd.get("attempt") or 1))
-        except (TypeError, ValueError):
+            key = self._run_key(cmd)
+        except ValueError:
             return
         with self.runs_lock:
             run = self.runs.get(key)
         if run is None:
-            log(f"指令 {cid} 指向本机没有的运行，忽略", "WARN")
+            log(f"指令 {cid} 指向本机没有的运行（run={key[0]} worker={key[2]}），忽略", "WARN")
             return
         handled = run.meta.setdefault("handled_cmds", [])
         if cid not in handled:
             handled.append(cid)
             del handled[:-50]
             run.save()
-            log(f"[run {run.run_id}] 收到指令 {ctype}（{cid}）")
-            run.control(ctype, grace_s=cmd.get("grace_s"), reason=cmd.get("reason"),
+            log(f"[run {run.run_id} {run.worker_id}] 收到指令 "
+                f"{ctype}{':' + action if action else ''}（{cid}）")
+            run.control(control, grace_s=cmd.get("grace_s"), reason=cmd.get("reason"),
                         checkpoint=cmd.get("checkpoint"))
         if cid not in self.pending_acks:
             self.pending_acks.append(cid)  # 确认 = 已收到并开始执行（重复收到同一 id 幂等）
 
     def handle_kill_run(self, kr: dict) -> None:
         try:
-            key = (int(kr.get("run_id")), int(kr.get("attempt") or 1))
-        except (TypeError, ValueError):
+            key = self._run_key(kr)
+        except ValueError:
             return
         with self.runs_lock:
             run = self.runs.get(key)
         if run is None or run.meta.get("discarded"):
             return
         action = kr.get("action")
-        log(f"[run {run.run_id}] 控制面不认该运行（{kr.get('reason')}）：{action}", "WARN")
+        log(f"[run {run.run_id} {run.worker_id}] 控制面不认该运行（{kr.get('reason')}）：{action}", "WARN")
         with run.lock:
             run.meta["discarded"] = True
             run.meta["discard_reason"] = kr.get("reason")
@@ -1325,8 +1403,13 @@ class Agent:
                 self.claim_wake.wait(1.0)
                 self.claim_wake.clear()
                 continue
-            holding = [{"run_id": r.run_id, "attempt": r.attempt} for r in self.runs_snapshot()
-                       if int(r.meta.get("events_acked") or 0) < 1 and not r.meta.get("discarded")]
+            holding = []
+            for r in self.runs_snapshot():
+                if int(r.meta.get("events_acked") or 0) < 1 and not r.meta.get("discarded"):
+                    item = {"run_id": r.run_id, "attempt": r.attempt}
+                    if r.distributed or r.worker_id != "w0":
+                        item["worker_id"] = r.worker_id
+                    holding.append(item)
             body = {"wait_s": self.claim_wait, "slots_free": max(0, self.slots - self.slots_used()),
                     "holding": holding}
             try:
@@ -1359,27 +1442,34 @@ class Agent:
                 self.accept_run(spec, bool(resp.get("redelivered")))
 
     def accept_run(self, spec: dict, redelivered: bool) -> None:
-        key = (int(spec["run_id"]), int(spec.get("attempt") or 1))
+        worker_id = str(spec.get("worker_id") or "w0")
+        distributed = (spec.get("mode") or "standalone") == "distributed"
+        key = (int(spec["run_id"]), int(spec.get("attempt") or 1), worker_id)
         with self.runs_lock:
             if key in self.runs:
                 return  # 已持有（重发），本地去重
-            run_dir = self.runs_dir / f"{key[0]}-{key[1]}"
+            # 分布式本地目录以 run_id + attempt + worker_id 为键；单机保持 <run_id>-<attempt>
+            dirname = f"{key[0]}-{key[1]}-{worker_id}" if distributed else f"{key[0]}-{key[1]}"
+            run_dir = self.runs_dir / dirname
             if (run_dir / "run.json").exists():
                 meta = read_json(run_dir / "run.json") or {}
                 if meta.get("state") == "done":
-                    log(f"[run {key[0]}] 已在本机结束过，忽略重复下发", "WARN")
+                    log(f"[run {key[0]} {worker_id}] 已在本机结束过，忽略重复下发", "WARN")
                     return
             rmtree_force(run_dir)
             run_dir.mkdir(parents=True)
             os.chmod(run_dir, 0o700)
-            meta = {"run_id": key[0], "attempt": key[1], "spec": spec, "state": "preparing",
+            meta = {"run_id": key[0], "attempt": key[1], "worker_id": worker_id,
+                    "worker_index": spec.get("worker_index", 0),
+                    "spec": spec, "state": "preparing",
                     "created_at": time.time(), "event_seq": 0, "events_acked": 0, "log_offset": 0,
                     "handled_cmds": []}
             run = Run(self, run_dir, meta)
             run.save()  # 先记入本地运行表（持久化），再发 accepted（协议 6.3）
             self.runs[key] = run
             self.handled_total += 1
-        log(f"[run {key[0]}] 领到运行 attempt={key[1]}{'（重发）' if redelivered else ''}")
+        log(f"[run {key[0]} {worker_id}] 领到运行 attempt={key[1]}"
+            f"{'（重发）' if redelivered else ''}")
         run.add_event("accepted", {})
         self.start_worker(run)
 
@@ -1418,7 +1508,7 @@ class Agent:
             runtime = spec.get("runtime") or {}
             if (runtime.get("kind") or "venv") != "venv":
                 raise PrepareError(f"本 Agent 不支持运行时 {runtime.get('kind')}（P2 只支持 venv）")
-            if (spec.get("mode") or "standalone") != "standalone":
+            if (spec.get("mode") or "standalone") not in ("standalone", "distributed"):
                 raise PrepareError(f"本 Agent 不支持运行模式 {spec.get('mode')}")
             art = spec.get("artifact") or {}
             run.add_event("preparing", {"stage": "download", "message": f"代码包 {str(art.get('sha256'))[:12]}"})
@@ -1448,6 +1538,7 @@ class Agent:
 
             run.add_event("preparing", {"stage": "env"})
             python, venv = self.prepare_env(run, cwd, code_dir)
+            run.update(python=python)
             run.check_abort()
             try:
                 argv = argv_from_command(spec.get("command") or {}, python, str(run.dir))
@@ -1477,8 +1568,9 @@ class Agent:
             self.finish_env_error(run, str(e))
 
     def launch(self, run: Run, argv: List[str], cwd: Path, env: Dict[str, str]) -> None:
-        run.update(state="launching", argv=argv)
-        run.note(f"启动：{' '.join(argv)}（工作目录 {cwd}）")
+        shown = redact_argv(argv)
+        run.update(state="launching", argv=shown)
+        run.note(f"启动：{' '.join(shown)}（工作目录 {cwd}）")
         out = os.open(str(run.log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
         try:
             proc = subprocess.Popen(
@@ -1493,8 +1585,8 @@ class Agent:
         run.proc = proc
         run.update(state="running", pid=proc.pid, pid_start=proc_start_token(proc.pid),
                    launched_at=time.time(), paused_total=0.0, paused_since=None)
-        run.add_event("started", {"pid": proc.pid, "argv": argv})
-        log(f"[run {run.run_id}] 已启动 pid={proc.pid}")
+        run.add_event("started", {"pid": proc.pid, "argv": shown})
+        log(f"[run {run.run_id} {run.worker_id}] 已启动 pid={proc.pid}")
 
     def poll_exit(self, run: Run) -> Optional[dict]:
         exit_file = run.dir / "exit.json"
@@ -1580,12 +1672,73 @@ class Agent:
             killpg(pgid, signal.SIGCONT)  # 暂停中的进程要先恢复才能处理 SIGTERM
         run.update(term_sent_at=now, kill_deadline=now + max(0, int(grace)), state="stopping")
 
+    def cluster_argv(self, run: Run, action: str, python: Optional[str] = None) -> Optional[List[str]]:
+        """构造 `crawlo cluster <action> <project> <spider> --redis-url <url>` 的参数。返回 None 表示信息不全。"""
+        cluster = run.spec.get("cluster") or {}
+        project = cluster.get("project_name") or run.spec.get("project_name")
+        spider = cluster.get("spider") or run.spec.get("spider")
+        redis_url = cluster.get("redis_url")
+        if not project or not spider or not redis_url:
+            return None
+        exe = python or run.meta.get("python") or self.python_override
+        if not exe:
+            try:
+                exe = self.pick_base_python(None)
+            except Exception:
+                return None
+        return [exe, "-m", "crawlo.cli", "cluster", action, str(project), str(spider),
+                "--redis-url", str(redis_url)]
+
+    def run_cluster_cli(self, run: Run, action: str, timeout: float = 30.0) -> bool:
+        """执行短命的 cluster 控制命令（pause / resume / shutdown / state）；日志中的 Redis 密码脱敏。"""
+        argv = self.cluster_argv(run, action)
+        if not argv:
+            run.note(f"缺少集群信息，无法执行 cluster {action}")
+            return False
+        shown = redact_argv(argv)
+        run.note(f"$ {' '.join(shown)}")
+        exe = argv[0]
+        venv_dir = None
+        try:
+            pth = Path(exe)
+            if pth.parent.name == "bin" and pth.parent.parent.is_dir():
+                venv_dir = pth.parent.parent
+        except OSError:
+            venv_dir = None
+        env = build_child_env(run.spec.get("env"), venv_dir)
+        cwd = run.dir / "code"
+        try:
+            if not cwd.is_dir():
+                cwd = run.dir
+            else:
+                cwd = resolve_cwd(cwd, run.spec.get("cwd_rel"))
+        except ValueError:
+            cwd = run.dir
+        try:
+            proc = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True,
+                                  timeout=timeout, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            run.note(f"cluster {action} 执行失败: {redact_for_spec(run.spec, str(e))}")
+            return False
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if output:
+            run.note(f"cluster {action} 输出: {redact_for_spec(run.spec, output)[:2000]}")
+        ok = proc.returncode == 0
+        if not ok:
+            run.note(f"cluster {action} 失败（退出码 {proc.returncode}）")
+        return ok
+
     def apply_run_control(self, run: Run, action: str, kw: dict, now: float, default_grace: int) -> None:
         pgid = run.meta.get("pid")
-        if action == "stop":
+        if action == "cluster_state":
+            self.run_cluster_cli(run, "state")
+        elif action == "stop":
             grace = kw.get("grace_s")
             grace = int(grace) if isinstance(grace, (int, float)) else default_grace
             run.update(stopped=True)
+            if run.distributed:
+                run.note("收到停止指令：先向集群发送 shutdown")
+                self.run_cluster_cli(run, "shutdown")
             run.note(f"收到停止指令，发送 SIGTERM（{grace} 秒后强制结束）")
             self.begin_terminate(run, grace, now)
         elif action in ("kill", "discard_kill"):
@@ -1595,14 +1748,29 @@ class Agent:
             killpg(pgid, signal.SIGKILL)
             run.update(kill_sent_at=now, state="stopping")
         elif action == "pause":
-            if run.state == "running" and not run.meta.get("term_sent_at"):
-                # 单机暂停：进程组 SIGSTOP（协议"待定"第 4 条未定，按 SIGSTOP 实现）
-                if killpg(pgid, signal.SIGSTOP):
+            if run.state != "running" or run.meta.get("term_sent_at"):
+                return
+            if run.distributed:
+                if self.run_cluster_cli(run, "pause") and run.state == "running" and not run.meta.get("term_sent_at"):
                     run.update(state="paused", paused_since=now)
-                    run.note("已暂停（SIGSTOP）")
+                    run.note("已暂停（cluster pause）")
                     run.add_event("paused", {})
+            elif killpg(pgid, signal.SIGSTOP):
+                # 单机暂停：进程组 SIGSTOP（协议"待定"第 4 条未定，按 SIGSTOP 实现）
+                run.update(state="paused", paused_since=now)
+                run.note("已暂停（SIGSTOP）")
+                run.add_event("paused", {})
         elif action == "resume":
-            if run.state == "paused":
+            if run.state != "paused":
+                return
+            if run.distributed:
+                if self.run_cluster_cli(run, "resume") and run.state == "paused":
+                    total = float(run.meta.get("paused_total") or 0) + (
+                        now - float(run.meta.get("paused_since") or now))
+                    run.update(state="running", paused_since=None, paused_total=total)
+                    run.note("已恢复（cluster resume）")
+                    run.add_event("resumed", {})
+            else:
                 killpg(pgid, signal.SIGCONT)
                 total = float(run.meta.get("paused_total") or 0) + (now - float(run.meta.get("paused_since") or now))
                 run.update(state="running", paused_since=None, paused_total=total)
@@ -1981,9 +2149,11 @@ class Agent:
         if not pending:
             return False
         batch = pending[:EVENTS_PER_REQUEST]
+        body = {"attempt": run.attempt, "events": batch}
+        if run.distributed or run.worker_id != "w0":
+            body["worker_id"] = run.worker_id
         try:
-            resp = self.http.json("POST", f"{API_PREFIX}/runs/{run.run_id}/events",
-                                  {"attempt": run.attempt, "events": batch})
+            resp = self.http.json("POST", f"{API_PREFIX}/runs/{run.run_id}/events", body)
         except ApiError as e:
             if e.status == 409 and e.code == "lease_lost":
                 log(f"[run {run.run_id}] 租约已失效（run_status={e.body.get('run_status')}）：停止事件上报", "WARN")
@@ -2027,9 +2197,10 @@ class Agent:
                 chunk = f.read(min(limit, size - offset))
                 if not chunk:
                     break
+                worker_q = f"&worker_id={run.worker_id}" if (run.distributed or run.worker_id != "w0") else ""
                 try:
                     resp = self.http.open(
-                        "PUT", f"{API_PREFIX}/runs/{run.run_id}/logs?attempt={run.attempt}&offset={offset}",
+                        "PUT", f"{API_PREFIX}/runs/{run.run_id}/logs?attempt={run.attempt}{worker_q}&offset={offset}",
                         data=chunk, headers={"Content-Type": "application/octet-stream"})
                     try:
                         body = json.loads(resp.read().decode("utf-8") or "{}")

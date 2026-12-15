@@ -312,7 +312,13 @@ watch(() => props.terminal, (t) => {
 onMounted(reload)
 onUnmounted(closeStream)
 
-defineExpose({ reload })
+const selectWorker = (w) => {
+  if (!w) return
+  worker.value = w
+  reload()
+}
+
+defineExpose({ reload, selectWorker })
 </script>
 
 <style scoped>

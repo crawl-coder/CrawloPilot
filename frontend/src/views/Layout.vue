@@ -37,6 +37,11 @@
           <span>定时任务</span>
         </el-menu-item>
 
+        <el-menu-item v-if="userStore.canAny('task:read')" index="/dead-letters">
+          <el-icon><Warning /></el-icon>
+          <span>死信管理</span>
+        </el-menu-item>
+
         <el-menu-item v-if="userStore.canAny('platform:nodes')" index="/nodes">
           <el-icon><Monitor /></el-icon>
           <span>服务器</span>
@@ -147,7 +152,7 @@
 import { computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Odometer, Files, User, UserFilled, ArrowDown, Monitor, List, Aim, Setting, Moon, Sunny, Clock, Document, Bell, Message } from '@element-plus/icons-vue'
+import { Odometer, Files, User, UserFilled, ArrowDown, Monitor, List, Aim, Setting, Moon, Sunny, Clock, Document, Bell, Message, Warning } from '@element-plus/icons-vue'
 import { logout as apiLogout } from '@/api/auth'
 import { useUserStore } from '@/stores/user'
 import { useThemeStore } from '@/stores/theme'

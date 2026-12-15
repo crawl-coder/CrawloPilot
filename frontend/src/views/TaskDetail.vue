@@ -8,14 +8,22 @@
           第 {{ run.attempt }} 次尝试
         </el-tag>
         <el-tag v-if="run?.deploy_mode" size="small" type="info" effect="plain" style="margin-left: 6px">{{ modeText }}</el-tag>
+        <el-tag v-if="isDistributed" size="small" type="primary" effect="plain" style="margin-left: 6px">
+          分布式 · {{ run.worker_count || 1 }} workers
+        </el-tag>
+        <el-tag v-if="run?.degraded" size="small" type="warning" effect="dark" style="margin-left: 6px">降级</el-tag>
       </template>
       <template #extra>
         <div class="header-actions">
           <template v-if="canRun">
-            <el-button v-if="isRunning" size="small" type="warning" :loading="actionLoading" @click="handlePause">暂停</el-button>
-            <el-button v-if="isPaused" size="small" type="success" :loading="actionLoading" @click="handleResume">恢复</el-button>
+            <el-button v-if="isRunning" size="small" type="warning" :loading="actionLoading" @click="handlePause">
+              {{ isDistributed ? '集群暂停' : '暂停' }}
+            </el-button>
+            <el-button v-if="isPaused" size="small" type="success" :loading="actionLoading" @click="handleResume">
+              {{ isDistributed ? '集群恢复' : '恢复' }}
+            </el-button>
             <el-button v-if="isRunning || isPaused || isPending" size="small" type="danger" :loading="actionLoading" @click="handleStop">
-              停止
+              {{ isDistributed ? '集群停止' : '停止' }}
             </el-button>
             <el-button v-if="isTerminalStatus && status !== 'success'" size="small" type="primary" :loading="actionLoading" @click="handleRetry">
               重试
@@ -28,6 +36,14 @@
       </template>
     </el-page-header>
 
+    <el-alert
+      v-if="run?.degraded"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="部分 worker 失败，但集群其余 worker 正常结束：运行标记为成功并降级（degraded）。"
+      style="margin-top: 16px"
+    />
     <el-alert
       v-if="run?.error_message && ['failed', 'timeout', 'lost'].includes(status)"
       type="error" :title="run.error_message" :closable="false" style="margin-top: 16px"
@@ -80,6 +96,13 @@
               <span v-else>-</span>
             </el-descriptions-item>
             <el-descriptions-item label="Crawlo 版本">{{ run?.crawlo_version || '-' }}</el-descriptions-item>
+            <el-descriptions-item v-if="isDistributed" label="集群命名空间">
+              <span class="mono">{{ run?.crawlo_project_name || run?.project_name || '-' }}</span>
+              <span v-if="run?.cluster_connection" class="muted">
+                · {{ run.cluster_connection.name }}（{{ run.cluster_connection.host }}:{{ run.cluster_connection.port }}）
+              </span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="run?.checkpoint_dir" label="检查点目录">{{ run.checkpoint_dir }}</el-descriptions-item>
             <el-descriptions-item label="超时">{{ timeoutText }}</el-descriptions-item>
             <el-descriptions-item label="结束原因">
               {{ run?.finish_reason || '-' }}
@@ -112,16 +135,36 @@
         </el-card>
 
         <el-card v-if="run?.workers?.length" shadow="never" class="block">
-          <template #header><span>执行进程</span></template>
+          <template #header>
+            <span>执行进程（{{ run.workers.length }}）</span>
+            <el-tag v-if="run?.degraded" size="small" type="warning" style="margin-left: 8px">降级：部分 worker 失败</el-tag>
+          </template>
           <el-table :data="run.workers" size="small">
-            <el-table-column prop="worker_id" label="Worker" width="120" />
-            <el-table-column prop="status" label="状态" width="120" />
-            <el-table-column prop="exit_code" label="退出码" width="100" />
-            <el-table-column label="日志" width="140">
+            <el-table-column prop="worker_id" label="Worker" width="100" />
+            <el-table-column label="服务器" min-width="150">
+              <template #default="{ row }">
+                <router-link v-if="row.server_id" :to="`/servers/${row.server_id}`">
+                  {{ row.server_name || `#${row.server_id}` }}
+                </router-link>
+                <span v-else class="muted">未认领</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="110">
+              <template #default="{ row }">
+                <el-tag size="small" :type="getTaskStatusType(row.status)">{{ getTaskStatusText(row.status) }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="exit_code" label="退出码" width="90" />
+            <el-table-column label="日志大小" width="110">
               <template #default="{ row }">{{ fmtBytes(row.log_bytes) }}</template>
             </el-table-column>
-            <el-table-column label="最近心跳">
+            <el-table-column label="最近心跳" width="180">
               <template #default="{ row }">{{ formatTime(row.last_heartbeat_at) }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="110" fixed="right">
+              <template #default="{ row }">
+                <el-button size="small" type="primary" link @click="openWorkerLog(row.worker_id)">查看日志</el-button>
+              </template>
             </el-table-column>
           </el-table>
         </el-card>
@@ -151,7 +194,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
@@ -188,6 +231,7 @@ const isTerminalStatus = computed(() => isTerminal(status.value))
 const canRun = computed(() => userStore.can('task:run', run.value?.team_id ?? undefined))
 const mergedRun = computed(() => ({ ...(run.value || {}), ...liveRun.value }))
 
+const isDistributed = computed(() => run.value?.distribution_mode === 'distributed' || (run.value?.worker_count || 1) > 1)
 const modeText = computed(() => {
   const map = { local: '本地进程', ssh: 'SSH 节点', docker: 'Docker', agent: 'Agent' }
   if (run.value?.deploy_mode === 'agent' && !run.value?.node_id) return 'Agent v1'
@@ -289,8 +333,13 @@ const runAction = async (fn, successMsg) => {
   }
 }
 
-const handlePause = () => runAction(pauseTask, '任务已暂停')
-const handleResume = () => runAction(resumeTask, '任务已恢复')
+const handlePause = () => runAction(pauseTask, isDistributed.value ? '已请求集群暂停' : '任务已暂停')
+const handleResume = () => runAction(resumeTask, isDistributed.value ? '已请求集群恢复' : '任务已恢复')
+const openWorkerLog = async (workerId) => {
+  activeTab.value = 'logs'
+  await nextTick()
+  logViewerRef.value?.selectWorker?.(workerId)
+}
 const handleStop = async () => {
   try {
     await ElMessageBox.confirm('确定要停止该任务吗？', '停止任务', { type: 'warning' })

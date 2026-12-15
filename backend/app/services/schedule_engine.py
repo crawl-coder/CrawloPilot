@@ -361,6 +361,8 @@ def create_scheduled_run(db, schedule: Schedule, slot_utc: Optional[datetime], *
         retry_of_run_id=retry_of_run_id,
         attempt=attempt,
         revision_id=revision_id,
+        mode=getattr(schedule, "mode", None) or "standalone",
+        worker_count=getattr(schedule, "worker_count", None) or 1,
     )
 
 
@@ -753,6 +755,10 @@ def _process_retry_candidate(db, run_id: int, now_utc: datetime, out: dict) -> N
             retry_of_run_id=run.id,
             attempt=next_attempt,
             revision_id=run.revision_id,
+            mode=(run.distribution_mode or "standalone"),
+            worker_count=run.worker_count or 1,
+            cluster_connection_id=run.cluster_connection_id,
+            project_name=run.project_name,
         )
     except IntegrityError:
         db.rollback()

@@ -209,6 +209,17 @@
           </el-select>
         </el-form-item>
 
+        <el-form-item label="运行模式">
+          <el-radio-group v-model="spiderForm.schedule_mode">
+            <el-radio-button value="standalone">单机</el-radio-button>
+            <el-radio-button value="distributed">分布式</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+
+        <el-form-item v-if="spiderForm.schedule_mode === 'distributed'" label="Worker 数" required>
+          <el-input-number v-model="spiderForm.schedule_worker_count" :min="1" :max="64" controls-position="right" />
+        </el-form-item>
+
         <el-form-item label="调度设置（-s）">
           <KeyValueTable v-model="spiderForm.schedule_settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG" add-label="设置" />
         </el-form-item>
@@ -302,6 +313,8 @@ const spiderForm = reactive({
   schedule_misfire_policy: 'skip',
   schedule_misfire_grace_seconds: 3600,
   schedule_timeout_seconds: 3600,
+  schedule_mode: 'standalone',
+  schedule_worker_count: 1,
   schedule_target_kind: 'any',
   schedule_server_id: null,
   schedule_labels: [{ key: '', value: '' }],
@@ -364,6 +377,8 @@ const initForm = () => {
       schedule_misfire_policy: 'skip',
       schedule_misfire_grace_seconds: 3600,
       schedule_timeout_seconds: row.timeout_seconds ?? 3600,
+      schedule_mode: 'standalone',
+      schedule_worker_count: 1,
       schedule_target_kind: 'any',
       schedule_server_id: null,
       schedule_labels: [{ key: '', value: '' }],
@@ -399,6 +414,8 @@ const initForm = () => {
       schedule_misfire_policy: 'skip',
       schedule_misfire_grace_seconds: 3600,
       schedule_timeout_seconds: 3600,
+      schedule_mode: 'standalone',
+      schedule_worker_count: 1,
       schedule_target_kind: 'any',
       schedule_server_id: null,
       schedule_labels: [{ key: '', value: '' }],
@@ -430,6 +447,8 @@ const loadExistingSchedule = async (spiderId) => {
       spiderForm.schedule_misfire_policy = sched.misfire_policy || 'skip'
       spiderForm.schedule_misfire_grace_seconds = sched.misfire_grace_seconds ?? 3600
       spiderForm.schedule_timeout_seconds = sched.timeout_seconds ?? 3600
+      spiderForm.schedule_mode = sched.mode || 'standalone'
+      spiderForm.schedule_worker_count = sched.worker_count ?? (sched.mode === 'distributed' ? 2 : 1)
       spiderForm.schedule_args = sched.args || ''
       spiderForm.schedule_settings = rowsOrDefault(sched.settings)
       spiderForm.schedule_spider_args = rowsOrDefault(sched.spider_args)
@@ -489,6 +508,8 @@ const syncSchedule = async (spiderId) => {
       overlap_policy: spiderForm.schedule_overlap_policy || 'skip',
       misfire_policy: spiderForm.schedule_misfire_policy || 'skip',
       misfire_grace_seconds: spiderForm.schedule_misfire_grace_seconds ?? 3600,
+      mode: spiderForm.schedule_mode || 'standalone',
+      worker_count: spiderForm.schedule_mode === 'distributed' ? (spiderForm.schedule_worker_count || 1) : 1,
       enabled: true
     }
     if (spiderForm.schedule_args?.trim()) payload.args = spiderForm.schedule_args.trim()

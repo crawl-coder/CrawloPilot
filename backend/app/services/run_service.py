@@ -32,7 +32,10 @@ from typing import Any, Optional
 from app.core.config import settings as app_settings
 from app.core.time_utils import cn_now
 from app.models import (
-    DeployMode, Project, RunWorker, Server, Spider, SpiderStatus, TaskInstance, TaskStatus,
+    ClusterConnection, DeployMode, Project, RunWorker, Server, Spider, SpiderStatus, TaskInstance, TaskStatus,
+)
+from app.services.cluster_service import (
+    CLUSTER_REDIS_REF_PREFIX, default_project_name, validate_project_name,
 )
 from app.services.crawlo_command import setting_value
 
@@ -244,6 +247,12 @@ def create_run(
     attempt: int = 1,
     background_tasks=None,
     allow_local: bool = True,
+    mode: Optional[str] = None,
+    worker_count: Optional[int] = None,
+    cluster_connection_id: Optional[int] = None,
+    project_name: Optional[str] = None,
+    resume_from_run_id: Optional[int] = None,
+    checkpoint_dir: Optional[str] = None,
 ) -> dict:
     """创建一次运行。返回 dict（含 task_id / run_id / mode / ...，与旧 create_and_run_task 的返回兼容）。
 
@@ -271,6 +280,26 @@ def create_run(
 
     if revision_id is None and not use_latest_code:
         revision_id = _latest_revision_id(db, spider_id)
+
+    # ---- V3 P4 运行模式：standalone | distributed ----
+    mode_val = str(mode or "standalone").strip().lower()
+    if mode_val not in ("standalone", "distributed"):
+        raise RunCreateError("mode 只能是 standalone 或 distributed", 422)
+    if mode_val == "distributed":
+        if tgt is None:
+            raise RunCreateError("分布式运行必须指定运行目标（{\"server_id\": n} / {\"labels\": {...}} / {\"any\": true}）", 422)
+        if "node_id" in tgt:
+            raise RunCreateError("分布式运行不支持旧执行器节点，请使用服务器 / 标签 / 任意目标", 400)
+        if worker_count is None:
+            worker_count = 1
+        try:
+            worker_count = int(worker_count)
+        except (TypeError, ValueError):
+            raise RunCreateError("worker_count 必须是整数", 422)
+        if worker_count < 1 or worker_count > 64:
+            raise RunCreateError("worker_count 必须在 1..64 之间", 422)
+    else:
+        worker_count = 1
 
     # ---- "本地"（不选目标）：有在线的本机 Agent 时改为该服务器的 v1 运行（V3 P2） ----
     hint = None
@@ -330,6 +359,8 @@ def create_run(
         legacy_args=legacy_args, timeout_seconds=timeout_seconds, memory_limit=memory_limit, cpu_limit=cpu_limit,
         revision_id=revision_id, actor=actor, trigger=trigger, schedule_id=schedule_id,
         scheduled_for=scheduled_for, retry_of_run_id=retry_of_run_id, attempt=attempt,
+        mode=mode_val, worker_count=worker_count, cluster_connection_id=cluster_connection_id,
+        project_name=project_name, resume_from_run_id=resume_from_run_id, checkpoint_dir=checkpoint_dir,
     )
 
 
@@ -415,7 +446,8 @@ def resolve_run_revision(db, spider, project, *, revision_id: Optional[int] = No
 
 def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_args, timeout_seconds,
                    memory_limit, cpu_limit, revision_id, actor, trigger, schedule_id, scheduled_for,
-                   retry_of_run_id, attempt) -> dict:
+                   retry_of_run_id, attempt, mode="standalone", worker_count=1, cluster_connection_id=None,
+                   project_name=None, resume_from_run_id=None, checkpoint_dir=None) -> dict:
     """Agent v1 运行：只落库排队（QUEUED = PENDING 且 claimed_at 为空），由 v1 Agent 领取；不派发旧执行器。"""
     from app.services import code_revision as revisions
     from app.services import task_service
@@ -436,6 +468,32 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         server = _resolve_server(db, target["server_id"], team_id)
         if server.is_local and not task_service._is_admin(actor):
             raise RunCreateError(LOCAL_SERVER_ADMIN_ONLY_MESSAGE, 403)
+
+    distributed = mode == "distributed"
+    conn = None
+    if distributed:
+        conn = _resolve_cluster_connection(db, cluster_connection_id, team_id, actor)
+        if project_name is None:
+            project_name = default_project_name(project, spider)
+        else:
+            try:
+                project_name = validate_project_name(project_name)
+            except ValueError as e:
+                raise RunCreateError(str(e), 422)
+        _check_distributed_capacity(db, target, team_id, worker_count, actor=actor)
+        # 运行记录 settings 快照：只存集群连接引用占位符，绝不落 Redis 明文 / 密码
+        snap = dict(settings or {})
+        snap["PROJECT_NAME"] = project_name
+        snap["REDIS_URL"] = f"{CLUSTER_REDIS_REF_PREFIX}{conn.id}"
+        snap["CRON_ENABLED"] = False
+        compat = (app_settings.DISTRIBUTED_SERIALIZATION_COMPAT or "").strip()
+        if compat:
+            snap["QUEUE_SERIALIZATION_COMPAT"] = compat
+        settings = snap
+        if checkpoint_dir is not None:
+            checkpoint_dir = str(checkpoint_dir)[:512]
+    elif cluster_connection_id is not None:
+        raise RunCreateError("只有分布式运行支持 cluster_connection_id", 422)
 
     rev = resolve_run_revision(
         db, spider, project, revision_id=revision_id, use_latest_code=True,
@@ -473,21 +531,34 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         timeout_seconds=effective_timeout or 0,
         memory_limit=memory_limit,
         cpu_limit=cpu_limit,
-        distribution_mode="standalone",
+        distribution_mode="distributed" if distributed else "standalone",
+        worker_count=worker_count if distributed else 1,
+        redis_namespace=f"{project_name}:{spider.name}" if distributed else None,
+        cluster_connection_id=conn.id if conn is not None else None,
+        project_name=project_name if distributed else None,
+        resume_from_run_id=resume_from_run_id,
+        checkpoint_dir=checkpoint_dir,
     )
     from app.services.log_store import get_log_store
 
     task_service._guarded_insert(db, spider, run)
-    db.add(RunWorker(run_id=run.id, server_id=server.id if server else None, worker_id="w0",
-                     status=S.PENDING.value,
-                     log_path=get_log_store().relative_path(run.id, "w0", run.created_at)))
+    if distributed:
+        for i in range(worker_count):
+            wid = f"w{i}"
+            db.add(RunWorker(run_id=run.id, server_id=None, worker_id=wid, status=S.PENDING.value,
+                             log_path=get_log_store().relative_path(run.id, wid, run.created_at)))
+    else:
+        db.add(RunWorker(run_id=run.id, server_id=server.id if server else None, worker_id="w0",
+                         status=S.PENDING.value,
+                         log_path=get_log_store().relative_path(run.id, "w0", run.created_at)))
     db.commit()
     db.refresh(run)
     task_service._update_spider_run_stats(db, spider)
     return {
         "message": ((f"任务已排队，由本机 Agent（{server.name}）执行" if server.is_local
                      else f"任务已排队，等待服务器 {server.name} 的 Agent 领取") if server
-                    else "任务已排队，等待匹配的服务器 Agent 领取"),
+                    else ("分布式任务已排队，等待匹配的服务器 Agent 领取各 worker"
+                          if distributed else "任务已排队，等待匹配的服务器 Agent 领取")),
         "task_id": run.id,
         "run_id": run.id,
         "spider_id": spider.id,
@@ -498,7 +569,76 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         "timeout_seconds": effective_timeout,
         "revision_id": rev.id,
         "code_digest": rev.digest,
+        "distribution_mode": run.distribution_mode,
+        "worker_count": run.worker_count,
+        "cluster_connection_id": run.cluster_connection_id,
+        "project_name": run.project_name,
+        "workers": [f"w{i}" for i in range(run.worker_count or 1)] if distributed else ["w0"],
     }
+
+
+def _resolve_cluster_connection(db, cluster_connection_id, team_id, actor) -> ClusterConnection:
+    """解析分布式运行的集群连接：显式给出时校验存在 / 启用 / 可见 / 平台级仅管理员；
+    未给出时默认取该团队启用的团队级连接。"""
+    from app.services.task_service import _is_admin
+
+    if cluster_connection_id is not None:
+        try:
+            cid = int(cluster_connection_id)
+        except (TypeError, ValueError):
+            raise RunCreateError("cluster_connection_id 必须是整数", 422)
+        conn = db.get(ClusterConnection, cid)
+        if conn is None:
+            raise RunCreateError("集群连接不存在", 404)
+        if conn.team_id is None:
+            if not _is_admin(actor):
+                raise RunCreateError("平台级集群连接仅平台管理员可选择", 403)
+        elif team_id is None or int(conn.team_id) != int(team_id):
+            raise RunCreateError("集群连接不存在", 404)
+        if not conn.is_active:
+            raise RunCreateError("集群连接已停用", 400)
+        return conn
+    conn = (db.query(ClusterConnection)
+            .filter(ClusterConnection.team_id == team_id, ClusterConnection.is_active == True)  # noqa: E712
+            .order_by(ClusterConnection.id).first())
+    if conn is None:
+        raise RunCreateError("该团队未配置可用的集群连接（请先创建团队级集群连接，或由管理员显式指定平台级连接）", 400)
+    return conn
+
+
+def _check_distributed_capacity(db, target: dict, team_id: Optional[int], worker_count: int, actor=None) -> None:
+    """校验目标（服务器 / 标签 / 任意）按服务器槽位能满足 N 个 worker。"""
+    from app.services import agent_v1
+
+    if "server_id" in target:
+        server = db.get(Server, int(target["server_id"]))
+        if server is None:
+            raise RunCreateError("服务器不存在", 404)
+        free = agent_v1.server_capacity(server) - agent_v1.server_held_count(db, server)
+        if free < worker_count:
+            raise RunCreateError(
+                f"目标服务器 {server.name} 空闲槽位不足：需要 {worker_count} 个 worker，可用 {max(free, 0)}", 409)
+        return
+    wanted = target.get("labels") if isinstance(target, dict) else None
+    servers = db.query(Server).filter(Server.admin_state == "active", Server.is_local.is_(False)).all()
+    total = 0
+    for server in servers:
+        if not server_visible_to_team(server, team_id):
+            continue
+        if wanted:
+            have = server.labels if isinstance(server.labels, dict) else {}
+            if not all(k in have and str(have[k]) == str(v) for k, v in wanted.items()):
+                continue
+        caps = server.capabilities or {}
+        runtimes = caps.get("runtimes") or ["venv"]
+        if "venv" not in runtimes:
+            continue
+        free = agent_v1.server_capacity(server) - agent_v1.server_held_count(db, server)
+        if free > 0:
+            total += free
+    if total < worker_count:
+        raise RunCreateError(
+            f"目标可用空闲槽位不足：需要 {worker_count} 个 worker，可用 {total}（可按目标分布的服务器槽位）", 409)
 
 
 def run_target_of(run: TaskInstance) -> Optional[dict]:

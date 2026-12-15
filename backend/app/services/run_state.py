@@ -137,7 +137,10 @@ def transition(db, run_id, from_set, to, *, commit: bool = True, event: Optional
     if "desired_state" in values:
         values.setdefault("desired_state_at", now)
 
-    prev = db.query(TaskInstance.status).filter(TaskInstance.id == rid).scalar()
+    prev_row = db.query(TaskInstance.status, TaskInstance.distribution_mode).filter(
+        TaskInstance.id == rid).first()
+    prev = prev_row[0] if prev_row is not None else None
+    is_distributed = prev_row is not None and (prev_row[1] or "standalone") == "distributed"
     stmt = update(TaskInstance).where(TaskInstance.id == rid, TaskInstance.status.in_(list(states)))
     if where is not None:
         stmt = stmt.where(where)
@@ -157,13 +160,32 @@ def transition(db, run_id, from_set, to, *, commit: bool = True, event: Optional
             .execution_options(synchronize_session=False)
         )
 
-    worker_values = {"status": to.value, "updated_at": now}
-    if to in (S.RUNNING, S.PAUSED):
-        worker_values["last_heartbeat_at"] = now
-    if fields.get("exit_code") is not None:
-        worker_values["exit_code"] = fields["exit_code"]
-    db.execute(update(RunWorker).where(RunWorker.run_id == rid).values(**worker_values)
-               .execution_options(synchronize_session=False))
+    if not is_distributed:
+        # 单机运行：worker 状态跟随 run 状态（原行为）；分布式运行各 worker 状态独立，由聚合逻辑维护
+        worker_values = {"status": to.value, "updated_at": now}
+        if to in (S.RUNNING, S.PAUSED):
+            worker_values["last_heartbeat_at"] = now
+        if fields.get("exit_code") is not None:
+            worker_values["exit_code"] = fields["exit_code"]
+        db.execute(update(RunWorker).where(RunWorker.run_id == rid).values(**worker_values)
+                   .execution_options(synchronize_session=False))
+    else:
+        # 分布式：进入 STOPPING 时把尚未被领取的 worker 直接记为 CANCELLED，避免聚合永远等不到它们；
+        # run 进入终态（取消 / 失联 / 宽限收敛）时把尚未终态的 worker 同步为该终态。
+        if to == S.STOPPING:
+            db.execute(update(RunWorker)
+                       .where(RunWorker.run_id == rid, RunWorker.server_id.is_(None),
+                              RunWorker.status == "pending")
+                       .values(status=S.CANCELLED.value, updated_at=now)
+                       .execution_options(synchronize_session=False))
+        elif to in TERMINAL_STATUSES:
+            terminal_values = ("success", "failed", "timeout", "cancelled", "lost")
+            db.execute(update(RunWorker)
+                       .where(RunWorker.run_id == rid,
+                              or_(RunWorker.status.is_(None),
+                                  RunWorker.status.notin_(list(terminal_values))))
+                       .values(status=to.value, updated_at=now)
+                       .execution_options(synchronize_session=False))
 
     payload = {
         "run_id": rid,

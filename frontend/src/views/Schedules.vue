@@ -296,6 +296,18 @@
           </el-select>
         </el-form-item>
 
+        <el-form-item label="运行模式">
+          <el-radio-group v-model="createForm.mode">
+            <el-radio-button value="standalone">单机</el-radio-button>
+            <el-radio-button value="distributed">分布式</el-radio-button>
+          </el-radio-group>
+          <div class="hint">分布式按调度创建 N 个 worker 的运行（团队级默认集群连接）；单机 = 1 个 worker。</div>
+        </el-form-item>
+
+        <el-form-item v-if="createForm.mode === 'distributed'" label="Worker 数" required>
+          <el-input-number v-model="createForm.worker_count" :min="1" :max="64" controls-position="right" />
+        </el-form-item>
+
         <el-form-item label="Crawlo 设置">
           <KeyValueTable v-model="createForm.settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG（留空用默认）" add-label="设置（-s）" />
         </el-form-item>
@@ -484,6 +496,8 @@ const createForm = reactive({
   timeout_seconds: 3600,
   revision_policy: 'follow_current',
   pinned_revision_id: null,
+  mode: 'standalone',
+  worker_count: 1,
   target_kind: 'any',
   server_id: null,
   labels: [{ key: '', value: '' }],
@@ -559,6 +573,8 @@ const resetFormExtras = () => {
   createForm.timeout_seconds = 3600
   createForm.revision_policy = 'follow_current'
   createForm.pinned_revision_id = null
+  createForm.mode = 'standalone'
+  createForm.worker_count = 1
   previewRuns.value = []
 }
 
@@ -601,6 +617,8 @@ const openEdit = (row) => {
   createForm.timeout_seconds = row.timeout_seconds ?? 3600
   createForm.revision_policy = row.revision_policy || 'follow_current'
   createForm.pinned_revision_id = row.pinned_revision_id ?? null
+  createForm.mode = row.mode || 'standalone'
+  createForm.worker_count = row.worker_count ?? (createForm.mode === 'distributed' ? 2 : 1)
   previewRuns.value = []
   const target = row.target || null
   if (target?.server_id != null) {
@@ -679,7 +697,13 @@ const submitCreate = async () => {
     ElMessage.warning('请选择固定版本')
     return
   }
+  if (createForm.mode === 'distributed' && (!createForm.worker_count || createForm.worker_count < 1)) {
+    ElMessage.warning('Worker 数至少为 1')
+    return
+  }
   const payload = {
+    mode: createForm.mode || 'standalone',
+    worker_count: createForm.mode === 'distributed' ? createForm.worker_count : 1,
     schedule_type: createForm.schedule_type,
     timezone: createForm.timezone || 'Asia/Shanghai',
     overlap_policy: createForm.overlap_policy,

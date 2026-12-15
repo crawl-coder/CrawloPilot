@@ -51,6 +51,14 @@ def _mode_value(task) -> str:
     return dm.value if hasattr(dm, "value") else str(dm)
 
 
+def _is_v1_agent_task(task) -> bool:
+    """Agent 协议 v1 运行（含分布式；旧 Agent / SSH / Docker / 本地走原执行器）"""
+    if getattr(task, "distribution_mode", None) == "distributed":
+        return True
+    return (_mode_value(task) == "agent" and getattr(task, "node_id", None) is None
+            and (getattr(task, "server_id", None) is not None or getattr(task, "target", None) is not None))
+
+
 # 单次日志请求最多返回的行数
 MAX_LOG_TAIL = 10000
 
@@ -165,6 +173,14 @@ async def pause_task(
     # 检查任务状态
     if task.status != TaskStatus.RUNNING:
         raise HTTPException(status_code=400, detail=f"Cannot pause task in {task.status} status")
+
+    # V3 P4：Agent v1（含分布式）暂停只写 desired_state，由 pending_commands 下发 pause / cluster pause
+    if _is_v1_agent_task(task):
+        task.desired_state = "pause"
+        task.desired_state_at = cn_now()
+        db.commit()
+        return {"message": "已请求暂停（等待 Agent 执行 cluster pause / SIGSTOP）", "task_id": str(task_id),
+                "desired_state": "pause"}
     
     executor = _get_executor_for_task(task)
     from app.services.executor_protocol import supports_pause
@@ -197,6 +213,14 @@ async def resume_task(
     # 检查任务状态
     if task.status != TaskStatus.PAUSED:
         raise HTTPException(status_code=400, detail=f"Cannot resume task in {task.status} status")
+
+    # V3 P4：Agent v1（含分布式）恢复只写 desired_state，由 pending_commands 下发 resume / cluster resume
+    if _is_v1_agent_task(task):
+        task.desired_state = "run"
+        task.desired_state_at = cn_now()
+        db.commit()
+        return {"message": "已请求恢复（等待 Agent 执行 cluster resume / SIGCONT）", "task_id": str(task_id),
+                "desired_state": "run"}
     
     executor = _get_executor_for_task(task)
     from app.services.executor_protocol import supports_pause

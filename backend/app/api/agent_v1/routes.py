@@ -34,6 +34,7 @@ _NO_AUDIT = "Agent 协议 v1 内部通信（节点令牌，高频；状态变化
 class RunReport(BaseModel):
     run_id: int
     attempt: int = Field(ge=1)
+    worker_id: Optional[str] = Field(default=None, max_length=64)
     state: Literal["preparing", "running", "paused", "stopping", "exited"]
     pid: Optional[int] = None
     log_offset: Optional[int] = Field(default=None, ge=0)
@@ -42,6 +43,7 @@ class RunReport(BaseModel):
 class RunRef(BaseModel):
     run_id: int
     attempt: int = Field(ge=1)
+    worker_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class EnrollIn(BaseModel):
@@ -94,6 +96,7 @@ class EventIn(BaseModel):
 
 class EventsIn(BaseModel):
     attempt: int = Field(ge=1)
+    worker_id: Optional[str] = Field(default=None, max_length=64)
     events: List[EventIn] = Field(min_length=1, max_length=100)
 
 
@@ -213,7 +216,7 @@ async def claim(data: ClaimIn, request: Request, principal: AgentPrincipal = Dep
     wait = max(0, min(int(data.wait_s), int(settings.AGENT_CLAIM_MAX_WAIT_SECONDS)))
     interval = max(0.05, float(settings.AGENT_CLAIM_POLL_INTERVAL_SECONDS))
     deadline = time.monotonic() + wait
-    holding = [(h.run_id, h.attempt) for h in data.holding]
+    holding = [(h.run_id, h.attempt, h.worker_id or "w0") for h in data.holding]
     while True:
         result = await run_in_threadpool(svc.claim_once, SessionLocal, principal.server_id,
                                          data.slots_free, holding)
@@ -248,13 +251,13 @@ def download_artifact(sha256: str, request: Request, principal: AgentPrincipal =
 def post_events(run_id: int, data: EventsIn, principal: AgentPrincipal = Depends(agent_principal),
                 db: Session = Depends(get_db)):
     events = [e.model_dump() for e in data.events]
-    return svc.post_events(db, principal.server_id, run_id, data.attempt, events)
+    return svc.post_events(db, principal.server_id, run_id, data.attempt, events, worker_id=data.worker_id)
 
 
-def _append_logs(server_id, run_id, attempt, offset, body):
+def _append_logs(server_id, run_id, attempt, offset, body, worker_id=None):
     db = SessionLocal()
     try:
-        return svc.append_logs(db, server_id, run_id, attempt, offset, body)
+        return svc.append_logs(db, server_id, run_id, attempt, offset, body, worker_id=worker_id)
     finally:
         db.close()
 
@@ -262,14 +265,16 @@ def _append_logs(server_id, run_id, attempt, offset, body):
 @router.put("/runs/{run_id}/logs")
 @no_audit(_NO_AUDIT)
 async def put_logs(run_id: int, request: Request, attempt: int = Query(..., ge=1), offset: int = Query(..., ge=0),
+                   worker_id: Optional[str] = Query(None, max_length=64),
                    principal: AgentPrincipal = Depends(agent_principal)):
-    """日志分块（请求体为原始字节，Content-Type: application/octet-stream）"""
+    """日志分块（请求体为原始字节，Content-Type: application/octet-stream）。
+    分布式运行用 worker_id 查询参数指定 worker（缺省 w0）。"""
     limit = settings.AGENT_LOG_CHUNK_MAX_BYTES
     length = request.headers.get("Content-Length")
     if length and length.isdigit() and int(length) > limit:
         raise AgentError(413, "log_chunk_too_large", f"单次最多 {limit} 字节", max_bytes=limit)
     body = await request.body()
-    return await run_in_threadpool(_append_logs, principal.server_id, run_id, attempt, offset, body)
+    return await run_in_threadpool(_append_logs, principal.server_id, run_id, attempt, offset, body, worker_id)
 
 
 # ==================== 发布包 ====================

@@ -401,6 +401,10 @@ def retry_run(db, task, actor=None, use_latest_code: bool = False, background_ta
         retry_of_run_id=task.id,
         attempt=attempt,
         revision_id=None if use_latest_code else task.revision_id,
+        mode=(task.distribution_mode or "standalone"),
+        worker_count=task.worker_count or 1,
+        cluster_connection_id=task.cluster_connection_id,
+        project_name=task.project_name,
     )
 
 

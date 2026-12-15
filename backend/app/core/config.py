@@ -223,6 +223,8 @@ class Settings(BaseSettings):
     AGENT_LOG_CHUNK_MAX_BYTES: int = 1024 * 1024   # 单次日志上传的最大字节数（超出 413）
     # 成功判定：exit_code==0 且结束原因属于该集合（逗号分隔，支持末尾 * 前缀匹配）
     AGENT_SUCCESS_REASONS: str = "finished,closespider_*"
+    # V3 P4 分布式运行：队列序列化兼容开关（空 = 不传 -s QUEUE_SERIALIZATION_COMPAT；如设为 v1 则所有分布式运行附带）
+    DISTRIBUTED_SERIALIZATION_COMPAT: str = ""
 
     # V3 P2 运行日志与实时推送（app/services/log_store.py、GET /runs/{id}/logs、/runs/{id}/events）
     # 运行日志根目录：logs/{yyyymm}/run_{id}/{worker}.log。空 = {UPLOAD_DIR}/logs

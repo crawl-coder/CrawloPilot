@@ -40,6 +40,9 @@ class ScheduleCreate(BaseModel):
     run_at: Optional[datetime] = None
     timezone: str = "Asia/Shanghai"
     timeout_seconds: int = 3600
+    # V3 P4 分布式调度：mode=standalone|distributed；worker_count 仅分布式生效
+    mode: str = "standalone"
+    worker_count: Optional[int] = 1
     # V3 P4 调度引擎选项
     overlap_policy: str = "skip"             # skip | queue | allow
     misfire_policy: str = "skip"             # skip | run_once
@@ -65,6 +68,8 @@ class ScheduleUpdate(BaseModel):
     run_at: Optional[datetime] = None
     timezone: Optional[str] = None
     timeout_seconds: Optional[int] = None
+    mode: Optional[str] = None
+    worker_count: Optional[int] = None
     overlap_policy: Optional[str] = None
     misfire_policy: Optional[str] = None
     misfire_grace_seconds: Optional[int] = None
@@ -94,6 +99,8 @@ class ScheduleOut(BaseModel):
     run_at: Optional[datetime] = None
     timezone: str
     timeout_seconds: int
+    mode: str = "standalone"
+    worker_count: Optional[int] = 1
     overlap_policy: str = "skip"
     misfire_policy: str = "skip"
     misfire_grace_seconds: int = 3600
@@ -207,6 +214,24 @@ def _validate_policies(overlap_policy, misfire_policy, misfire_grace_seconds):
             raise HTTPException(status_code=400, detail="misfire_grace_seconds 超出范围（0..2592000）")
 
 
+def _validate_mode(worker_mode, worker_count):
+    """校验调度运行模式与 worker 数，返回 (mode, worker_count)"""
+    mode = (worker_mode or "standalone").strip().lower()
+    if mode not in ("standalone", "distributed"):
+        raise HTTPException(status_code=400, detail="mode 只能是 standalone 或 distributed")
+    if worker_count is None:
+        worker_count = 1
+    try:
+        wc = int(worker_count)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="worker_count 必须是整数")
+    if mode == "standalone":
+        wc = 1
+    elif wc < 1 or wc > 64:
+        raise HTTPException(status_code=400, detail="worker_count 必须在 1..64 之间")
+    return mode, wc
+
+
 def _validate_revision_policy(db, project_id, revision_policy, pinned_revision_id,
                               spider_id=None):
     """校验 revision_policy / pinned_revision_id（P4 只建列与校验；运行仍用当前版本）"""
@@ -247,6 +272,10 @@ def _apply_payload(sched: Schedule, payload: dict):
         sched.timezone = payload["timezone"]
     if "timeout_seconds" in payload and payload["timeout_seconds"] is not None:
         sched.timeout_seconds = payload["timeout_seconds"]
+    if "mode" in payload and payload["mode"] is not None:
+        sched.mode = payload["mode"]
+    if "worker_count" in payload and payload["worker_count"] is not None:
+        sched.worker_count = payload["worker_count"]
     if "description" in payload:
         sched.description = payload["description"]
     if "enabled" in payload:
@@ -300,6 +329,8 @@ def _serialize(sched: Schedule) -> ScheduleOut:
         run_at=sched.run_at,
         timezone=sched.timezone or "Asia/Shanghai",
         timeout_seconds=sched.timeout_seconds if sched.timeout_seconds is not None else 3600,
+        mode=sched.mode or "standalone",
+        worker_count=sched.worker_count if sched.worker_count is not None else 1,
         overlap_policy=sched.overlap_policy or "skip",
         misfire_policy=sched.misfire_policy or "skip",
         misfire_grace_seconds=(sched.misfire_grace_seconds
@@ -501,6 +532,7 @@ async def create_schedule(
         require_future_once=data.enabled,
     )
     _validate_policies(data.overlap_policy, data.misfire_policy, data.misfire_grace_seconds)
+    sched_mode, sched_workers = _validate_mode(data.mode, data.worker_count)
     revision_policy, pinned_revision_id = _validate_revision_policy(
         db, spider.project_id, data.revision_policy, data.pinned_revision_id, spider_id=spider.id)
 
@@ -522,6 +554,8 @@ async def create_schedule(
         run_at=_to_cn_naive(data.run_at, data.timezone) if data.schedule_type == "once" and data.run_at else None,
         timezone=data.timezone,
         timeout_seconds=data.timeout_seconds,
+        mode=sched_mode,
+        worker_count=sched_workers,
         overlap_policy=data.overlap_policy,
         misfire_policy=data.misfire_policy,
         misfire_grace_seconds=data.misfire_grace_seconds,
@@ -615,6 +649,12 @@ async def update_schedule(
         db, sched.project_id, eff_policy, eff_pinned, spider_id=sched.spider_id)
     payload["revision_policy"] = eff_policy
     payload["pinned_revision_id"] = eff_pinned
+    if "mode" in payload or "worker_count" in payload:
+        eff_mode, eff_workers = _validate_mode(
+            payload.get("mode", sched.mode or "standalone"),
+            payload.get("worker_count", sched.worker_count))
+        payload["mode"] = eff_mode
+        payload["worker_count"] = eff_workers
     if "target" in payload:
         changes["target"] = {"from": sched.target, "to": payload["target"]}
         team_id = sched.project.team_id if sched.project else sched.team_id
