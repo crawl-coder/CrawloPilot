@@ -9,7 +9,7 @@
  * 达到最大重连次数。重连间隔指数退避并有上限。
  */
 
-const TERMINAL_STATUSES = ['success', 'failed', 'cancelled', 'timeout']
+const TERMINAL_STATUSES = ['success', 'failed', 'cancelled', 'timeout', 'lost']
 const AUTH_FAILED_CODE = 4401
 
 class TaskWebSocket {

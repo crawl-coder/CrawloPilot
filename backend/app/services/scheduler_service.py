@@ -18,7 +18,7 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.core.database import SessionLocal
-from app.models import Schedule, ScheduleType, TaskInstance, TaskStatus
+from app.models import Schedule, ScheduleType, TaskInstance
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +237,7 @@ class SchedulerService:
     def _fire_schedule(self, schedule_id: int, ignore_enabled: bool = False, expected_run_at=None) -> dict:
         """触发一次调度，返回 {"ok": bool, "task_id"?, "mode"?, "reason"?}"""
         db = SessionLocal()
+        fire_slot = expected_run_at or cn_now()
         try:
             sched = db.query(Schedule).get(schedule_id)
             if not sched:
@@ -244,10 +245,16 @@ class SchedulerService:
             if not ignore_enabled and not sched.enabled:
                 return {"ok": False, "reason": "调度已停用"}
 
-            # 并发守卫：同调度运行中/等待任务数 >= max_concurrency 则跳过
+            # 周期触发用当前时刻占幂等槽位；run-now 传 None（唯一约束允许多个 NULL，不撞周期触发）
+            if expected_run_at is None and not ignore_enabled:
+                expected_run_at = cn_now()
+            fire_slot = expected_run_at or cn_now()
+
+            # 并发守卫：同调度活跃任务数 >= max_concurrency 则跳过（心跳超期的僵尸不计入）
+            from app.services.run_state import counted_active_filter
             running = db.query(TaskInstance).filter(
                 TaskInstance.schedule_id == schedule_id,
-                TaskInstance.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
+                counted_active_filter(),
             ).count()
             if running >= (sched.max_concurrency or 1):
                 reason = (
@@ -255,11 +262,8 @@ class SchedulerService:
                     f"已达上限 {sched.max_concurrency or 1}"
                 )
                 logger.warning(f"调度 {schedule_id} 触发被拦截: {reason}")
+                _record_fire(schedule_id, fire_slot, "skipped_overlap", message=reason)
                 return {"ok": False, "reason": reason, "blocked": True}
-
-            # 周期触发用当前时刻占幂等槽位；run-now 传 None（MySQL 唯一索引允许多个 NULL，不撞周期触发）
-            if expected_run_at is None and not ignore_enabled:
-                expected_run_at = cn_now()
             from app.services.task_service import create_and_run_task
             # 任务参数：优先调度自身的附加配置（args/env），兼容旧 spider.schedule_config
             sched_cfg = sched.retry_strategy or {}
@@ -303,6 +307,7 @@ class SchedulerService:
                 f"调度 {schedule_id} 触发成功: task={result['task_id']}, "
                 f"mode={result.get('mode')}"
             )
+            _record_fire(schedule_id, fire_slot, "created", run_id=result["task_id"])
             return {"ok": True, "task_id": result["task_id"], "mode": result.get("mode")}
         except Exception as e:
             logger.error(f"调度 {schedule_id} 触发失败: {e}", exc_info=not isinstance(e, ValueError))
@@ -311,9 +316,27 @@ class SchedulerService:
             if sched:
                 sched.last_run_status = "failed"
                 db.commit()
-            return {"ok": False, "reason": str(e) or e.__class__.__name__, "blocked": "并发守卫" in str(e)}
+            blocked = "并发守卫" in str(e)
+            _record_fire(schedule_id, fire_slot,
+                         "skipped_overlap" if blocked else "failed", message=str(e) or e.__class__.__name__)
+            return {"ok": False, "reason": str(e) or e.__class__.__name__, "blocked": blocked}
         finally:
             db.close()
+
+
+def _record_fire(schedule_id: int, scheduled_for, outcome: str, run_id=None, message: str = None):
+    """写一条调度触发记录（schedule_fire，计划 4.3）：created / skipped_overlap / failed。失败不影响触发本身。"""
+    from app.models import ScheduleFire
+    db = SessionLocal()
+    try:
+        db.add(ScheduleFire(schedule_id=schedule_id, scheduled_for=scheduled_for, outcome=outcome,
+                            run_id=run_id, message=(message or None) and message[:2000], created_at=cn_now()))
+        db.commit()
+    except Exception as e:
+        logger.warning(f"写调度触发记录失败 schedule={schedule_id}: {e}")
+        db.rollback()
+    finally:
+        db.close()
 
 
 _scheduler_service: SchedulerService = None

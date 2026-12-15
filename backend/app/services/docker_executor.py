@@ -29,7 +29,8 @@ from dataclasses import dataclass, field
 from threading import Thread
 
 from app.core.database import SessionLocal
-from app.models import TaskInstance, TaskStatus, Spider, DeployMode
+from app.models import TaskInstance, TaskStatus, DeployMode
+from app.services import run_state
 from app.services.docker_service import DockerService
 from app.services.crawlo_command import build_run_command, project_subdir
 from app.services.crawlo_metrics import parse_metrics, judge_result
@@ -281,6 +282,7 @@ class DockerExecutor:
         )
 
         try:
+            run_state.mark_claimed(config.task_id)  # QUEUED → PREPARING
             docker = DockerService(
                 docker_host=config.docker_host
                 or f"tcp://{config.node_host}:{config.node_port}"
@@ -373,8 +375,15 @@ class DockerExecutor:
                 "image": tag,
             }
 
-            # 4. 更新数据库状态
-            self._update_task_started(config.task_id, container_id)
+            # 4. 更新数据库状态：PENDING → RUNNING；准备期间任务已被取消 / 判定终态时立即删除容器
+            if not self._update_task_started(config.task_id, container_id):
+                logger.warning(f"[{config.task_id}] 任务已不在活跃状态，删除刚启动的容器")
+                try:
+                    docker.remove_container(container_id, force=True)
+                except Exception as e:
+                    logger.warning(f"[{config.task_id}] 删除容器失败: {e}")
+                self.active_tasks.pop(config.task_id, None)
+                return config.task_id
 
             # 5. 启动监控线程
             Thread(
@@ -410,6 +419,7 @@ class DockerExecutor:
             exit_code = None
             status = TaskStatus.TIMEOUT
             probe_failures = 0
+            last_beat = 0.0
 
             while deadline is None or time.time() < deadline:
                 try:
@@ -434,6 +444,10 @@ class DockerExecutor:
                     exit_code = info.get("exit_code")
                     status = None  # 收集日志后按退出码 + Crawlo 关闭原因判定
                     break
+                # 容器在跑：按间隔写心跳（查询失败时不写，reaper 据此判 LOST）
+                if time.time() - last_beat >= settings.RUN_HEARTBEAT_INTERVAL_SECONDS:
+                    run_state.heartbeat(config.task_id)
+                    last_beat = time.time()
                 time.sleep(5)
 
             if status == TaskStatus.TIMEOUT:
@@ -471,6 +485,8 @@ class DockerExecutor:
                 container_id=container_id,
                 logs=logs_text,
                 error_message=error_message,
+                exit_code=exit_code,
+                finish_reason=metrics.reason,
             )
             logger.info(
                 f"[{config.task_id}] Docker 任务完成: status={status.value}, "
@@ -598,29 +614,21 @@ class DockerExecutor:
                 pass
         return "无日志（容器可能已清理）"
 
-    def _update_task_started(self, task_id: str, container_id: str):
-        db = SessionLocal()
-        try:
-            task = db.query(TaskInstance).filter(TaskInstance.id == int(task_id)).first()
-            if task:
-                task.status = TaskStatus.RUNNING
-                task.deploy_mode = DeployMode.DOCKER
-                task.container_id = container_id
-                task.started_at = task.started_at or cn_now()
-                db.commit()
-        except Exception as e:
-            logger.error(f"更新 Docker 任务启动状态失败: {e}")
-            db.rollback()
-        finally:
-            db.close()
+    def has_task(self, task_id: str) -> bool:
+        """是否持有任务的容器句柄（停止前判断；找不到时不改状态，返回 409）"""
+        return str(task_id) in self.active_tasks
+
+    def _update_task_started(self, task_id: str, container_id: str) -> bool:
+        """PENDING → RUNNING（经 run_state）；返回是否生效"""
+        return run_state.set_running(task_id, deploy_mode=DeployMode.DOCKER, container_id=container_id)
 
     def _task_is_cancelled(self, task_id: str) -> bool:
-        """检查任务是否已被显式取消（供监控线程避免覆盖取消状态）"""
+        """检查任务是否已被显式取消 / 正在停止（供监控线程避免覆盖取消状态）"""
         try:
             db = SessionLocal()
             try:
                 task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
-                return bool(task and task.status == TaskStatus.CANCELLED)
+                return bool(task and task.status in (TaskStatus.CANCELLED, TaskStatus.STOPPING))
             finally:
                 db.close()
         except Exception:
@@ -637,47 +645,15 @@ class DockerExecutor:
         container_id: str = None,
         logs: str = None,
         error_message: str = None,
+        **kwargs,
     ):
-        """更新任务完成信息（统一经 TaskStateStore，原子终态保护）"""
-        from app.services.task_state_store import get_task_state_store
-        updated = get_task_state_store().complete_task(
+        """写终态（经 run_state.complete_run：条件 UPDATE，终态不可覆盖；爬虫 / 调度统计由其统一回写）"""
+        return run_state.complete_run(
             task_id, status, finished_at,
             pages_crawled, items_scraped, errors_count, error_message,
             deploy_mode=DeployMode.DOCKER,
-            container_id=container_id, logs=logs, log_dir=LOGS_DIR,
+            container_id=container_id, logs=logs, log_dir=LOGS_DIR, **kwargs,
         )
-        if updated:
-            from app.core.database import SessionLocal as _SL
-            db = _SL()
-            try:
-                task = db.query(TaskInstance).filter(
-                    TaskInstance.id == int(task_id)
-                ).first()
-                if task:
-                    self._update_spider_stats(db, task, status)
-            finally:
-                db.close()
-        return updated
-
-    def _update_spider_stats(self, db, task: TaskInstance, status: TaskStatus):
-        """同步爬虫运行统计"""
-        try:
-            if not task.spider_id:
-                return
-            spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
-            if not spider:
-                return
-            spider.last_run_at = cn_now()
-            spider.last_run_status = status.value
-            if status == TaskStatus.SUCCESS:
-                spider.success_count = (spider.success_count or 0) + 1
-            elif status in (TaskStatus.FAILED, TaskStatus.TIMEOUT):
-                spider.error_count = (spider.error_count or 0) + 1
-            db.commit()
-            logger.info(f"任务 {task.id} 已更新爬虫统计: {spider.name} -> {status.value}")
-        except Exception as e:
-            logger.error(f"更新爬虫统计失败: {e}")
-            db.rollback()
 
     def _delayed_cleanup(self, task_id: str):
         time.sleep(self.RETENTION_SECONDS)

@@ -1,7 +1,7 @@
 """
 告警规则引擎（Wave C）
 
-事件驱动：task_updater / node_service / task_reconciler 在关键状态变更时调用
+事件驱动：run_state（终态 / reaper 判定 LOST）/ node_service 在关键状态变更时调用
 `evaluate_rules(event_type, payload)`，引擎遍历匹配规则并触发告警。
 
 规则冷却：同一规则在 cooldown_minutes 内不重复触发。

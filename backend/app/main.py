@@ -35,17 +35,28 @@ def _run_node_health_check():
         db.close()
 
 
-async def _task_state_reaper_loop():
-    """后台 TaskStateStore 心跳 reaper：每 90s 检查心跳过期的 running 任务"""
+async def _run_reaper_loop():
+    """V3 P1 运行回收（app/services/run_reaper.py）：心跳超期 → LOST、排队 / 准备超时 → FAILED、
+    STOPPING 宽限期收敛。首轮即启动对账（取代原 task_reconciler 只在启动时跑一次的逻辑）。"""
+    from app.services.run_reaper import RunReaper
+    reaper = RunReaper()
     while True:
         try:
-            from app.core.redis import is_redis_available
-            if is_redis_available():
-                from app.services.task_state_store import get_task_state_store
-                await asyncio.to_thread(get_task_state_store().check_stale_tasks)
+            await asyncio.to_thread(reaper.tick)
         except Exception as e:
-            logger.warning(f"TaskStateStore reaper 失败: {e}")
-        await asyncio.sleep(90)
+            logger.warning(f"运行回收（reaper）失败: {e}")
+        await asyncio.sleep(max(5, settings.RUN_REAPER_INTERVAL_SECONDS))
+
+
+async def _artifact_gc_loop():
+    """代码包（code_revision）按引用计数 + 保留天数回收；顺带清理终态任务工作目录与过期 event_outbox"""
+    while True:
+        try:
+            from app.services.run_reaper import gc_tick
+            await asyncio.to_thread(gc_tick)
+        except Exception as e:
+            logger.warning(f"代码包回收失败: {e}")
+        await asyncio.sleep(max(60, settings.ARTIFACT_GC_INTERVAL_SECONDS))
 
 
 async def _node_health_monitor_loop():
@@ -150,24 +161,16 @@ async def lifespan(app: FastAPI):
         yield
         return
 
-    # 启动告警引擎（Wave C）：必须在启动对账之前注册，否则对账收敛僵尸任务发布的事件无人处理
+    # 启动告警引擎（Wave C）：必须在 reaper 之前注册，否则首轮收敛僵尸任务发布的事件无人处理
     try:
         from app.services.alert_engine import init_alert_engine
         init_alert_engine()
     except Exception as e:
         logger.warning(f"告警引擎启动失败（不影响正常运行）: {e}")
 
-    # 启动任务对账：扫描遗留 PENDING/RUNNING 任务，收敛僵尸（A1+A2）
-    try:
-        from app.core.database import SessionLocal
-        from app.services.task_reconciler import reconcile_tasks
-        recon_db = SessionLocal()
-        try:
-            reconcile_tasks(recon_db)
-        finally:
-            recon_db.close()
-    except Exception as e:
-        logger.warning(f"任务对账失败（不影响正常启动）: {e}")
+    # 运行回收（reaper）：首轮即启动对账（原 task_reconciler），之后周期执行
+    reaper_task = asyncio.create_task(_run_reaper_loop())
+    artifact_gc_task = asyncio.create_task(_artifact_gc_loop())
 
     # 启动节点健康检查后台任务
     health_task = asyncio.create_task(_node_health_monitor_loop())
@@ -188,9 +191,6 @@ async def lifespan(app: FastAPI):
     from app.core.redis import init_redis
     init_redis()
 
-    # 启动 TaskStateStore 心跳 reaper（Wave D：定期检查心跳过期的 running 任务）
-    reaper_task = asyncio.create_task(_task_state_reaper_loop())
-
     yield
 
     # 关闭时清理执行器
@@ -198,6 +198,7 @@ async def lifespan(app: FastAPI):
         health_task.cancel()
         log_cleanup_task.cancel()
         reaper_task.cancel()
+        artifact_gc_task.cancel()
         scheduler_service.shutdown()
     except Exception as e:
         logger.warning(f"cleanup was interrupted: {e}")

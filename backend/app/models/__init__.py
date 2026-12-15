@@ -1,5 +1,5 @@
 from app.core.database import Base
-from sqlalchemy import Column, BigInteger, String, Text, DateTime, Enum, Boolean, ForeignKey, JSON, DECIMAL, Integer, UniqueConstraint, Float
+from sqlalchemy import Column, BigInteger, String, Text, DateTime, Enum, Boolean, ForeignKey, JSON, DECIMAL, Integer, UniqueConstraint, Float, Index
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.core.time_utils import cn_now
@@ -286,13 +286,20 @@ class Schedule(Base):
 
 
 class TaskStatus(str, enum.Enum):
+    """运行状态（V3 P1：值沿用旧枚举，只新增 STOPPING / LOST）。
+
+    与计划 5.1 状态机的对应关系见 app/services/run_state.py 顶部的映射表：
+    PENDING≈QUEUED（claimed_at 非空时≈PREPARING）、SUCCESS≈SUCCEEDED，其余同名。
+    """
     PENDING = "pending"
     RUNNING = "running"
     PAUSED = "paused"  # 暂停状态
+    STOPPING = "stopping"  # V3 P1：已请求停止，等待执行器确认（宽限期后由 reaper 收敛）
     SUCCESS = "success"
     FAILED = "failed"
     TIMEOUT = "timeout"
     CANCELLED = "cancelled"  # 手动取消
+    LOST = "lost"  # V3 P1：失联（心跳超期，只由 reaper 写入）
 
 
 class DeployMode(str, enum.Enum):
@@ -312,19 +319,52 @@ class DeployMode(str, enum.Enum):
 
 
 class TaskInstance(Base):
+    """一次运行（V3 计划 4.3 的 `run`）。
+
+    P1 原地演进：表名仍为 task_instance，模型层提供别名 `Run = TaskInstance`；
+    下一阶段改表名为 run（ID 沿用）。
+    """
     __tablename__ = "task_instance"
     __table_args__ = (
-        # 调度触发幂等：同一调度同一期望触发时间最多一个任务
-        UniqueConstraint("schedule_id", "expected_run_at", name="uq_schedule_expected_run"),
+        # 调度触发幂等：同一调度、同一计划触发时间、同一次尝试最多一个运行。
+        # schedule_id / scheduled_for 为 NULL（手动运行、run-now）时不受约束（MySQL / SQLite 都允许多个 NULL）
+        UniqueConstraint("schedule_id", "scheduled_for", "attempt", name="uq_run_schedule_slot"),
+        Index("ix_task_instance_team_created", "team_id", "created_at"),
+        Index("ix_task_instance_status", "status"),
+        Index("ix_task_instance_spider_created", "spider_id", "created_at"),
     )
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # ---- 归属 ----
+    team_id = Column(BigInteger, nullable=True)  # 从 spider → project 回填（账号组按团队鉴权用）
+    project_id = Column(BigInteger, nullable=True)
     schedule_id = Column(BigInteger, ForeignKey("schedule.id"), nullable=True)
     spider_id = Column(BigInteger, ForeignKey("spider.id"), nullable=True)
     node_id = Column(BigInteger, ForeignKey("node.id"), nullable=True)  # 部署目标节点
     spider_name = Column(String(128), nullable=True)
-    expected_run_at = Column(DateTime)  # 期望触发时间（调度幂等用）
+    # ---- 来源 ----
+    trigger = Column(String(16), nullable=False, default="manual", server_default="manual")  # manual|schedule|api|retry|resume
+    triggered_by = Column(BigInteger, nullable=True)  # 发起人 user.id（调度触发为调度创建人）
+    scheduled_for = Column(DateTime, nullable=True)  # 计划触发时间（调度幂等）
+    expected_run_at = Column(DateTime)  # 已废弃：与 scheduled_for 双写一个版本后删除
+    retry_of_run_id = Column(BigInteger, nullable=True)
+    attempt = Column(Integer, nullable=False, default=1, server_default="1")
+    # ---- 版本 ----
+    revision_id = Column(BigInteger, ForeignKey("code_revision.id", name="fk_task_instance_revision_id"), nullable=True)
+    crawlo_version = Column(String(32), nullable=True)
+    # ---- 参数 ----
+    spider_args = Column(JSON, nullable=True)  # P3 结构化 -a（P1 不写）
+    settings = Column(JSON, nullable=True)  # P3 结构化 -s（P1 不写）
+    env = Column(JSON, nullable=True)  # 用户设置的任务环境变量
+    legacy_args = Column(Text, nullable=True)  # 整串命令行参数（原 stats.args），P3 结构化之前原样追加到命令末尾
+    timeout_seconds = Column(Integer, nullable=True)  # 生效的超时：0 = 不限；NULL = 未记录（旧数据）
+    # ---- 状态 ----
     status = Column(Enum(TaskStatus), default=TaskStatus.PENDING)
+    desired_state = Column(String(16), nullable=False, default="run", server_default="run")  # run|pause|stop
+    desired_state_at = Column(DateTime, nullable=True)  # desired_state 最近一次变更时间（STOPPING 宽限期起点）
+    finish_reason = Column(String(64), nullable=True)  # Crawlo 关闭原因 / 平台判定原因
+    failure_class = Column(String(32), nullable=True)  # no_capacity|env_error|heartbeat_lost|...（见 run_state）
+    exit_code = Column(Integer, nullable=True)
     worker_node = Column(String(64))
     container_id = Column(String(64))
     process_id = Column(Integer)  # 本地进程 PID (非Docker模式)
@@ -337,21 +377,116 @@ class TaskInstance(Base):
     memory_limit = Column(String(16), nullable=True)  # Docker 内存限制，如 "512m" / "1g"
     cpu_limit = Column(Float, nullable=True)  # Docker CPU 配额（核数）
     workspace = Column(String(512))  # SSH模式服务器工作目录
+    # ---- 时间 ----
+    queued_at = Column(DateTime, nullable=True)
+    claimed_at = Column(DateTime, nullable=True)  # 执行器开始处理（Agent 领取 / 推送式执行器开始准备）
     started_at = Column(DateTime)
     finished_at = Column(DateTime)
+    last_heartbeat_at = Column(DateTime, nullable=True)
     duration = Column(DECIMAL(10, 2))  # 运行时长(秒)
-    stats = Column(JSON)
+    # ---- 统计 ----
+    stats = Column(JSON)  # 全量统计（P1 起不再存放 args / env / timeout_seconds / stop_requested）
+    requests = Column(Integer, nullable=True, default=0, server_default="0")
+    responses = Column(Integer, nullable=True, default=0, server_default="0")
+    items = Column(Integer, nullable=True, default=0, server_default="0")
+    errors = Column(Integer, nullable=True, default=0, server_default="0")
+    bytes = Column(BigInteger, nullable=True, default=0, server_default="0")
     log_url = Column(String(512))
     error_message = Column(Text)  # 错误信息
+    # 旧统计列：保留一个版本，与 responses / items / errors 双写
     pages_crawled = Column(Integer, default=0)  # 爬取页面数
     items_scraped = Column(Integer, default=0)  # 采集条目数
     errors_count = Column(Integer, default=0)  # 错误数量
     created_at = Column(DateTime, default=cn_now)
-    
+
     # Relationships
     schedule = relationship("Schedule", back_populates="task_instances")
     spider = relationship("Spider", back_populates="task_instances")
     node = relationship("Node", back_populates="task_instances")
+    revision = relationship("CodeRevision")
+    workers = relationship("RunWorker", back_populates="run", cascade="all, delete-orphan")
+
+
+# V3 计划 4.3：run 由 task_instance 演进而来。P1 只在模型层起别名，下一阶段改表名（ID 沿用）。
+Run = TaskInstance
+
+
+class RunWorker(Base):
+    """一次运行的一个执行进程（计划 4.3）。P1 单机运行每个任务写一行，不承担调度逻辑。"""
+    __tablename__ = "run_worker"
+    __table_args__ = (
+        UniqueConstraint("run_id", "worker_id", name="uq_run_worker_run_worker"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    run_id = Column(BigInteger, ForeignKey("task_instance.id", name="fk_run_worker_run_id", ondelete="CASCADE"),
+                    nullable=False, index=True)
+    server_id = Column(BigInteger, nullable=True)  # P1 写 node_id（P2 合并为 server）
+    worker_id = Column(String(64), nullable=False, default="w0")
+    status = Column(String(16), nullable=True)
+    exit_code = Column(Integer, nullable=True)
+    last_heartbeat_at = Column(DateTime, nullable=True)
+    log_path = Column(String(512), nullable=True)
+    log_bytes = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
+
+    run = relationship("TaskInstance", back_populates="workers")
+
+
+class ScheduleFire(Base):
+    """调度触发记录（计划 4.3）。P1 只由现有调度器写入：created / skipped_overlap / failed。"""
+    __tablename__ = "schedule_fire"
+    __table_args__ = (
+        Index("ix_schedule_fire_schedule_created", "schedule_id", "created_at"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    schedule_id = Column(BigInteger, nullable=False)
+    scheduled_for = Column(DateTime, nullable=True)
+    outcome = Column(String(32), nullable=False)
+    run_id = Column(BigInteger, nullable=True)
+    message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+
+
+class EventOutbox(Base):
+    """事件外发箱（计划 5.1）：每次运行状态转换写一条，供告警与前端推送消费（P1 暂无消费者，按保留期清理）。"""
+    __tablename__ = "event_outbox"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    type = Column(String(64), nullable=False)
+    payload = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=cn_now, index=True)
+    processed_at = Column(DateTime, nullable=True, index=True)
+
+
+class CodeRevision(Base):
+    """代码版本（计划 4.2，内容不可变）。
+
+    P1 代码仍挂在爬虫上，按爬虫记录（spider_id + seq）；P3 上移到项目。
+    代码包：{UPLOAD_DIR}/artifacts/<digest>.tar.gz（确定性打包，相同内容共用一个文件）。
+    """
+    __tablename__ = "code_revision"
+    __table_args__ = (
+        UniqueConstraint("spider_id", "digest", name="uq_code_revision_spider_digest"),
+        UniqueConstraint("spider_id", "seq", name="uq_code_revision_spider_seq"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    project_id = Column(BigInteger, nullable=True, index=True)
+    spider_id = Column(BigInteger, nullable=True)
+    seq = Column(Integer, nullable=False)
+    digest = Column(String(64), nullable=False, index=True)  # sha256（未压缩的确定性 tar 流）
+    artifact_key = Column(String(255), nullable=False)  # 相对 UPLOAD_DIR：artifacts/<digest>.tar.gz
+    size = Column(BigInteger, nullable=True)  # 代码包字节数（压缩后）
+    source = Column(String(16), nullable=False, default="snapshot")  # migrated|snapshot|upload|git
+    git_commit = Column(String(64), nullable=True)
+    requirements_digest = Column(String(64), nullable=True)
+    status = Column(String(16), nullable=False, default="ready", server_default="ready")  # ready|purged
+    created_by = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    last_used_at = Column(DateTime, nullable=True)  # 最近一次被运行钉住（回收按此计算保留期）
 
 
 class EnvironmentConfig(Base):

@@ -474,11 +474,11 @@ const goSpider = (row) => {
 const typeText = (t) => ({ cron: 'Cron', interval: '间隔', once: '一次' }[t] || t)
 const typeTagType = (t) => ({ cron: 'primary', interval: 'success', once: 'warning' }[t] || 'info')
 const statusText = (s) => ({
-  success: '成功', failed: '失败', cancelled: '已取消', timeout: '超时',
+  success: '成功', failed: '失败', cancelled: '已取消', timeout: '超时', stopping: '停止中', lost: '失联',
   running: '运行中', pending: '待执行', skipped: '跳过'
 }[s] || s || '-')
 const statusTagType = (s) => ({
-  success: 'success', failed: 'danger', cancelled: 'info', timeout: 'warning',
+  success: 'success', failed: 'danger', cancelled: 'info', timeout: 'warning', stopping: 'warning', lost: 'danger',
   running: 'warning', pending: 'info', skipped: 'info'
 }[s] || 'info')
 

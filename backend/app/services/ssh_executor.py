@@ -27,7 +27,8 @@ import paramiko
 from paramiko import SSHClient, AutoAddPolicy, RejectPolicy, RSAKey, Ed25519Key
 
 from app.core.database import SessionLocal
-from app.models import TaskInstance, TaskStatus, Node, Spider, DeployMode
+from app.models import TaskInstance, TaskStatus, Node, DeployMode
+from app.services import run_state
 from app.core.config import settings
 from app.services.crawlo_command import build_run_command, project_subdir
 from app.services.crawlo_metrics import CrawlMetrics, parse_metrics, judge_result
@@ -797,16 +798,20 @@ class SshExecutor:
         process = SshSpiderProcess(config.task_id, ssh_conn)
 
         try:
+            run_state.mark_claimed(config.task_id)  # QUEUED → PREPARING
             process.start(config)
             self.active_tasks[config.task_id] = process
 
-            # 更新数据库状态
-            self._update_task_status(
+            # PENDING → RUNNING；准备期间任务已被取消 / 判定终态时立即停止远程进程
+            if not run_state.set_running(
                 config.task_id,
-                TaskStatus.RUNNING,
                 process_id=process.remote_pid,
-                workspace=process.workspace
-            )
+                workspace=process.workspace,
+                deploy_mode=DeployMode.SSH,
+            ):
+                logger.warning(f"[{config.task_id}] 任务已不在活跃状态，停止刚启动的远程进程")
+                process.stop(timeout=5)
+                return config.task_id
 
             # 启动进程监控线程
             monitor_thread = Thread(
@@ -825,10 +830,12 @@ class SshExecutor:
 
         except Exception as e:
             logger.exception(f"SSH 远程任务启动失败: {e!r}")
-            self._update_task_status(
+            self._update_task_completion(
                 config.task_id,
                 TaskStatus.FAILED,
-                error_message=str(e)
+                cn_now(),
+                error_message=str(e),
+                failure_class="env_error",
             )
             ssh_conn.close()
             raise
@@ -843,6 +850,7 @@ class SshExecutor:
             deadline = time.time() + timeout if timeout and timeout > 0 else None
             probe_failures = 0
             error_message = None
+            last_beat = 0.0
 
             while deadline is None or time.time() < deadline:
                 try:
@@ -861,6 +869,10 @@ class SshExecutor:
                     break
                 if process.status == TaskStatus.CANCELLED:
                     return  # 已被用户停止，stop_task 负责回写
+                # 远程进程存活：按间隔写心跳（探活失败时不写，reaper 据此判 LOST）
+                if time.time() - last_beat >= settings.RUN_HEARTBEAT_INTERVAL_SECONDS:
+                    run_state.heartbeat(task_id)
+                    last_beat = time.time()
                 time.sleep(5)
             else:
                 logger.warning(f"[{task_id}] 远程任务超时 ({timeout}s)")
@@ -890,6 +902,8 @@ class SshExecutor:
                 process.items_scraped,
                 process.errors_count,
                 error_message=error_message,
+                exit_code=process.exit_code,
+                finish_reason=process.close_reason,
             )
             logger.info(
                 f"[{task_id}] 远程任务完成: status={process.status.value}, "
@@ -1073,43 +1087,6 @@ class SshExecutor:
                 return logs
         return "无日志（进程可能尚未启动或连接已断开）"
 
-    def _update_task_status(
-        self,
-        task_id: str,
-        status: TaskStatus,
-        process_id: int = None,
-        workspace: str = None,
-        error_message: str = None
-    ):
-        """更新数据库中的任务状态"""
-        db = SessionLocal()
-        try:
-            task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
-            if task:
-                task.status = status
-                task.deploy_mode = DeployMode.SSH
-                if process_id is not None:
-                    task.process_id = process_id
-                if workspace:
-                    task.workspace = workspace
-                if error_message:
-                    task.error_message = error_message
-                if status == TaskStatus.RUNNING and not task.started_at:
-                    task.started_at = cn_now()
-                elif status in [TaskStatus.SUCCESS, TaskStatus.FAILED,
-                                TaskStatus.CANCELLED, TaskStatus.TIMEOUT]:
-                    if not task.finished_at:
-                        task.finished_at = cn_now()
-                    if task.started_at and not task.duration:
-                        task.duration = (task.finished_at - task.started_at).total_seconds()
-                db.commit()
-                logger.debug(f"任务 {task_id} 状态更新为 {status.value}")
-        except Exception as e:
-            logger.error(f"更新任务状态失败: {e}")
-            db.rollback()
-        finally:
-            db.close()
-
     def _update_task_completion(
         self,
         task_id: str,
@@ -1118,47 +1095,15 @@ class SshExecutor:
         pages_crawled: int = 0,
         items_scraped: int = 0,
         errors_count: int = 0,
-        error_message: str = None
+        error_message: str = None,
+        **kwargs,
     ):
-        """更新任务完成信息（统一经 TaskStateStore，原子终态保护）"""
-        from app.services.task_state_store import get_task_state_store
-        updated = get_task_state_store().complete_task(
+        """写终态（经 run_state.complete_run：条件 UPDATE，终态不可覆盖；爬虫 / 调度统计由其统一回写）"""
+        return run_state.complete_run(
             task_id, status, finished_at,
             pages_crawled, items_scraped, errors_count, error_message,
-            deploy_mode=DeployMode.SSH,
+            deploy_mode=DeployMode.SSH, **kwargs,
         )
-        if updated:
-            from app.core.database import SessionLocal as _SL
-            db = _SL()
-            try:
-                task = db.query(TaskInstance).filter(
-                    TaskInstance.id == int(task_id)
-                ).first()
-                if task:
-                    self._update_spider_stats(db, task, status)
-            finally:
-                db.close()
-        return updated
-
-    def _update_spider_stats(self, db, task: TaskInstance, status: TaskStatus):
-        """同步爬虫运行统计（与本地执行器保持一致）"""
-        try:
-            if not task.spider_id:
-                return
-            spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
-            if not spider:
-                return
-            spider.last_run_at = cn_now()
-            spider.last_run_status = status.value
-            if status == TaskStatus.SUCCESS:
-                spider.success_count = (spider.success_count or 0) + 1
-            elif status in (TaskStatus.FAILED, TaskStatus.TIMEOUT):
-                spider.error_count = (spider.error_count or 0) + 1
-            db.commit()
-            logger.info(f"任务 {task.id} 已更新爬虫统计: {spider.name} -> {status.value}")
-        except Exception as e:
-            logger.error(f"更新爬虫统计失败: {e}")
-            db.rollback()
 
     async def cleanup(self):
         """清理所有活动任务"""

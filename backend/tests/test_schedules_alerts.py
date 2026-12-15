@@ -81,8 +81,9 @@ def test_run_now_success_passes_schedule_timeout(client, admin_token, db_session
     assert resp.status_code == 200, resp.text
     task = db_session.query(TaskInstance).get(resp.json()["task_id"])
     assert task.schedule_id == sched.id
-    assert task.stats["timeout_seconds"] == 120
-    assert task.stats["env"]["CRAWLOPILOT_TASK_TIMEOUT"] == "120"
+    assert task.timeout_seconds == 120 and task.trigger == "schedule"
+    from app.services.task_service import agent_task_env
+    assert agent_task_env(task)["CRAWLOPILOT_TASK_TIMEOUT"] == "120"
 
 
 def test_scheduler_passes_zero_timeout_as_unlimited(schedule_factory, agent_node, upload_dir, db_session):
@@ -91,7 +92,7 @@ def test_scheduler_passes_zero_timeout_as_unlimited(schedule_factory, agent_node
     result = SchedulerService().run_now(sched.id)
     assert result["ok"], result
     task = db_session.query(TaskInstance).get(result["task_id"])
-    assert task.stats["timeout_seconds"] is None
+    assert task.timeout_seconds == 0  # 0 = 不限
 
 
 def test_update_schedule_can_clear_node(client, admin_token, db_session, schedule_factory, agent_node):
@@ -165,8 +166,8 @@ def test_consecutive_failures_rule_evaluated_on_task_failed(alert_engine, db_ses
     assert rec.event_type == "consecutive_failures"
 
 
-def test_lifespan_registers_alert_engine_before_reconcile():
+def test_lifespan_registers_alert_engine_before_reaper():
     import inspect
     from app import main
     src = inspect.getsource(main.lifespan)
-    assert src.index("init_alert_engine()") < src.index("reconcile_tasks(")
+    assert src.index("init_alert_engine()") < src.index("_run_reaper_loop()")

@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ws", tags=["websocket"])
 
-TERMINAL_STATUSES = ("success", "failed", "cancelled", "timeout")
+TERMINAL_STATUSES = ("success", "failed", "cancelled", "timeout", "lost")
 
 
 class ConnectionManager:
@@ -194,7 +194,8 @@ async def task_websocket(websocket: WebSocket, task_id: str):
                         ok = False
                     else:
                         try:
-                            await stop_task_instance(db, task)
+                            stop_result = await stop_task_instance(db, task)
+                            new_status = stop_result.get("status") or new_status
                             ok = True
                         except TaskStopError as e:
                             await send({"type": "error", "message": str(e)})

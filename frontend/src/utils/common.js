@@ -29,7 +29,9 @@ export const TASK_STATUS_MAP = {
   success: { type: 'success', text: '成功' },
   failed: { type: 'danger', text: '失败' },
   timeout: { type: 'warning', text: '超时' },
-  cancelled: { type: 'info', text: '已取消' }
+  cancelled: { type: 'info', text: '已取消' },
+  stopping: { type: 'warning', text: '停止中' },
+  lost: { type: 'danger', text: '失联' }
 }
 
 export function getTaskStatusType(status) {

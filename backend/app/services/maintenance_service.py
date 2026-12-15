@@ -9,7 +9,7 @@ from datetime import timedelta
 
 from app.core.config import settings
 from app.core.time_utils import cn_now
-from app.models import TaskInstance, TaskStatus, Node, NodeStatus
+from app.models import TaskInstance, Node, NodeStatus
 
 logger = logging.getLogger(__name__)
 
@@ -25,14 +25,17 @@ def cleanup_task_records() -> int:
     from app.core.database import SessionLocal
     db = SessionLocal()
     try:
+        from app.models import RunWorker
+        from app.services.run_state import TERMINAL_STATUSES
         cutoff = cn_now() - timedelta(days=days)
+        old = db.query(TaskInstance.id).filter(
+            TaskInstance.status.in_(list(TERMINAL_STATUSES)),
+            TaskInstance.finished_at < cutoff,
+        )
+        # run_worker 先删（MySQL 上外键 ON DELETE CASCADE 也会处理；SQLite 默认不检查外键）
+        db.query(RunWorker).filter(RunWorker.run_id.in_(old.scalar_subquery())).delete(synchronize_session=False)
         deleted = db.query(TaskInstance).filter(
-            TaskInstance.status.in_([
-                TaskStatus.SUCCESS,
-                TaskStatus.FAILED,
-                TaskStatus.TIMEOUT,
-                TaskStatus.CANCELLED,
-            ]),
+            TaskInstance.status.in_(list(TERMINAL_STATUSES)),
             TaskInstance.finished_at < cutoff,
         ).delete(synchronize_session=False)
         db.commit()

@@ -100,9 +100,10 @@ def _write_versions(engine, versions):
 
 def _legacy_like_metadata(drop_tables=(), drop_columns=(), strip_fk_tables=(), drop_indexes=(),
                           extra_tables=(), type_overrides=None):
-    """按模型复制一份 MetaData，再删改一部分，模拟旧链建出的存量结构。"""
+    """按基线结构（v3_baseline，不随模型变化）复制一份 MetaData，再删改一部分，模拟旧链建出的存量结构。
+    不能用当前模型：基线之后的迁移改过的结构不属于旧链。"""
     md = sa.MetaData()
-    for table in Base.metadata.sorted_tables:
+    for table in migrate.baseline_metadata().sorted_tables:
         if table.name in drop_tables:
             continue
         cols = []
@@ -219,7 +220,7 @@ def test_migrate_empty_db_upgrades_to_head(new_engine):
 def test_migrate_switches_legacy_db_without_drift(new_engine):
     """旧链 heads + 结构与基线一致：直接改记 alembic_version。"""
     engine = new_engine()
-    Base.metadata.create_all(engine)
+    migrate.baseline_metadata().create_all(engine)  # 旧链 heads 对应的是基线结构
     _write_versions(engine, LEGACY_HEADS)
     _seed_rows(engine)
 
@@ -309,7 +310,7 @@ def test_migrate_adopts_unversioned_db(new_engine):
 
 def test_migrate_rejects_unknown_revision(new_engine):
     engine = new_engine()
-    Base.metadata.create_all(engine)
+    migrate.baseline_metadata().create_all(engine)  # 旧链 heads 对应的是基线结构
     _write_versions(engine, ["ffffffffffff"])
     assert migrate.run(engine, log=_quiet) == migrate.EXIT_ERROR
     assert _versions(engine) == ["ffffffffffff"]
@@ -349,3 +350,89 @@ def test_migrate_mysql_enum_widening_and_incompatible_enum():
         assert _versions(engine) == sorted(LEGACY_HEADS)
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 4) V3 P1 迁移 p1_runs 的数据回填
+# ---------------------------------------------------------------------------
+def test_p1_runs_backfill(new_engine):
+    """基线结构上造数据（含 P0 存在 stats 里的 args / env / timeout_seconds / stop_requested），
+    升级到 head 后断言 trigger / scheduled_for / responses / items / errors / legacy_args / env /
+    timeout_seconds / desired_state / team_id / project_id 的回填、唯一约束的 NULL 语义，以及 downgrade 写回。"""
+    import json
+    engine = new_engine()
+    _upgrade(engine, migrate.BASELINE_REVISION)
+    slot = "2026-12-01 08:00:00"
+    stats_sched = json.dumps({"args": "-a k=v -s CONCURRENCY=2", "env": {"A": "1", "CRAWLOPILOT_TASK_TIMEOUT": "60"},
+                              "timeout_seconds": 60, "reason": "finished"})
+    stats_stop = json.dumps({"stop_requested": True, "timeout_seconds": None, "args": "", "env": None})
+    with engine.begin() as conn:
+        conn.execute(sa.text("INSERT INTO team (id, name) VALUES (7, 't')"))
+        conn.execute(sa.text("INSERT INTO project (id, name, team_id) VALUES (3, 'p', 7)"))
+        conn.execute(sa.text("INSERT INTO spider (id, name, project_id) VALUES (5, 's', 3)"))
+        conn.execute(sa.text("INSERT INTO schedule (id, project_id, spider_id, spider_name, schedule_type) "
+                             "VALUES (9, 3, 5, 's', 'CRON')"))
+        ins = sa.text(
+            "INSERT INTO task_instance (id, schedule_id, spider_id, expected_run_at, status, stats, "
+            "pages_crawled, items_scraped, errors_count, created_at) "
+            "VALUES (:id, :sch, :sp, :exp, :st, :stats, :p, :i, :e, :c)")
+        rows = [
+            dict(id=1, sch=9, sp=5, exp=slot, st="SUCCESS", stats=stats_sched, p=5, i=3, e=1),
+            dict(id=2, sch=None, sp=5, exp=None, st="RUNNING", stats=stats_stop, p=None, i=None, e=None),
+            dict(id=3, sch=9, sp=None, exp=None, st="PAUSED", stats=None, p=0, i=0, e=0),  # 爬虫已删除
+            dict(id=4, sch=9, sp=5, exp=None, st="FAILED", stats=None, p=0, i=0, e=0),     # run-now
+            dict(id=5, sch=None, sp=None, exp=None, st="CANCELLED", stats=json.dumps({"x": 1}), p=0, i=0, e=0),
+        ]
+        for r in rows:
+            conn.execute(ins, {**r, "c": "2026-12-01 08:00:00"})
+
+    _upgrade(engine)
+    assert _diff(engine) == []
+    ti = sa.Table("task_instance", sa.MetaData(), autoload_with=engine)
+    with engine.connect() as conn:
+        got = {r.id: r for r in conn.execute(sa.select(ti).order_by(ti.c.id))}
+
+    def js(v):
+        return json.loads(v) if isinstance(v, (str, bytes)) else v
+
+    r1 = got[1]
+    assert (r1.trigger, str(r1.scheduled_for)[:19], r1.attempt) == ("schedule", slot, 1)
+    assert (r1.responses, r1.items, r1.errors) == (5, 3, 1)
+    assert r1.legacy_args == "-a k=v -s CONCURRENCY=2"
+    assert js(r1.env) == {"A": "1"}  # Agent 超时变量不进 env，领取时按 timeout_seconds 注入
+    assert r1.timeout_seconds == 60 and r1.desired_state == "run"
+    assert js(r1.stats) == {"reason": "finished"}  # 运行参数迁出，只剩统计
+    assert (r1.team_id, r1.project_id) == (7, 3)
+    assert r1.queued_at is not None
+
+    r2 = got[2]
+    assert r2.trigger == "manual" and r2.desired_state == "stop"
+    assert r2.timeout_seconds == 0  # 键存在且为 null = 不限
+    assert r2.legacy_args is None and r2.env is None and r2.stats is None
+    assert (r2.responses, r2.items, r2.errors) == (0, 0, 0)
+
+    r3 = got[3]
+    assert r3.desired_state == "pause" and (r3.team_id, r3.project_id) == (7, 3)  # 爬虫已删除：退回调度的项目
+    assert r3.timeout_seconds is None  # 未记录
+    assert got[4].trigger == "schedule" and got[4].scheduled_for is None
+    assert js(got[5].stats) == {"x": 1} and got[5].team_id is None
+
+    # 唯一约束 (schedule_id, scheduled_for, attempt)：NULL 不参与比较；同槽位同 attempt 冲突
+    with engine.begin() as conn:
+        conn.execute(sa.text("INSERT INTO task_instance (id, schedule_id, attempt) VALUES (10, 9, 1)"))
+        conn.execute(sa.text("INSERT INTO task_instance (id, schedule_id, scheduled_for, attempt) "
+                             "VALUES (11, 9, :s, 2)"), {"s": slot})
+    with pytest.raises(sa.exc.IntegrityError):
+        with engine.begin() as conn:
+            conn.execute(sa.text("INSERT INTO task_instance (id, schedule_id, scheduled_for, attempt) "
+                                 "VALUES (12, 9, :s, 1)"), {"s": slot})
+
+    # downgrade：运行参数写回 stats，结构回到基线
+    with engine.begin() as conn:
+        conn.execute(sa.text("DELETE FROM task_instance WHERE id IN (10, 11)"))
+        command.downgrade(migrate.alembic_config(conn), migrate.BASELINE_REVISION)
+    with engine.connect() as conn:
+        back = {r.id: js(r.stats) for r in conn.execute(sa.text("SELECT id, stats FROM task_instance"))}
+    assert back[1]["args"] == "-a k=v -s CONCURRENCY=2" and back[1]["timeout_seconds"] == 60
+    assert back[2]["stop_requested"] is True
+    assert _diff(engine, migrate.baseline_metadata()) == []

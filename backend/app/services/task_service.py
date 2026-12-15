@@ -11,16 +11,27 @@ P0 止血：
 - 超时统一解析并下发到全部执行面（R9）；
 - 分布式运行在 V3 重做，当前直接返回 501（R3）；
 - 停止任务统一走 stop_task_instance：找不到句柄时不再无条件写 CANCELLED（R7）。
+
+V3 P1：
+- 状态写入统一经 run_state.transition（条件 UPDATE + event_outbox）；
+- 派发前把当前代码目录打包成 code_revision 并钉住（相同内容复用），本地 / SSH / Docker 从代码包解出的
+  任务工作目录运行，Agent 按版本下载同一个代码包；
+- 运行参数从 stats 迁到独立列（legacy_args / env / timeout_seconds），来源字段（trigger / attempt / ...）；
+- 爬虫级并发守卫：同一事务内锁爬虫行后计数（MySQL `SELECT ... FOR UPDATE`；SQLite 退化为进程内串行），
+  心跳超期的任务不计入。
 """
 import asyncio
 import logging
 import os
+import threading
 
 from typing import Dict, Optional
 from app.core.time_utils import cn_now
 from threading import Thread
 
 from app.models import (
+    Project,
+    RunWorker,
     TaskInstance,
     TaskStatus,
     Spider,
@@ -30,7 +41,8 @@ from app.models import (
     ServerStatus,
     DeployMode,
 )
-from app.services.upload_service import UploadService
+from app.services import run_state
+from app.services.code_dir import existing_spider_code_dir
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +148,12 @@ def create_and_run_task(
     worker_count: int = 1,
     timeout_seconds=None,
     actor=None,
+    *,
+    trigger: Optional[str] = None,
+    scheduled_for=None,
+    retry_of_run_id: Optional[int] = None,
+    attempt: int = 1,
+    revision_id: Optional[int] = None,
 ):
     """
     创建任务并按节点分发
@@ -145,15 +163,21 @@ def create_and_run_task(
         spider_id: 爬虫 ID
         node_id: 目标节点 ID（None=本地执行）
         schedule_id: 来源调度（定时触发时传入）
-        expected_run_at: 期望触发时间（调度幂等用）
+        expected_run_at / scheduled_for: 计划触发时间（同义，调度幂等用）
         background_tasks: Starlette BackgroundTasks（API 场景），无则内部起线程
         timeout / timeout_seconds: 超时秒数（同义，未传时见 resolve_timeout；0 表示不限）
         actor: 发起人（User）。本地执行要求开关开启且发起人是管理员；
                调度触发时传调度创建人。
+        trigger: manual / schedule / api / retry / resume（默认：有 schedule_id 为 schedule，否则 manual）
+        retry_of_run_id / attempt: 重试来源与第几次尝试
+        revision_id: 指定代码版本（重试沿用原任务的版本）；不传时把当前代码目录打包成版本
 
     Returns:
-        任务信息 dict（message / task_id / mode / ...）
+        任务信息 dict（message / task_id / mode / revision_id / ...）
     """
+    from app.services import code_revision as revisions
+
+    scheduled_for = scheduled_for if scheduled_for is not None else expected_run_at
     if distribution_mode and distribution_mode != "standalone":
         raise DistributedNotAvailable(DISTRIBUTED_UNAVAILABLE_MESSAGE)
 
@@ -168,26 +192,7 @@ def create_and_run_task(
         timeout_seconds if timeout_seconds is not None else timeout, spider
     )
 
-    # B2：爬虫级并发守卫（手动 + 调度 + run-now 统一入口）
-    max_concurrent = spider.max_concurrent or 0  # 0=不限
-    if max_concurrent > 0:
-        active_count = (
-            db.query(TaskInstance)
-            .filter(
-                TaskInstance.spider_id == spider_id,
-                TaskInstance.status.in_([TaskStatus.PENDING, TaskStatus.RUNNING]),
-            )
-            .count()
-        )
-        if active_count >= max_concurrent:
-            raise ValueError(
-                f"爬虫并发守卫：当前活跃任务 {active_count} ≥ 上限 {max_concurrent}，"
-                f"请等待现有任务完成或调高 max_concurrent"
-            )
-
-    upload_service = UploadService()
-    code_dir = upload_service.get_spider_code_dir(spider.project_id, spider.id)
-    if not code_dir or not os.path.exists(code_dir):
+    if revision_id is None and not existing_spider_code_dir(spider.project_id, spider.id):
         raise ValueError("爬虫代码目录不存在，请先上传代码或克隆Git仓库")
 
     node = None
@@ -203,29 +208,68 @@ def create_and_run_task(
             if server and server.status == ServerStatus.MAINTENANCE:
                 raise ValueError(f"服务器 {server.name} 处于维护模式，暂不能分配任务")
 
+    # 代码版本：指定了就校验可用（重试沿用），否则把当前代码目录打包（相同内容复用同一版本）
+    if revision_id is not None:
+        rev = revisions.get_revision(db, revision_id)
+        if not rev or (rev.spider_id is not None and rev.spider_id != spider.id):
+            raise ValueError("代码版本不存在")
+        try:
+            revisions.ensure_available(rev)
+        except revisions.RevisionUnavailable as e:
+            raise ValueError(f"{e}，请使用最新代码重试（use_latest_code=true）")
+        revisions.touch_revision(db, rev)
+        db.commit()
+    else:
+        rev = revisions.snapshot_spider(db, spider, created_by=getattr(actor, "id", None))
+
     # 按节点类型确定部署模式，供 executor_registry 分发 stop/status/logs
     deploy_mode = DeployMode.from_connect_type(node.connect_type if node else None)
+    project = db.query(Project).filter(Project.id == spider.project_id).first()
+    now = cn_now()
     task = TaskInstance(
+        team_id=project.team_id if project else None,
+        project_id=spider.project_id,
         spider_id=spider.id,
         spider_name=spider.spider_name or spider.name,
         schedule_id=schedule_id,
-        expected_run_at=expected_run_at,
+        trigger=trigger or ("schedule" if schedule_id else "manual"),
+        triggered_by=getattr(actor, "id", None),
+        scheduled_for=scheduled_for,
+        expected_run_at=scheduled_for,  # 旧列双写一个版本
+        retry_of_run_id=retry_of_run_id,
+        attempt=attempt or 1,
+        revision_id=rev.id,
         status=TaskStatus.PENDING,
+        desired_state="run",
+        queued_at=now,
+        created_at=now,
         node_id=node.id if node else None,
         deploy_mode=deploy_mode,
         memory_limit=memory_limit,
         cpu_limit=cpu_limit,
-        stats=_build_task_stats(task_args, task_env, effective_timeout, node),
+        env=dict(task_env) if task_env else None,
+        legacy_args=task_args or None,
+        timeout_seconds=effective_timeout or 0,
         distribution_mode="standalone",
     )
-    db.add(task)
+    _guarded_insert(db, spider, task)
+    db.add(RunWorker(run_id=task.id, server_id=task.node_id, worker_id="w0", status=TaskStatus.PENDING.value,
+                     log_path=f"_task_logs/task_{task.id}.log"))
     db.commit()
     db.refresh(task)
 
     spider_name = spider.spider_name or spider.name
-    task_stats = task.stats or {}
-    task_args = task_stats.get("args")
-    task_env = task_stats.get("env") or {}
+    task_args = task.legacy_args
+    task_env = dict(task.env or {})
+    code_dir = None
+    if not (node and node.connect_type == "agent"):
+        # 推送式执行器：从代码包解出到任务工作目录运行（派发之后再改代码目录不影响本任务）
+        try:
+            code_dir = revisions.prepare_run_workdir(task.id, rev)
+        except Exception as e:
+            run_state.finish_run(db, task.id, {TaskStatus.PENDING}, TaskStatus.FAILED,
+                                 error_message=f"准备任务工作目录失败: {e}", failure_class="env_error")
+            raise ValueError(f"准备任务工作目录失败: {e}")
     if node:
         if node.connect_type == "ssh":
             result = _dispatch_ssh(
@@ -254,16 +298,107 @@ def create_and_run_task(
 
     _update_spider_run_stats(db, spider)
     result["timeout_seconds"] = effective_timeout
+    result["revision_id"] = rev.id
+    result["code_digest"] = rev.digest
     return result
 
 
-def _build_task_stats(task_args, task_env, timeout_seconds, node) -> dict:
-    """任务的运行参数快照（stats JSON，不改表结构）"""
-    env = dict(task_env) if task_env else {}
-    if node is not None and node.connect_type == "agent":
-        # Agent 端从任务环境变量读取超时（0 = 不限）
-        env[AGENT_TIMEOUT_ENV] = str(timeout_seconds or 0)
-    return {"args": task_args, "env": env or None, "timeout_seconds": timeout_seconds}
+# 爬虫级并发守卫的进程内互斥（SQLite 没有行锁，退化为串行；MySQL 另加 SELECT ... FOR UPDATE）
+_GUARD_LOCK = threading.Lock()
+
+
+def _guarded_insert(db, spider, task):
+    """B2 爬虫级并发守卫（手动 + 调度 + run-now + 重试统一入口）与插入在同一事务内完成。
+
+    - MySQL：先 `SELECT ... FROM spider WHERE id=? FOR UPDATE` 锁住爬虫行，同一爬虫的并发派发串行化；
+    - 计数排除心跳超期的任务（RUNNING / PAUSED / STOPPING 且最近心跳早于 RUN_HEARTBEAT_TIMEOUT_SECONDS），
+      僵尸不再占用并发名额；
+    - 超限时回滚并抛 ValueError（调用方转 400 / 调度记 skipped_overlap）。
+    """
+    max_concurrent = spider.max_concurrent or 0  # 0=不限
+    with _GUARD_LOCK:
+        try:
+            if max_concurrent > 0:
+                # 先结束当前事务：InnoDB 可重复读的快照在事务内第一次普通读时建立，
+                # 必须让新事务从"锁爬虫行"开始，之后的计数才能看到并发派发已提交的任务
+                db.commit()
+                db.query(Spider.id).filter(Spider.id == spider.id).with_for_update().first()
+                active_count = (
+                    db.query(TaskInstance)
+                    .filter(TaskInstance.spider_id == spider.id, run_state.counted_active_filter())
+                    .count()
+                )
+                if active_count >= max_concurrent:
+                    raise ValueError(
+                        f"爬虫并发守卫：当前活跃任务 {active_count} ≥ 上限 {max_concurrent}，"
+                        f"请等待现有任务完成或调高 max_concurrent"
+                    )
+            db.add(task)
+            db.flush()
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+
+def agent_task_env(task) -> Dict[str, str]:
+    """下发给 Agent 的环境变量：用户环境变量 + 超时（Agent 协议 v1 之前经环境变量下发，0 = 不限）"""
+    env = dict(task.env or {})
+    env[AGENT_TIMEOUT_ENV] = str(task.timeout_seconds or 0)
+    return env
+
+
+def retry_run(db, task, actor=None, use_latest_code: bool = False, background_tasks=None) -> dict:
+    """重试（手动）：trigger=retry、retry_of_run_id、attempt+1，沿用原任务的代码版本、节点、参数、
+    schedule_id / scheduled_for；use_latest_code=True 时把当前代码目录重新打包。
+
+    同一调度槽位（schedule_id, scheduled_for）多次重试时 attempt 取该槽位已有最大值 + 1，避免撞唯一约束。
+    """
+    from sqlalchemy import func
+
+    status = task.status if isinstance(task.status, TaskStatus) else TaskStatus(task.status)
+    if status not in run_state.TERMINAL_STATUSES:
+        raise ValueError("运行中的任务不能重试，请先停止")
+    if not task.spider_id:
+        raise ValueError("任务关联的爬虫已删除，无法重试")
+
+    attempt = (task.attempt or 1) + 1
+    if task.schedule_id and task.scheduled_for:
+        top = (db.query(func.max(TaskInstance.attempt))
+               .filter(TaskInstance.schedule_id == task.schedule_id,
+                       TaskInstance.scheduled_for == task.scheduled_for).scalar()) or 0
+        attempt = max(attempt, top + 1)
+
+    # 参数：新列优先；P1 之前创建、未经迁移回填的行退回 stats
+    prev = task.stats if isinstance(task.stats, dict) else {}
+    args = task.legacy_args if task.legacy_args is not None else prev.get("args")
+    env = dict(task.env or prev.get("env") or {})
+    env.pop(AGENT_TIMEOUT_ENV, None)  # 由派发时按新任务重新注入
+    if task.timeout_seconds is not None:
+        timeout = task.timeout_seconds  # 0 = 不限
+    elif "timeout_seconds" in prev:
+        timeout = prev["timeout_seconds"] if prev["timeout_seconds"] is not None else 0
+    else:
+        timeout = None  # 未记录：按爬虫配置 / 全局默认重新解析
+
+    return create_and_run_task(
+        db,
+        spider_id=task.spider_id,
+        node_id=task.node_id,
+        schedule_id=task.schedule_id,
+        scheduled_for=task.scheduled_for,
+        background_tasks=background_tasks,
+        memory_limit=task.memory_limit,
+        cpu_limit=task.cpu_limit,
+        task_args=args,
+        task_env=env or None,
+        timeout_seconds=timeout,
+        actor=actor,
+        trigger="retry",
+        retry_of_run_id=task.id,
+        attempt=attempt,
+        revision_id=None if use_latest_code else task.revision_id,
+    )
 
 
 def create_distributed_task(*args, **kwargs) -> dict:
@@ -383,10 +518,7 @@ def _dispatch_docker(spider, task, node, code_dir, spider_name, background_tasks
 
 
 def _dispatch_agent(spider, task, node, db):
-    """Agent 模式：任务保持 PENDING，由节点 agent 领取执行"""
-    task.deploy_mode = DeployMode.AGENT
-    task.node_id = node.id
-    db.commit()
+    """Agent 模式：任务保持 PENDING（QUEUED），由节点 agent 领取执行"""
 
     return {
         "message": "任务已派发给节点 Agent",
@@ -414,42 +546,57 @@ def _mode_value(task) -> str:
     return dm.value if hasattr(dm, "value") else str(dm)
 
 
-async def stop_task_instance(db, task) -> dict:
-    """停止任务（路由层 / WebSocket 共用）。
+def _executor_has_handle(executor, task_id: str) -> bool:
+    """执行器是否持有任务句柄。没有 has_task 的执行器（SSH：可凭节点凭据兜底清理）视为有。"""
+    has_task = getattr(executor, "has_task", None)
+    return bool(has_task(task_id)) if callable(has_task) else True
 
-    - 能找到执行器句柄 → 停止，由执行器回写 CANCELLED；
-    - Agent 模式：排队中（PENDING）直接原子改为 CANCELLED（之后不会再被领取）；
-      已领取的写停止标记，由 Agent 终止进程后回报；
-    - 其他情况（找不到句柄）→ 抛 TaskStopError(409)，**不修改任务状态**。
+
+async def stop_task_instance(db, task) -> dict:
+    """停止任务（路由层 / WebSocket 共用）。用户操作只改 desired_state，状态转换经 run_state。
+
+    - 排队中 / 准备中（PENDING）：控制面直接 PENDING → CANCELLED（之后不会再被领取；
+      推送式执行器启动进程后发现任务已不在活跃状态会立即终止进程）；
+    - Agent 模式运行中：RUNNING / PAUSED → STOPPING（desired_state=stop），Agent 轮询到后终止进程并回报 CANCELLED；
+    - 本地 / SSH / Docker 运行中：找得到句柄 → 先转 STOPPING，再由执行器停止并回写 CANCELLED；
+      找不到句柄 → 抛 TaskStopError(409)，**不修改任务状态**（P0 语义）；
+    - STOPPING 宽限期内执行器没有确认的，由 reaper 判 CANCELLED 或 LOST。
     """
-    from sqlalchemy import update
     from app.services.executor_registry import get_executor_for_task
-    from app.core.time_utils import cn_now as _now
 
     status = task.status if isinstance(task.status, TaskStatus) else TaskStatus(task.status)
+    if status == TaskStatus.STOPPING:
+        raise TaskStopError("任务正在停止中，请稍候", status_code=409)
     if status not in STOPPABLE_STATUSES:
         raise TaskStopError(f"任务状态为 {status.value}，无法停止", status_code=400)
 
     task_id = str(task.id)
-    if _mode_value(task) == "agent":
-        if status == TaskStatus.PENDING:
-            res = db.execute(
-                update(TaskInstance)
-                .where(TaskInstance.id == task.id, TaskInstance.status == TaskStatus.PENDING)
-                .values(status=TaskStatus.CANCELLED, finished_at=_now(),
-                        error_message="排队中被停止（未被 Agent 领取）")
-            )
-            db.commit()
-            if res.rowcount:
-                return {"message": "任务已取消（尚未被 Agent 领取）", "task_id": task_id, "status": "cancelled"}
+    agent = _mode_value(task) == "agent"
+    if status == TaskStatus.PENDING:
+        reason = "排队中被停止（未被 Agent 领取）" if agent else "排队 / 准备中被停止（进程尚未启动）"
+        if run_state.finish_run(db, task.id, {TaskStatus.PENDING}, TaskStatus.CANCELLED,
+                                desired_state="stop", error_message=reason, finish_reason="cancelled_in_queue"):
+            message = "任务已取消（尚未被 Agent 领取）" if agent else "任务已取消（尚未开始运行）"
+            return {"message": message, "task_id": task_id, "status": "cancelled"}
+        db.refresh(task)
+        status = TaskStatus(task.status)
+        if status not in (TaskStatus.RUNNING, TaskStatus.PAUSED):
+            raise TaskStopError(f"任务状态为 {status.value}，无法停止", status_code=409)
+
+    if agent:
+        if not run_state.transition(db, task.id, {TaskStatus.RUNNING, TaskStatus.PAUSED}, TaskStatus.STOPPING):
             db.refresh(task)
-        ok = await get_executor_for_task(task).stop_task(task_id)
-        if not ok:
-            raise TaskStopError("写入 Agent 停止标记失败", status_code=500)
+            raise TaskStopError(f"任务状态为 {TaskStatus(task.status).value}，无法停止", status_code=409)
         return {"message": "已向 Agent 发送停止指令，等待其终止进程后回报", "task_id": task_id,
                 "status": "stopping"}
 
-    ok = await get_executor_for_task(task).stop_task(task_id)
-    if not ok:
+    executor = get_executor_for_task(task)
+    if not _executor_has_handle(executor, task_id):
         raise TaskStopError(NOT_MANAGED_MESSAGE, status_code=409)
+    if not run_state.transition(db, task.id, {TaskStatus.RUNNING, TaskStatus.PAUSED}, TaskStatus.STOPPING):
+        db.refresh(task)
+        raise TaskStopError(f"任务状态为 {TaskStatus(task.status).value}，无法停止", status_code=409)
+    ok = await executor.stop_task(task_id)
+    if not ok:
+        raise TaskStopError("停止指令执行失败：任务已进入 STOPPING，宽限期后由回收器判定", status_code=500)
     return {"message": "任务已停止", "task_id": task_id, "status": "cancelled"}

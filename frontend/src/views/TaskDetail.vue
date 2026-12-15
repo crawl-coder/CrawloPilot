@@ -166,7 +166,7 @@ let pollTimer = null
 let scrollTimer = null
 let finalLogsFetched = false
 
-const TERMINAL = ['success', 'failed', 'cancelled', 'timeout']
+const TERMINAL = ['success', 'failed', 'cancelled', 'timeout', 'lost']
 
 const status = computed(() => liveStatus.value?.status || task.value?.status || 'pending')
 const statusType = computed(() => getStatusType(status.value))

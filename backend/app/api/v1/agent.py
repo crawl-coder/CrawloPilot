@@ -14,25 +14,20 @@ Agent 节点控制端 API
 """
 
 import hmac
-import io
-import os
-import tarfile
 import logging
 from pathlib import Path
 from app.core.config import settings
-from datetime import datetime
 from app.core.time_utils import cn_now
-from typing import Optional, List, Dict, Any
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db, SessionLocal
-from app.models import Node, NodeStatus, TaskInstance, TaskStatus, Spider, DeployMode
-from app.services.code_dir import existing_spider_code_dir
+from app.core.database import get_db
+from app.models import Node, NodeStatus, TaskInstance, TaskStatus, DeployMode
+from app.services import run_state
 
 logger = logging.getLogger(__name__)
 
@@ -136,30 +131,23 @@ def _task_log_path(task_id) -> Path:
     return LOGS_DIR / f"task_{task_id}.log"
 
 
-def _code_digest(code_dir: str) -> str:
-    """计算代码目录内容摘要（文件名+大小+mtime 的 sha256，排除 .git 等）。
+def _task_revision(db: Session, task: TaskInstance):
+    """任务钉住的代码版本（N14：摘要是代码包内容的 sha256，领取与下载用的是同一个包）。
 
-    不读文件内容，保证秒级响应；同一目录内容（路径+大小+修改时间）不变则摘要不变。
+    P1 之前创建、还没有 revision_id 的排队任务：领取时把当前代码目录打包并钉住。
     """
-    if not code_dir or not os.path.isdir(code_dir):
-        return ""
-    import hashlib
-    h = hashlib.sha256()
-    code_path = Path(code_dir)
-    skip = {".git", "__pycache__", ".DS_Store"}
-    for root, dirs, files in os.walk(code_dir):
-        dirs[:] = [d for d in dirs if d not in skip]
-        for f in sorted(files):
-            if f == ".DS_Store":
-                continue
-            fp = Path(root) / f
-            rel = fp.relative_to(code_path)
-            try:
-                st = fp.stat()
-                h.update(f"{rel}\0{st.st_size}\0{int(st.st_mtime)}\n".encode())
-            except OSError:
-                continue
-    return h.hexdigest()[:16]
+    from app.services import code_revision as revisions
+    rev = revisions.get_revision(db, task.revision_id)
+    if rev is None and task.spider:
+        try:
+            rev = revisions.snapshot_spider(db, task.spider)
+            task.revision_id = rev.id
+            db.commit()
+        except Exception as e:
+            logger.warning(f"任务 {task.id} 打包代码版本失败: {e}")
+            db.rollback()
+            return None
+    return rev
 
 
 def _write_task_logs(task_id, logs: str):
@@ -177,26 +165,6 @@ def _append_task_logs(task_id, logs: str):
             f.write(logs or "")
     except Exception as e:
         logger.warning(f"追加 Agent 任务日志失败: {e}")
-
-
-def _update_spider_stats(db, task: TaskInstance, status: TaskStatus):
-    try:
-        if not task.spider_id:
-            return
-        spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
-        if not spider:
-            return
-        spider.last_run_at = cn_now()
-        spider.last_run_status = status.value
-        if status == TaskStatus.SUCCESS:
-            spider.success_count = (spider.success_count or 0) + 1
-        elif status in (TaskStatus.FAILED, TaskStatus.TIMEOUT):
-            spider.error_count = (spider.error_count or 0) + 1
-        db.commit()
-        logger.info(f"任务 {task.id} 已更新爬虫统计: {spider.name} -> {status.value}")
-    except Exception as e:
-        logger.error(f"更新爬虫统计失败: {e}")
-        db.rollback()
 
 
 # ==================== API ====================
@@ -302,34 +270,29 @@ async def agent_get_tasks(
             .first()
         )
         if task:
-            # 原子领取：用条件 UPDATE 确保只有本节点能抢占该任务，
+            # 原子领取（经 run_state.transition 条件 UPDATE）：只有一个 agent 能把 PENDING 改成 RUNNING，
             # 避免多个 agent 同时读到同一 PENDING 任务导致重复执行。
-            claimed = db.execute(
-                update(TaskInstance)
-                .where(
-                    TaskInstance.id == task.id,
-                    TaskInstance.status == TaskStatus.PENDING,
-                )
-                .values(status=TaskStatus.RUNNING,
-                        started_at=task.started_at or cn_now())
-            )
-            db.commit()
-            if claimed.rowcount == 0:
-                # 已被其他 agent 抢占，继续找下一个
+            # Agent 协议 v1 之前没有 PREPARING：领取即 RUNNING，准备阶段的进度靠 /status、/logs 心跳。
+            now = cn_now()
+            if not run_state.transition(db, task.id, {TaskStatus.PENDING}, TaskStatus.RUNNING,
+                                        claimed_at=now, last_heartbeat_at=now):
+                # 已被其他 agent 抢占 / 已取消，继续找下一个
                 continue
+            db.refresh(task)
+            rev = _task_revision(db, task)
+            from app.services.task_service import agent_task_env
             return {
                 "task": {
                     "task_id": task.id,
                     "spider_id": task.spider_id,
                     "spider_name": task.spider_name,
                     "entry_file": task.spider.entry_file if task.spider else None,
-                    "args": (task.stats or {}).get("args"),
-                    "env": (task.stats or {}).get("env"),
-                    "timeout_seconds": (task.stats or {}).get("timeout_seconds"),
-                    "code_digest": _code_digest(
-                        existing_spider_code_dir(task.spider.project_id, task.spider_id)
-                        if task.spider else ""
-                    ),
+                    "args": task.legacy_args,
+                    "env": agent_task_env(task),
+                    "timeout_seconds": task.timeout_seconds or None,
+                    # 真实内容摘要（N14）：Agent 按它缓存代码，不变则免下载
+                    "code_digest": rev.digest if rev else "",
+                    "revision_id": rev.id if rev else None,
                 }
             }
 
@@ -349,10 +312,15 @@ async def agent_get_task_status(
     token = _extract_token(request)
     node = _validate_agent(db, node_id, token or "")
     task = _get_node_task(db, node, task_id)
-    stats = task.stats or {}
+    # Agent 运行期间每 1.5 秒轮询一次：顺带作为任务心跳（Agent 协议 v1 之前的过渡做法）
+    run_state.heartbeat(task.id, db=db)
+    db.refresh(task)
+    # 停止意图：desired_state=stop（取代 stats.stop_requested）；Agent 端协议不变
+    stop_requested = task.desired_state == "stop" or task.status == TaskStatus.STOPPING
     return {
         "status": task.status.value if hasattr(task.status, "value") else task.status,
-        "stop_requested": bool(stats.get("stop_requested")),
+        "stop_requested": bool(stop_requested),
+        "desired_state": task.desired_state,
     }
 
 
@@ -363,41 +331,31 @@ async def agent_get_task_code(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """下载爬虫代码包（tar.gz）"""
+    """下载任务钉住的代码版本（tar.gz，顶层目录 code/）。
+
+    V3 P1：返回 revision 对应的代码包文件本身，不再现场打包可变的代码目录——
+    派发后修改代码不影响已派发的任务；X-Code-Digest 为代码包内容摘要（与领取时的 code_digest 一致）。
+    """
+    from app.services import code_revision as revisions
+
     token = _extract_token(request)
     node = _validate_agent(db, node_id, token or "")
     task = _get_node_task(db, node, task_id)
-    if not task.spider_id:
+    if not task.spider_id and not task.revision_id:
         raise HTTPException(status_code=404, detail="任务或爬虫不存在")
-
-    spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
-    if not spider:
-        raise HTTPException(status_code=404, detail="爬虫不存在")
-
-    code_dir = existing_spider_code_dir(spider.project_id, spider.id)
-    if not code_dir:
+    rev = _task_revision(db, task)
+    if rev is None:
         raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
-
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        def _exclude_git(info):
-            parts = info.name.split("/")
-            # 排除 .git 目录及其内容、.DS_Store、__pycache__
-            for p in parts:
-                if p in (".git", "__pycache__", ".DS_Store"):
-                    return None
-            return info
-        tar.add(code_dir, arcname="code", filter=_exclude_git)
-
-    digest = _code_digest(code_dir)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
+    try:
+        path = revisions.ensure_available(rev)
+    except revisions.RevisionUnavailable as e:
+        raise HTTPException(status_code=410, detail=str(e))
+    run_state.heartbeat(task.id, db=db)
+    return FileResponse(
+        str(path),
         media_type="application/gzip",
-        headers={
-            "Content-Disposition": f'attachment; filename="task_{task_id}.tar.gz"',
-            "X-Code-Digest": digest,
-        },
+        filename=f"task_{task_id}.tar.gz",
+        headers={"X-Code-Digest": rev.digest},
     )
 
 
@@ -413,6 +371,7 @@ async def agent_upload_logs(
     node = _validate_agent(db, data.node_id, token or "")
     _get_node_task(db, node, task_id)
     _append_task_logs(task_id, data.logs)
+    run_state.heartbeat(task_id, db=db)  # 日志上报也是心跳
     return {"ok": True}
 
 
@@ -433,22 +392,22 @@ async def agent_report_task(
     except ValueError:
         raise HTTPException(status_code=400, detail=f"无效的任务状态: {data.status}")
 
-    # 终态原子更新（统一经 TaskStateStore）
-    from app.services.task_state_store import get_task_state_store
-    updated = get_task_state_store().complete_task(
+    if status not in run_state.TERMINAL_STATUSES or status == TaskStatus.LOST:
+        raise HTTPException(status_code=400, detail=f"Agent 只能回报终态: {data.status}")
+
+    # 终态原子更新（经 run_state：终态不可覆盖；STOPPING 下记为 CANCELLED；爬虫 / 调度统计统一回写）
+    updated = run_state.complete_run(
         task_id, status, cn_now(),
         data.pages_crawled or 0, data.items_scraped or 0, data.errors_count or 0,
-        data.error_message, deploy_mode="agent",
+        data.error_message, deploy_mode=DeployMode.AGENT,
         logs=data.logs, log_dir=LOGS_DIR,
     )
 
     if not updated:
         logger.info(f"Agent 回报任务 {task_id} 终态 {status.value}，但任务已是终态，已忽略")
 
-    # 统计回写（仅当任务确实进入终态时）
+    db.expire_all()
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
-    if task:
-        _update_spider_stats(db, task, task.status if hasattr(task.status, "value") else TaskStatus(task.status))
     logger.info(
         f"Agent 任务 {task_id} 完成: {status.value}, "
         f"pages={task.pages_crawled}, items={task.items_scraped}, duration={task.duration}s"

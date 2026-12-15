@@ -26,7 +26,9 @@ from dataclasses import dataclass, field
 from threading import Lock, Thread
 
 from app.core.database import SessionLocal
-from app.models import TaskInstance, TaskStatus, Spider
+from app.core.config import settings
+from app.models import TaskInstance, TaskStatus
+from app.services import run_state
 from app.services.crawlo_command import plan_run
 from app.services.crawlo_metrics import parse_metrics, judge_result
 from app.services.task_logs import LOGS_DIR, read_tail_lines
@@ -373,16 +375,24 @@ class LocalExecutor:
         process = LocalSpiderProcess(config.task_id)
 
         try:
+            # QUEUED → PREPARING（claimed_at）；准备阶段被取消的任务不再启动
+            run_state.mark_claimed(config.task_id)
             await asyncio.to_thread(self._install_requirements, config.code_dir)
+            if not run_state.is_active(config.task_id):
+                logger.info(f"[{config.task_id}] 任务在准备阶段已结束（被取消？），不再启动进程")
+                return config.task_id
 
             process.start(config)
             self.active_tasks[config.task_id] = process
 
-            self._update_task_status(
+            if not run_state.set_running(
                 config.task_id,
-                TaskStatus.RUNNING,
-                process_id=process.process.pid if process.process else None
-            )
+                process_id=process.process.pid if process.process else None,
+            ):
+                # 启动的同时任务已被取消 / 判定终态：立即终止刚启动的进程
+                logger.warning(f"[{config.task_id}] 任务已不在活跃状态，终止刚启动的进程")
+                await asyncio.to_thread(process.terminate)
+                return config.task_id
 
             Thread(
                 target=self._monitor_process,
@@ -397,7 +407,8 @@ class LocalExecutor:
         except Exception as e:
             logger.error(f"本地任务启动失败: {e}")
             self._update_task_completion(
-                config.task_id, TaskStatus.FAILED, cn_now(), error_message=str(e)
+                config.task_id, TaskStatus.FAILED, cn_now(), error_message=str(e),
+                failure_class="env_error",
             )
             raise
 
@@ -421,17 +432,31 @@ class LocalExecutor:
     def _monitor_process(self, task_id: str, process: LocalSpiderProcess, timeout: Optional[int]):
         """等待进程结束（或超时），解析指标、判定成败、回写数据库"""
         try:
-            wait_timeout = timeout if timeout and timeout > 0 else None
+            import time as _time
+            deadline = _time.monotonic() + timeout if timeout and timeout > 0 else None
             timed_out = False
-            try:
-                exit_code = process.process.wait(timeout=wait_timeout)
-            except subprocess.TimeoutExpired:
+            exit_code = None
+            interval = max(1, settings.RUN_HEARTBEAT_INTERVAL_SECONDS)
+            # 等待进程结束，期间按间隔写心跳（reaper 据此判定 LOST）
+            while True:
+                remaining = None if deadline is None else deadline - _time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    break
+                try:
+                    exit_code = process.process.wait(
+                        timeout=interval if remaining is None else min(interval, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    run_state.heartbeat(task_id)
+            if exit_code is None and process.process.poll() is None:
                 timed_out = True
                 logger.warning(f"[{task_id}] 进程超时 ({timeout}s)，终止")
                 with process._lock:
                     process.terminate()
                     if process.status in (TaskStatus.RUNNING, TaskStatus.PAUSED, TaskStatus.PENDING):
                         process.status = TaskStatus.TIMEOUT
+                exit_code = process.process.poll()
+            elif exit_code is None:
                 exit_code = process.process.poll()
 
             process.wait_reader()
@@ -459,8 +484,9 @@ class LocalExecutor:
                 process.items_scraped,
                 process.errors_count,
                 error_message=error_msg,
+                exit_code=exit_code,
+                finish_reason=process.close_reason,
             )
-            self._update_spider_stats(task_id, process.status)
             logger.info(
                 f"[{task_id}] 进程完成: exit_code={exit_code}, status={process.status.value}, "
                 f"pages={process.pages_crawled}, items={process.items_scraped}, "
@@ -473,35 +499,14 @@ class LocalExecutor:
             self._update_task_completion(
                 task_id, TaskStatus.FAILED, process.finished_at, 0, 0, 0, error_message=str(e)
             )
-            self._update_spider_stats(task_id, TaskStatus.FAILED)
         finally:
             Thread(target=self._delayed_cleanup, args=(task_id,), daemon=True,
                    name=f"cleanup-{task_id}").start()
 
-    def _update_spider_stats(self, task_id: str, status: TaskStatus):
-        """任务结束后同步爬虫的运行统计（last_run / 成功失败计数）"""
-        db = SessionLocal()
-        try:
-            if not str(task_id).isdigit():
-                return
-            task = db.query(TaskInstance).filter(TaskInstance.id == int(task_id)).first()
-            if not task or not task.spider_id:
-                return
-            spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
-            if not spider:
-                return
-            spider.last_run_at = cn_now()
-            spider.last_run_status = status.value
-            if status == TaskStatus.SUCCESS:
-                spider.success_count = (spider.success_count or 0) + 1
-            elif status in (TaskStatus.FAILED, TaskStatus.TIMEOUT):
-                spider.error_count = (spider.error_count or 0) + 1
-            db.commit()
-        except Exception as e:
-            logger.error(f"[{task_id}] 更新爬虫统计失败: {e}")
-            db.rollback()
-        finally:
-            db.close()
+    def has_task(self, task_id: str) -> bool:
+        """是否持有任务的进程句柄（停止前判断；找不到时不改状态，返回 409）"""
+        process = self.active_tasks.get(str(task_id))
+        return bool(process and process.is_running)
 
     def _delayed_cleanup(self, task_id: str):
         import time
@@ -541,7 +546,7 @@ class LocalExecutor:
             else:
                 os.killpg(pid, signal.SIGSTOP)
             process.status = TaskStatus.PAUSED
-            self._update_task_status(task_id, TaskStatus.PAUSED)
+            self._transition(task_id, {TaskStatus.RUNNING}, TaskStatus.PAUSED, desired_state="pause")
             logger.info(f"任务 {task_id} 已暂停")
             return True
         except Exception as e:
@@ -558,7 +563,7 @@ class LocalExecutor:
             if sys.platform != 'win32':
                 os.killpg(pid, signal.SIGCONT)
             process.status = TaskStatus.RUNNING
-            self._update_task_status(task_id, TaskStatus.RUNNING)
+            self._transition(task_id, {TaskStatus.PAUSED}, TaskStatus.RUNNING, desired_state="run")
             logger.info(f"任务 {task_id} 已恢复")
             return True
         except Exception as e:
@@ -604,29 +609,15 @@ class LocalExecutor:
             return '\n'.join(lines)
         return "无日志（进程可能尚未启动或日志已清理）"
 
-    def _update_task_status(
-        self,
-        task_id: str,
-        status: TaskStatus,
-        process_id: int = None,
-        error_message: str = None
-    ):
-        """更新数据库中的任务状态（非终态）"""
+    def _transition(self, task_id: str, from_set, to: TaskStatus, **fields) -> bool:
+        """非终态转换（暂停 / 恢复），经 run_state"""
         db = SessionLocal()
         try:
-            task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
-            if task:
-                task.status = status
-                if process_id is not None:
-                    task.process_id = process_id
-                if error_message:
-                    task.error_message = error_message
-                if status == TaskStatus.RUNNING and not task.started_at:
-                    task.started_at = cn_now()
-                db.commit()
+            return run_state.transition(db, task_id, from_set, to, **fields)
         except Exception as e:
-            logger.error(f"更新任务状态失败: {e}")
+            logger.error(f"[{task_id}] 状态转换失败: {e}")
             db.rollback()
+            return False
         finally:
             db.close()
 
@@ -638,13 +629,13 @@ class LocalExecutor:
         pages_crawled: int = 0,
         items_scraped: int = 0,
         errors_count: int = 0,
-        error_message: str = None
+        error_message: str = None,
+        **kwargs,
     ):
-        """更新任务完成信息（统一经 TaskStateStore，原子终态保护）"""
-        from app.services.task_state_store import get_task_state_store
-        return get_task_state_store().complete_task(
+        """写终态（经 run_state.complete_run：条件 UPDATE，终态不可覆盖；STOPPING 下记为 CANCELLED）"""
+        return run_state.complete_run(
             task_id, status, finished_at,
-            pages_crawled, items_scraped, errors_count, error_message,
+            pages_crawled, items_scraped, errors_count, error_message, **kwargs,
         )
 
     async def cleanup(self):

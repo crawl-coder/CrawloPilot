@@ -47,6 +47,8 @@
             <el-option label="失败" value="failed" />
             <el-option label="超时" value="timeout" />
             <el-option label="已取消" value="cancelled" />
+            <el-option label="停止中" value="stopping" />
+            <el-option label="失联" value="lost" />
           </el-select>
         </el-form-item>
         <el-form-item>
@@ -141,7 +143,7 @@
                 size="small"
                 type="primary"
                 plain
-                :disabled="!['failed', 'timeout', 'success', 'cancelled'].includes(row.status)"
+                :disabled="!['failed', 'timeout', 'success', 'cancelled', 'lost'].includes(row.status)"
                 :loading="actionLoading === row.id + '-retry'"
                 @click="handleRetry(row)"
               >

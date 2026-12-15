@@ -13,6 +13,8 @@ export function getStatusType(status) {
     cancelled: 'info',
     paused: 'warning',
     timeout: 'danger',
+    stopping: 'warning',
+    lost: 'danger',
     // 爬虫/项目状态
     draft: 'info',
     active: 'success',
@@ -41,6 +43,8 @@ export function getStatusText(status) {
     cancelled: '已取消',
     paused: '已暂停',
     timeout: '超时',
+    stopping: '停止中',
+    lost: '失联',
     draft: '草稿',
     active: '启用',
     disabled: '已禁用',

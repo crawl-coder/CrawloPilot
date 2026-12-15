@@ -152,6 +152,20 @@ class Settings(BaseSettings):
     # 日志清理、数据治理、Redis、心跳 reaper、告警引擎。仅供进程内测试使用。
     BACKGROUND_TASKS_ENABLED: bool = True
 
+    # V3 P1 运行回收（reaper，app/services/run_reaper.py）
+    RUN_REAPER_INTERVAL_SECONDS: int = 30      # reaper 周期
+    RUN_HEARTBEAT_INTERVAL_SECONDS: int = 15   # 执行器写心跳的间隔
+    RUN_HEARTBEAT_TIMEOUT_SECONDS: int = 120   # RUNNING / PAUSED 心跳超过该时长判 LOST；并发守卫也不再计入
+    RUN_QUEUE_TIMEOUT_SECONDS: int = 600       # 排队（未领取）超过该时长判 FAILED(no_capacity)；0 关闭
+    RUN_PREPARE_TIMEOUT_SECONDS: int = 900     # 准备阶段（已领取未启动）超过该时长判 FAILED(prepare_timeout)；0 关闭
+    RUN_STOP_GRACE_SECONDS: int = 60           # STOPPING 宽限期：之后有心跳判 CANCELLED，无心跳判 LOST
+
+    # V3 P1 代码版本与工作目录（app/services/code_revision.py）
+    CODE_REVISION_RETENTION_DAYS: int = 30     # 非最新、无活跃运行引用的版本超过该天数未使用则回收代码包；0 关闭
+    RUN_WORKDIR_RETENTION_HOURS: int = 24      # 终态任务的本机工作目录（代码包解出的副本）保留时长
+    EVENT_OUTBOX_RETENTION_DAYS: int = 7       # event_outbox 保留天数（P1 无消费者）
+    ARTIFACT_GC_INTERVAL_SECONDS: int = 3600   # 代码包 / 工作目录 / outbox 回收周期
+
     # CORS
     CORS_ORIGINS: list = ["http://localhost:3000", "http://localhost:8080"]
     

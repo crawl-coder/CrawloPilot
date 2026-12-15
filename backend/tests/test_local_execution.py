@@ -142,7 +142,7 @@ def test_agent_stop_pending_cancels_running_marks(client, admin_token, db_sessio
     resp = client.post(f"{API}/execution/tasks/{running.id}/stop", headers=auth(admin_token))
     assert resp.status_code == 200 and resp.json()["status"] == "stopping"
     t = get_task(running.id)
-    assert t.status == TaskStatus.RUNNING and t.stats["stop_requested"] is True
+    assert t.status == TaskStatus.STOPPING and t.desired_state == "stop"  # V3 P1：取代 stats.stop_requested
 
 
 # ---------------------------- S1：环境白名单与开关 ----------------------------
@@ -246,7 +246,7 @@ def test_explicit_timeout_overrides_spider_config(client, admin_token, code_spid
     spider = code_spider(SLEEPER.format(secs=30), config={"timeout_seconds": 600})
     resp = run_task(client, admin_token, spider["id"], timeout=1)
     assert wait_terminal(resp.json()["id"], timeout=15).status == TaskStatus.TIMEOUT
-    assert get_task(resp.json()["id"]).stats["timeout_seconds"] == 1
+    assert get_task(resp.json()["id"]).timeout_seconds == 1
 
 
 def test_resolve_timeout(monkeypatch):
@@ -276,8 +276,9 @@ def test_agent_dispatch_carries_timeout(client, admin_token, db_session, code_sp
     assert resp.status_code == 200, resp.text
     task = get_task(resp.json()["id"])
     assert task.status == TaskStatus.PENDING
-    assert task.stats["timeout_seconds"] == 900
-    assert task.stats["env"]["CRAWLOPILOT_TASK_TIMEOUT"] == "900"
+    assert task.timeout_seconds == 900
+    from app.services.task_service import agent_task_env
+    assert agent_task_env(task)["CRAWLOPILOT_TASK_TIMEOUT"] == "900"
 
 
 def test_retry_keeps_args_env_timeout(client, admin_token, db_session, make_spider, monkeypatch):
@@ -374,7 +375,7 @@ def test_spider_run_endpoint_passes_actor_and_timeout(client, admin_token, user_
     task_id = resp.json().get("id") or resp.json().get("task_id")
     task = wait_terminal(task_id, timeout=15)
     assert task.status == TaskStatus.TIMEOUT
-    assert get_task(task_id).stats["timeout_seconds"] == 1
+    assert get_task(task_id).timeout_seconds == 1
     # 普通用户走同一入口：本地执行被拒绝（不论其是否属于该团队，都不能在控制面执行代码）
     denied = client.post(f"{API}/spiders/{spider['id']}/run", json={}, headers=auth(user_token))
     assert denied.status_code in (400, 403, 404), denied.text

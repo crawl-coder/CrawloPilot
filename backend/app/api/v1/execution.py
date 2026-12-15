@@ -258,7 +258,7 @@ async def get_task_status(
     elif task.started_at and task.finished_at:
         duration = (task.finished_at - task.started_at).total_seconds()
     elif task.started_at and task.status not in (
-        TaskStatus.SUCCESS, TaskStatus.FAILED,
+        TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.LOST,
         TaskStatus.CANCELLED, TaskStatus.TIMEOUT,
     ):
         # 运行中：实时返回已运行秒数（北京时间）
@@ -392,7 +392,7 @@ async def get_running_tasks(
 ):
     """获取运行中的任务"""
     tasks = scope_tasks(db.query(TaskInstance), db, current_user).filter(
-        TaskInstance.status.in_([TaskStatus.RUNNING, TaskStatus.PENDING])
+        TaskInstance.status.in_([TaskStatus.RUNNING, TaskStatus.PENDING, TaskStatus.PAUSED, TaskStatus.STOPPING])
     ).order_by(TaskInstance.created_at.desc()).all()
     return [_serialize_task(t) for t in tasks]
 
@@ -486,7 +486,7 @@ def _serialize_task(task: TaskInstance, spider: Optional[Spider] = None) -> dict
     # 实时执行时长：任务未结束时按 started_at 到当前时间估算（北京时间）
     duration = float(task.duration) if task.duration is not None else None
     if duration is None and task.started_at and task.status not in (
-        TaskStatus.SUCCESS, TaskStatus.FAILED,
+        TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.LOST,
         TaskStatus.CANCELLED, TaskStatus.TIMEOUT,
     ):
         from app.core.time_utils import cn_now
@@ -516,6 +516,29 @@ def _serialize_task(task: TaskInstance, spider: Optional[Spider] = None) -> dict
         "items_scraped": task.items_scraped or 0,
         "errors_count": task.errors_count or 0,
         "log_url": task.log_url,
+        # V3 P1 run 字段（新增，前端可按需使用）
+        "team_id": task.team_id,
+        "trigger": task.trigger,
+        "triggered_by": task.triggered_by,
+        "scheduled_for": task.scheduled_for.isoformat() if task.scheduled_for else None,
+        "retry_of_run_id": task.retry_of_run_id,
+        "attempt": task.attempt or 1,
+        "revision_id": task.revision_id,
+        "code_digest": task.revision.digest if task.revision else None,
+        "revision_seq": task.revision.seq if task.revision else None,
+        "desired_state": task.desired_state,
+        "finish_reason": task.finish_reason,
+        "failure_class": task.failure_class,
+        "exit_code": task.exit_code,
+        "timeout_seconds": task.timeout_seconds,
+        "queued_at": task.queued_at.isoformat() if task.queued_at else None,
+        "claimed_at": task.claimed_at.isoformat() if task.claimed_at else None,
+        "last_heartbeat_at": task.last_heartbeat_at.isoformat() if task.last_heartbeat_at else None,
+        "requests": task.requests or 0,
+        "responses": task.responses if task.responses is not None else (task.pages_crawled or 0),
+        "items": task.items if task.items is not None else (task.items_scraped or 0),
+        "errors": task.errors if task.errors is not None else (task.errors_count or 0),
+        "bytes": task.bytes or 0,
     }
 
 
@@ -550,44 +573,26 @@ async def get_task_detail(
 @router.post("/tasks/{task_id}/retry")
 async def retry_task(
     task_id: str,
+    background_tasks: BackgroundTasks,
+    use_latest_code: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """
-    重试任务（终态任务：失败/超时=纠错重跑，成功/取消=再跑一次）
+    重试任务（终态任务：失败/超时/失联=纠错重跑，成功/取消=再跑一次）
 
-    走统一任务服务创建并分发，保留原任务的节点与部署模式
-    （旧实现强制 local 重跑，docker/ssh 任务重试会降级，已修复）
+    V3 P1：trigger=retry、retry_of_run_id=原任务、attempt+1；沿用原任务的代码版本（revision_id）、
+    节点、参数、schedule_id / scheduled_for。`use_latest_code=true` 时改用当前代码目录重新打包的版本。
     """
     get_task_for_user(db, current_user, task_id)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    TERMINAL_STATUSES = [TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.TIMEOUT, TaskStatus.CANCELLED]
-    if task.status not in TERMINAL_STATUSES:
-        raise HTTPException(status_code=400, detail="运行中的任务不能重试，请先停止")
-
-    from app.services.task_service import create_and_run_task, AGENT_TIMEOUT_ENV
-    prev = task.stats if isinstance(task.stats, dict) else {}
-    prev_env = dict(prev.get("env") or {})
-    prev_env.pop(AGENT_TIMEOUT_ENV, None)  # 由 create_and_run_task 按新任务重新注入
+    from app.services.task_service import retry_run
     try:
-        result = create_and_run_task(
-            db,
-            spider_id=task.spider_id,
-            node_id=task.node_id,
-            schedule_id=None,       # 重试视为手动触发，不占调度幂等槽位
-            expected_run_at=None,
-            memory_limit=task.memory_limit,  # 保留原任务 Docker 资源限制
-            cpu_limit=task.cpu_limit,
-            # 保留原任务的参数、环境变量与超时（0 表示不限）
-            task_args=prev.get("args"),
-            task_env=prev_env or None,
-            timeout_seconds=prev["timeout_seconds"] if prev.get("timeout_seconds") is not None
-            else (0 if "timeout_seconds" in prev else None),
-            actor=current_user,
-        )
+        result = retry_run(db, task, actor=current_user, use_latest_code=use_latest_code,
+                           background_tasks=background_tasks)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -608,7 +613,7 @@ async def delete_task(
         raise HTTPException(status_code=404, detail="Task not found")
     
     # 如果任务正在运行,先按部署模式停止对应执行器
-    if task.status in [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.PAUSED]:
+    if task.status in [TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.PAUSED, TaskStatus.STOPPING]:
         try:
             from app.services.executor_registry import get_executor_for_task
             executor = get_executor_for_task(task)

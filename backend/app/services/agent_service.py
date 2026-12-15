@@ -4,7 +4,7 @@ Agent 任务服务端 shim
 Agent 模式的任务由节点上的 agent 程序执行并回报，控制端只负责：
 - 状态：读取数据库（agent 回报）
 - 日志：读取 _task_logs 落盘文件（agent 实时上报）
-- 停止：写入 task.stats.stop_requested 标记，agent 轮询到后终止进程
+- 停止：转 STOPPING（desired_state=stop），agent 轮询 /status 看到 stop_requested 后终止进程
 """
 
 import logging
@@ -46,10 +46,9 @@ class AgentTaskService:
             )
             if not task:
                 raise ValueError(f"任务 {task_id} 不存在")
-            # 确保任务处于 PENDING，等待节点 agent 领取
+            # V3 P1：终态不可覆盖，不再把已结束的任务改回 PENDING
             if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
-                task.status = TaskStatus.PENDING
-                db.commit()
+                raise ValueError(f"任务 {task_id} 状态为 {task.status.value}，不能再派发给 Agent")
             logger.info(f"Agent 任务 {task_id} 已就绪，等待节点领取")
             return task_id
         finally:
@@ -89,19 +88,23 @@ class AgentTaskService:
             return "读取日志失败"
 
     async def stop_task(self, task_id: str) -> bool:
-        """写入停止标记，Agent 轮询到后终止进程"""
+        """请求停止（V3 P1：取代 stats.stop_requested）。
+
+        排队中直接取消；运行中转 STOPPING（desired_state=stop），Agent 轮询 /status 看到后终止进程并回报。
+        """
+        from app.services import run_state
         db = SessionLocal()
         try:
-            task = db.query(TaskInstance).filter(TaskInstance.id == int(task_id)).first() \
-                if str(task_id).isdigit() else None
-            if not task:
+            if not str(task_id).isdigit():
                 return False
-            stats = dict(task.stats or {})
-            stats["stop_requested"] = True
-            task.stats = stats
-            db.commit()
-            logger.info(f"Agent 任务 {task_id} 已写入停止标记")
-            return True
+            if run_state.finish_run(db, task_id, {TaskStatus.PENDING}, TaskStatus.CANCELLED,
+                                    desired_state="stop", error_message="排队中被停止（未被 Agent 领取）"):
+                return True
+            ok = run_state.transition(db, task_id, {TaskStatus.RUNNING, TaskStatus.PAUSED}, TaskStatus.STOPPING)
+            if ok:
+                logger.info(f"Agent 任务 {task_id} 已进入 STOPPING，等待 Agent 终止进程")
+            status = db.query(TaskInstance.status).filter(TaskInstance.id == int(task_id)).scalar()
+            return ok or status == TaskStatus.STOPPING
         except Exception as e:
             logger.error(f"写入 Agent 停止标记失败: {e}")
             db.rollback()
