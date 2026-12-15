@@ -94,6 +94,12 @@
             {{ spider?.timeout_seconds != null ? spider.timeout_seconds : '默认（全局）' }}
           </el-descriptions-item>
           <el-descriptions-item label="并发上限">{{ spider?.max_concurrent ?? 1 }}（0 = 不限）</el-descriptions-item>
+          <el-descriptions-item label="运行时配置">{{ runtimeSummary }}</el-descriptions-item>
+          <el-descriptions-item label="断点续爬">
+            <el-tag size="small" :type="spider?.checkpoint_enabled ? 'success' : 'info'">
+              {{ spider?.checkpoint_enabled ? `已开启（保留 ${spider?.checkpoint_keep_runs ?? 5} 份）` : '未开启' }}
+            </el-tag>
+          </el-descriptions-item>
           <el-descriptions-item label="运行统计">
             总运行 {{ spider?.run_count || 0 }} 次 · 成功 {{ spider?.success_count || 0 }} / 失败 {{ spider?.error_count || 0 }}
           </el-descriptions-item>
@@ -303,6 +309,29 @@
             </el-form-item>
           </el-card>
 
+          <el-card shadow="never" class="section-card">
+            <template #header>
+              <div class="card-head">
+                <span>运行环境与断点续爬</span>
+                <span class="muted">爬虫级 runtime 覆盖项目级同名字段；未设置时继承项目默认</span>
+              </div>
+            </template>
+            <RuntimeConfigForm v-model="settingsForm.runtime" :allow-inherit="true"
+                               :disabled="!can('spider:write')" />
+            <el-form-item label="断点续爬">
+              <el-switch v-model="settingsForm.checkpoint_enabled" :disabled="!can('spider:write')" />
+              <span class="form-tip inline">
+                显式开启后，运行注入 Crawlo 检查点配置（CHECKPOINT_ENABLED / CHECKPOINT_SAVE_ON_SIGNAL / CHECKPOINT_DIR）；
+                仅单机运行可用，支持“停止并保留断点”与“从断点继续”。
+              </span>
+            </el-form-item>
+            <el-form-item label="保留检查点份数">
+              <el-input-number v-model="settingsForm.checkpoint_keep_runs" :min="1" :max="100"
+                               controls-position="right" :disabled="!can('spider:write')" />
+              <span class="form-tip inline">Crawlo 每项目 + 爬虫维护一份检查点；该值作为保留策略记录</span>
+            </el-form-item>
+          </el-card>
+
           <div class="settings-save" v-can="{ perm: 'spider:write', team: spider?.team_id }">
             <el-button type="primary" :loading="savingSettings" @click="handleSaveSettings">保存设置</el-button>
           </div>
@@ -332,6 +361,7 @@ import { toRows, toObject } from '@/utils/serverState'
 import RunTrendChart from '@/components/run/RunTrendChart.vue'
 import RevisionFileBrowser from '@/components/RevisionFileBrowser.vue'
 import KeyValueTable from '@/components/KeyValueTable.vue'
+import RuntimeConfigForm from '@/components/RuntimeConfigForm.vue'
 import RunDialog from '@/components/RunDialog.vue'
 import { getSpiderStatusType as getStatusType, getSpiderStatusText as getStatusText, getSpiderTypeColor, formatDateTime as formatDate } from '@/utils/common'
 import { getTaskStatusType, getTaskStatusText } from '@/utils/common'
@@ -359,6 +389,20 @@ const formatMap = (obj) => {
   if (!entries.length) return '-'
   return entries.map(([k, v]) => `${k}=${v}`).join(', ')
 }
+const formatRuntime = (rt) => {
+  if (!rt || typeof rt !== 'object') return ''
+  const parts = [rt.kind || 'venv']
+  if (rt.python) parts.push(`Python ${rt.python}`)
+  if (Array.isArray(rt.extras) && rt.extras.length) parts.push(`extras: ${rt.extras.join(', ')}`)
+  if (rt.crawlo_version) parts.push(`crawlo ${rt.crawlo_version}`)
+  if (rt.image) parts.push(`image: ${rt.image}`)
+  return parts.join(' · ')
+}
+const runtimeSummary = computed(() => {
+  if (spider.value?.runtime) return formatRuntime(spider.value.runtime)
+  if (project.value?.runtime) return `继承项目：${formatRuntime(project.value.runtime)}`
+  return '默认（venv）'
+})
 
 // 运行对话框
 const showRunDialog = ref(false)
@@ -437,7 +481,10 @@ const settingsForm = reactive({
   max_concurrent: 1,
   default_args: [{ key: '', value: '' }],
   default_settings: [{ key: '', value: '' }],
-  default_env: [{ key: '', value: '' }]
+  default_env: [{ key: '', value: '' }],
+  runtime: null,
+  checkpoint_enabled: false,
+  checkpoint_keep_runs: 5
 })
 const savingSettings = ref(false)
 
@@ -456,7 +503,10 @@ const fillSettingsForm = (sp) => {
     max_concurrent: sp.max_concurrent ?? 1,
     default_args: rowsOrDefault(sp.default_args),
     default_settings: rowsOrDefault(sp.default_settings),
-    default_env: rowsOrDefault(sp.default_env)
+    default_env: rowsOrDefault(sp.default_env),
+    runtime: sp.runtime && typeof sp.runtime === 'object' ? { ...sp.runtime } : null,
+    checkpoint_enabled: !!sp.checkpoint_enabled,
+    checkpoint_keep_runs: sp.checkpoint_keep_runs ?? 5
   })
 }
 
@@ -496,7 +546,10 @@ const handleSaveSettings = async () => {
       max_concurrent: settingsForm.max_concurrent ?? 1,
       default_args: mappingOrNull(settingsForm.default_args),
       default_settings: mappingOrNull(settingsForm.default_settings),
-      default_env: mappingOrNull(settingsForm.default_env)
+      default_env: mappingOrNull(settingsForm.default_env),
+      runtime: settingsForm.runtime && typeof settingsForm.runtime === 'object' ? settingsForm.runtime : null,
+      checkpoint_enabled: !!settingsForm.checkpoint_enabled,
+      checkpoint_keep_runs: settingsForm.checkpoint_keep_runs ?? 5
     }
     spider.value = await updateSpider(spiderId, payload)
     fillSettingsForm(spider.value)

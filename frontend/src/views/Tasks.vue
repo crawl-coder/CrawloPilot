@@ -90,6 +90,7 @@
             <el-tag :type="getStatusType(row.status)" size="small">
               {{ getStatusText(row.status) }}
             </el-tag>
+            <el-tag v-if="row.has_checkpoint" size="small" type="success" effect="plain" style="margin-left: 4px">断点</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="服务器" min-width="150">
@@ -176,6 +177,16 @@
                 停止
               </el-button>
               <el-button
+                v-if="canRun(row) && row.checkpoint_enabled && ['running', 'paused'].includes(row.status)"
+                size="small"
+                type="warning"
+                plain
+                :loading="actionLoading === row.id + '-stop-checkpoint'"
+                @click="handleStopCheckpointTask(row)"
+              >
+                保留断点
+              </el-button>
+              <el-button
                 v-if="canRun(row)"
                 size="small"
                 type="primary"
@@ -230,7 +241,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Refresh } from '@element-plus/icons-vue'
 import { stopTask, pauseTask, resumeTask, deleteTask, retryTask, getTaskStats } from '@/api/execution'
-import { listRuns } from '@/api/run'
+import { listRuns, stopRun } from '@/api/run'
 import { getServers } from '@/api/server'
 import { useUserStore } from '@/stores/user'
 import { TRIGGER_MAP, triggerText } from '@/utils/run'
@@ -392,6 +403,23 @@ const handleStopTask = async (row) => {
     })
     await stopTask(row.id)
     ElMessage.success('任务停止请求已发送')
+    loadTasks()
+  } catch (error) {
+    if (error !== 'cancel') notifyError(error, '停止任务失败')
+  } finally {
+    actionLoading.value = ''
+  }
+}
+
+// 停止并保留断点
+const handleStopCheckpointTask = async (row) => {
+  actionLoading.value = row.id + '-stop-checkpoint'
+  try {
+    await ElMessageBox.confirm('将发送 SIGINT 优雅关闭并保留检查点，确定吗？', '停止并保留断点', {
+      confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning'
+    })
+    await stopRun(row.id, true)
+    ElMessage.success('停止并保留断点请求已发送')
     loadTasks()
   } catch (error) {
     if (error !== 'cancel') notifyError(error, '停止任务失败')

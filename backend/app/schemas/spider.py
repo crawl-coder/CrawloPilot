@@ -42,6 +42,9 @@ class SpiderBase(BaseModel):
     default_env: Optional[Dict[str, Any]] = None
     timeout_seconds: Optional[int] = None
     retry_policy: Optional[Dict[str, Any]] = None
+    runtime: Optional[Dict[str, Any]] = None
+    checkpoint_enabled: Optional[bool] = None
+    checkpoint_keep_runs: Optional[int] = None
 
     # Git相关（V3 P3：代码源在项目上，这些字段忽略）
     git_url: Optional[str] = None
@@ -79,6 +82,9 @@ class SpiderUpdate(BaseModel):
     default_env: Optional[Dict[str, Any]] = None
     timeout_seconds: Optional[int] = None
     retry_policy: Optional[Dict[str, Any]] = None
+    runtime: Optional[Dict[str, Any]] = None
+    checkpoint_enabled: Optional[bool] = None
+    checkpoint_keep_runs: Optional[int] = None
     git_credential_id: Optional[int] = None  # 更新引用的共享凭据（不传=不修改；显式传 null=清除引用）
 
 
@@ -130,6 +136,9 @@ class SpiderOut(BaseModel):
     default_env: Optional[Dict[str, Any]] = None
     timeout_seconds: Optional[int] = None
     retry_policy: Optional[Dict[str, Any]] = None
+    runtime: Optional[Dict[str, Any]] = None
+    checkpoint_enabled: bool = False
+    checkpoint_keep_runs: int = 5
 
     git_url: Optional[str] = None
     git_auth_type: Optional[str] = None
@@ -173,6 +182,9 @@ class SpiderOut(BaseModel):
             default_env=getattr(spider, "default_env", None),
             timeout_seconds=getattr(spider, "timeout_seconds", None),
             retry_policy=getattr(spider, "retry_policy", None),
+            runtime=getattr(spider, "runtime", None),
+            checkpoint_enabled=bool(getattr(spider, "checkpoint_enabled", False)),
+            checkpoint_keep_runs=int(getattr(spider, "checkpoint_keep_runs", None) or 5),
             git_url=spider.git_url,
             git_auth_type=spider.git_auth_type,
             git_username=spider.git_username,

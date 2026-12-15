@@ -12,6 +12,7 @@
           分布式 · {{ run.worker_count || 1 }} workers
         </el-tag>
         <el-tag v-if="run?.degraded" size="small" type="warning" effect="dark" style="margin-left: 6px">降级</el-tag>
+        <el-tag v-if="run?.has_checkpoint" size="small" type="success" effect="plain" style="margin-left: 6px">有断点</el-tag>
       </template>
       <template #extra>
         <div class="header-actions">
@@ -24,6 +25,14 @@
             </el-button>
             <el-button v-if="isRunning || isPaused || isPending" size="small" type="danger" :loading="actionLoading" @click="handleStop">
               {{ isDistributed ? '集群停止' : '停止' }}
+            </el-button>
+            <el-button v-if="(isRunning || isPaused) && run?.checkpoint_enabled && !isDistributed"
+                       size="small" type="warning" plain :loading="actionLoading" @click="handleStopCheckpoint">
+              停止并保留断点
+            </el-button>
+            <el-button v-if="isTerminalStatus && run?.has_checkpoint" size="small" type="success"
+                       :loading="actionLoading" @click="handleResumeFromCheckpoint">
+              从断点继续
             </el-button>
             <el-button v-if="isTerminalStatus && status !== 'success'" size="small" type="primary" :loading="actionLoading" @click="handleRetry">
               重试
@@ -96,13 +105,18 @@
               <span v-else>-</span>
             </el-descriptions-item>
             <el-descriptions-item label="Crawlo 版本">{{ run?.crawlo_version || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="运行时">{{ runtimeText }}</el-descriptions-item>
+            <el-descriptions-item label="检查点">
+              <el-tag v-if="run?.has_checkpoint" size="small" type="success" effect="plain">有可用断点</el-tag>
+              <span v-else class="muted">{{ run?.checkpoint_enabled ? '无可用断点' : '未开启' }}</span>
+            </el-descriptions-item>
             <el-descriptions-item v-if="isDistributed" label="集群命名空间">
               <span class="mono">{{ run?.crawlo_project_name || run?.project_name || '-' }}</span>
               <span v-if="run?.cluster_connection" class="muted">
                 · {{ run.cluster_connection.name }}（{{ run.cluster_connection.host }}:{{ run.cluster_connection.port }}）
               </span>
             </el-descriptions-item>
-            <el-descriptions-item v-if="run?.checkpoint_dir" label="检查点目录">{{ run.checkpoint_dir }}</el-descriptions-item>
+            <el-descriptions-item v-if="run?.checkpoint_dir" label="检查点目录"><span class="mono">{{ run.checkpoint_dir }}</span></el-descriptions-item>
             <el-descriptions-item label="超时">{{ timeoutText }}</el-descriptions-item>
             <el-descriptions-item label="结束原因">
               {{ run?.finish_reason || '-' }}
@@ -177,12 +191,15 @@
 
       <!-- ==================== 日志 ==================== -->
       <el-tab-pane label="日志" name="logs">
+        <el-alert v-if="run?.has_checkpoint" type="success" :closable="false" show-icon
+                  title="该运行保留有检查点（has_checkpoint），可从断点继续。" style="margin-bottom: 8px" />
         <RunLogViewer
           v-if="run"
           ref="logViewerRef"
           :run-id="taskId"
           :terminal="isTerminalStatus"
           :workers="run.workers || []"
+          :has-checkpoint="!!run.has_checkpoint"
           @status="onLiveStatus"
           @stats="onLiveStats"
           @end="onStreamEnd"
@@ -198,7 +215,7 @@ import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
-import { getRun } from '@/api/run'
+import { getRun, stopRun, resumeRun } from '@/api/run'
 import { pauseTask, resumeTask, stopTask, retryTask } from '@/api/execution'
 import { useUserStore } from '@/stores/user'
 import RunMetrics from '@/components/run/RunMetrics.vue'
@@ -252,6 +269,17 @@ const timeoutText = computed(() => {
   const t = run.value?.timeout_seconds
   if (t === null || t === undefined) return '-'
   return t === 0 ? '不限' : fmtSeconds(t)
+})
+
+const runtimeText = computed(() => {
+  const rt = run.value?.runtime
+  if (!rt) return '-'
+  const parts = [rt.kind || 'venv']
+  if (rt.python) parts.push(`Python ${rt.python}`)
+  if (Array.isArray(rt.extras) && rt.extras.length) parts.push(`extras: ${rt.extras.join(', ')}`)
+  if (rt.crawlo_version) parts.push(`crawlo ${rt.crawlo_version}`)
+  if (rt.image) parts.push(`image: ${rt.image}`)
+  return parts.join(' · ')
 })
 
 const hasObj = (o) => o && typeof o === 'object' && Object.keys(o).length > 0
@@ -347,6 +375,30 @@ const handleStop = async () => {
     return
   }
   await runAction(stopTask, '停止请求已发送')
+}
+const handleStopCheckpoint = async () => {
+  try {
+    await ElMessageBox.confirm(
+      '将向爬虫发送 SIGINT 优雅关闭并保存检查点，运行结束后可“从断点继续”。确定吗？',
+      '停止并保留断点', { type: 'warning', confirmButtonText: '停止并保留断点', cancelButtonText: '取消' })
+  } catch {
+    return
+  }
+  await runAction((id) => stopRun(id, true), '停止并保留断点请求已发送')
+}
+const handleResumeFromCheckpoint = async () => {
+  actionLoading.value = true
+  try {
+    const res = await resumeRun(taskId)
+    ElMessage.success('已创建续跑任务')
+    const newId = res?.id || res?.task_id
+    if (newId && String(newId) !== String(taskId)) router.push(`/tasks/${newId}`)
+    else await loadDetail()
+  } catch (error) {
+    /* 错误提示由请求拦截器统一给出 */
+  } finally {
+    actionLoading.value = false
+  }
 }
 const handleRetry = async () => {
   actionLoading.value = true

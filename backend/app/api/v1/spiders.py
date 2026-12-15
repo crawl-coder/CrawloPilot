@@ -90,8 +90,25 @@ def _check_shared_credential(db: Session, current_user: Principal, cred_id: int,
 
 
 def _validate_spider_params(db: Session, data: dict) -> None:
-    """校验 default_args / default_settings / default_env / timeout_seconds（V3 P3）。"""
+    """校验 default_args / default_settings / default_env / timeout_seconds / runtime / 断点续爬（V3 P3/P4）。"""
     from app.services.run_service import RunCreateError, check_params
+    if "runtime" in data:
+        from app.services.runtime_config import RuntimeConfigError, normalize_runtime
+        try:
+            data["runtime"] = normalize_runtime(data["runtime"])
+        except RuntimeConfigError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    if "checkpoint_enabled" in data and data["checkpoint_enabled"] is not None:
+        if not isinstance(data["checkpoint_enabled"], bool):
+            raise HTTPException(status_code=422, detail="checkpoint_enabled 必须是布尔值")
+    if "checkpoint_keep_runs" in data and data["checkpoint_keep_runs"] is not None:
+        try:
+            keep = int(data["checkpoint_keep_runs"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="checkpoint_keep_runs 必须是整数")
+        if keep < 1 or keep > 100:
+            raise HTTPException(status_code=422, detail="checkpoint_keep_runs 必须在 1..100 之间")
+        data["checkpoint_keep_runs"] = keep
     keys = ("default_args", "default_settings", "default_env")
     if any(k in data for k in keys):
         try:
@@ -248,6 +265,9 @@ async def create_spider(
         default_env=_param_data.get("default_env"),
         timeout_seconds=_param_data.get("timeout_seconds"),
         retry_policy=_param_data.get("retry_policy"),
+        runtime=_param_data.get("runtime"),
+        checkpoint_enabled=bool(_param_data.get("checkpoint_enabled") or False),
+        checkpoint_keep_runs=(_param_data.get("checkpoint_keep_runs") or 5),
         # 旧字段仅兼容回显
         spider_name=spider_data.spider_name,
         entry_file=spider_data.entry_file,

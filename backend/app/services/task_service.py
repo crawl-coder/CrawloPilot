@@ -559,7 +559,7 @@ def _executor_has_handle(executor, task_id: str) -> bool:
     return bool(has_task(task_id)) if callable(has_task) else True
 
 
-async def stop_task_instance(db, task) -> dict:
+async def stop_task_instance(db, task, keep_checkpoint: bool = False) -> dict:
     """停止任务（路由层 / WebSocket 共用）。用户操作只改 desired_state，状态转换经 run_state。
 
     - 排队中 / 准备中（PENDING）：控制面直接 PENDING → CANCELLED（之后不会再被领取；
@@ -579,6 +579,16 @@ async def stop_task_instance(db, task) -> dict:
 
     task_id = str(task.id)
     agent = _mode_value(task) == "agent"
+    if keep_checkpoint:
+        if status == TaskStatus.PENDING:
+            raise TaskStopError("任务尚未开始运行，无法保留断点（请直接停止）", status_code=400)
+        if not agent:
+            raise TaskStopError("只有 Agent v1 运行支持停止并保留断点", status_code=400)
+        if (getattr(task, "distribution_mode", None) or "standalone") == "distributed":
+            raise TaskStopError("分布式运行不支持停止并保留断点", status_code=400)
+        spider = db.query(Spider).filter(Spider.id == task.spider_id).first() if task.spider_id else None
+        if spider is None or not getattr(spider, "checkpoint_enabled", False):
+            raise TaskStopError("爬虫未开启断点续爬，无法停止并保留断点", status_code=400)
     if status == TaskStatus.PENDING:
         reason = "排队中被停止（未被 Agent 领取）" if agent else "排队 / 准备中被停止（进程尚未启动）"
         if run_state.finish_run(db, task.id, {TaskStatus.PENDING}, TaskStatus.CANCELLED,
@@ -591,11 +601,17 @@ async def stop_task_instance(db, task) -> dict:
             raise TaskStopError(f"任务状态为 {status.value}，无法停止", status_code=409)
 
     if agent:
-        if not run_state.transition(db, task.id, {TaskStatus.RUNNING, TaskStatus.PAUSED}, TaskStatus.STOPPING):
+        transition_fields = {"desired_state": "stop_checkpoint"} if keep_checkpoint else {}
+        if not run_state.transition(db, task.id, {TaskStatus.RUNNING, TaskStatus.PAUSED}, TaskStatus.STOPPING,
+                                    **transition_fields):
             db.refresh(task)
             raise TaskStopError(f"任务状态为 {TaskStatus(task.status).value}，无法停止", status_code=409)
-        return {"message": "已向 Agent 发送停止指令，等待其终止进程后回报", "task_id": task_id,
-                "status": "stopping"}
+        result = {"message": ("已向 Agent 发送停止并保留断点指令（SIGINT 优雅关闭），等待其保存检查点后回报"
+                               if keep_checkpoint else "已向 Agent 发送停止指令，等待其终止进程后回报"),
+                  "task_id": task_id, "status": "stopping"}
+        if keep_checkpoint:
+            result["keep_checkpoint"] = True
+        return result
 
     executor = get_executor_for_task(task)
     if not _executor_has_handle(executor, task_id):

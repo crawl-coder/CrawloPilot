@@ -393,6 +393,21 @@
             </el-form-item>
           </el-card>
 
+          <el-card shadow="never" class="section-card">
+            <template #header>
+              <div class="card-head">
+                <span>默认运行环境（runtime）</span>
+                <span class="toolbar-hint">项目级默认；爬虫可在自身设置中覆盖。修改代码不触发镜像构建</span>
+              </div>
+            </template>
+            <RuntimeConfigForm v-model="settingsForm.runtime" :disabled="!can('project:write')" />
+            <div class="form-tip">
+              venv：按环境摘要缓存共享只读虚拟环境；Docker：官方 runner 镜像 + 依赖层镜像（<code>crawlopilot/env:&lt;env_key&gt;</code>），
+              代码只读挂载、不进镜像。Crawlo 版本由平台统一钉住（<code>CRAWLO_DEFAULT_VERSION</code>），
+              项目仅可在允许列表内覆盖；镜像（image）为高级选项，P4 仅保存不参与运行。
+            </div>
+          </el-card>
+
           <div class="settings-save" v-can="{ perm: 'project:write', team: project?.team_id }">
             <el-button type="primary" :loading="savingSettings" @click="handleSaveSettings">保存设置</el-button>
           </div>
@@ -614,6 +629,7 @@ import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/common'
 import { toRows, toObject } from '@/utils/serverState'
 import KeyValueTable from '@/components/KeyValueTable.vue'
+import RuntimeConfigForm from '@/components/RuntimeConfigForm.vue'
 import RevisionFileBrowser from '@/components/RevisionFileBrowser.vue'
 import SecretManager from '@/components/SecretManager.vue'
 import RunDialog from '@/components/RunDialog.vue'
@@ -1068,7 +1084,8 @@ const settingsForm = reactive({
   subdir: '',
   auto_sync: false,
   default_settings: [{ key: '', value: '' }],
-  default_env: [{ key: '', value: '' }]
+  default_env: [{ key: '', value: '' }],
+  runtime: null
 })
 const savingSettings = ref(false)
 const credentials = ref([])
@@ -1091,7 +1108,8 @@ const fillSettingsForm = (p) => {
     subdir: p.subdir || '',
     auto_sync: !!p.auto_sync,
     default_settings: rowsOrDefault(p.default_settings),
-    default_env: rowsOrDefault(p.default_env)
+    default_env: rowsOrDefault(p.default_env),
+    runtime: p.runtime && typeof p.runtime === 'object' ? { ...p.runtime } : null
   })
 }
 
@@ -1168,7 +1186,8 @@ const handleSaveSettings = async () => {
     subdir: settingsForm.subdir.trim() || null,
     auto_sync: !!settingsForm.auto_sync,
     default_settings: Object.keys(settingsObj).length ? settingsObj : null,
-    default_env: Object.keys(envObj).length ? envObj : null
+    default_env: Object.keys(envObj).length ? envObj : null,
+    runtime: settingsForm.runtime && typeof settingsForm.runtime === 'object' ? settingsForm.runtime : null
   }
   savingSettings.value = true
   try {

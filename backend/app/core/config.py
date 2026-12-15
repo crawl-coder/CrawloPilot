@@ -247,6 +247,16 @@ class Settings(BaseSettings):
     # 安装 / 升级作业启动 Agent 后等待其 hello 的时长（秒）
     AGENT_INSTALL_HELLO_WAIT_SECONDS: int = 90
 
+    # V3 P4 运行环境（计划 5.4 / 5.7）
+    # crawlo 版本：平台默认钉住；项目 / 爬虫可在 CRAWLO_ALLOWED_VERSIONS 允许列表内覆盖
+    CRAWLO_DEFAULT_VERSION: str = ""               # 空 = 未钉住（由 Agent 用代码包 constraints / 默认版本）
+    CRAWLO_ALLOWED_VERSIONS: str = ""              # 逗号分隔；空 = 不允许项目级覆盖
+    CRAWLO_DEFAULT_PYTHON: str = "3.12"            # Docker 运行时未指定 Python 小版本时的默认值
+    DOCKER_RUNNER_IMAGE_PREFIX: str = "crawlopilot/runner"  # 官方 runner 镜像前缀
+    DOCKER_ENV_IMAGE_PREFIX: str = "crawlopilot/env"        # 依赖层镜像前缀
+    DOCKER_PIDS_LIMIT: int = 512                   # 容器 --pids-limit
+    DOCKER_SHM_SIZE: str = "1g"                    # 浏览器变体 --shm-size
+
     # CORS
     CORS_ORIGINS: list = ["http://localhost:3000", "http://localhost:8080"]
     

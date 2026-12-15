@@ -80,7 +80,16 @@ ERROR_MESSAGE_MAX = 4000
 EVENTS_PER_REQUEST = 100
 
 RUN_DIR_PLACEHOLDER = "${RUN_DIR}"
+AGENT_DATA_DIR_PLACEHOLDER = "${AGENT_DATA_DIR}"
 ENV_WHITELIST = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR")
+BROWSER_EXTRAS = ("render", "stealth")
+DOCKER_PYTHON = "python"                 # 官方 runner 镜像 PATH 指向 /opt/venv/bin
+DOCKER_CONTAINER_CODE_DIR = "/app"       # 代码只读挂载
+DOCKER_CONTAINER_RUN_DIR = "/work"       # 运行目录（stats / 临时文件）可写挂载
+DOCKER_CONTAINER_DATA_DIR = "/agent-data"  # 检查点挂载（/agent-data/checkpoints）
+DOCKER_DEFAULT_PYTHON = "3.12"
+DOCKER_RUNNER_PREFIX = "crawlopilot/runner"
+DOCKER_ENV_PREFIX = "crawlopilot/env"
 REPORTED_STATES = ("preparing", "running", "paused", "stopping", "exited")
 ACTIVE_STATES = ("preparing", "launching", "running", "paused", "stopping")
 
@@ -223,12 +232,12 @@ def file_size(path: Path) -> int:
 
 # ==================== 命令（与 backend/app/services/crawlo_command.py 的 argv_from_command 一致） ====================
 
-def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
+def argv_from_command(command: dict, python: str, run_dir: str, data_dir: Optional[str] = None) -> List[str]:
     """由结构化 command 拼 argv（协议 7.2，不经 shell）。
 
     crawlo：[python, -m, crawlo.cli, run, <spider>, (--fresh), (-s K=V)*（按 K 排序）, (-a k=v)*（按 k 排序）, *args]
     script：[python|bash, <file>, *args]
-    settings 值里的 ``${RUN_DIR}`` 替换为 run_dir。
+    settings 值里的 ``${RUN_DIR}`` 替换为 run_dir；`${AGENT_DATA_DIR}`` 替换为 data_dir（未给出时保留）。
     后端 tests/test_agent_v1_client.py 断言与后端参考实现结果一致；改这里时同步改后端。
     """
     kind = command.get("kind")
@@ -244,11 +253,136 @@ def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
         argv.append("--fresh")
     for key in sorted(command.get("settings") or {}):
         value = str(command["settings"][key]).replace(RUN_DIR_PLACEHOLDER, run_dir)
+        if data_dir is not None:
+            value = value.replace(AGENT_DATA_DIR_PLACEHOLDER, data_dir)
         argv += ["-s", f"{key}={value}"]
     for key in sorted(command.get("spider_args") or {}):
         argv += ["-a", f"{key}={command['spider_args'][key]}"]
     argv += list(command.get("args") or [])
     return argv
+
+
+# ==================== 运行时辅助（venv / docker） ====================
+
+def runtime_extras(runtime: Optional[dict]) -> List[str]:
+    extras = (runtime or {}).get("extras") or []
+    if not isinstance(extras, list):
+        return []
+    out: List[str] = []
+    for item in extras:
+        name = str(item).strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def browser_required(extras: List[str]) -> bool:
+    return bool(set(extras or ()) & set(BROWSER_EXTRAS))
+
+
+def runner_image(runtime: Optional[dict], prefix: str = DOCKER_RUNNER_PREFIX) -> str:
+    """官方 runner 镜像：<prefix>:<crawlo版本>-py<python小版本>[-browser]"""
+    rt = runtime or {}
+    version = str(rt.get("crawlo_version") or "latest")
+    version = re.sub(r"[^A-Za-z0-9_.-]", "-", version)
+    python = str(rt.get("python") or DOCKER_DEFAULT_PYTHON)
+    minor = ".".join(python.split(".")[:2])
+    suffix = "-browser" if browser_required(runtime_extras(rt)) else ""
+    return f"{prefix.rstrip('/')}:{version}-py{minor}{suffix}"
+
+
+def docker_env_image(env_key: str, prefix: str = DOCKER_ENV_PREFIX) -> str:
+    return f"{prefix.rstrip('/')}:{env_key}"
+
+
+def compute_env_key(key_src: dict) -> str:
+    return hashlib.sha256(json.dumps(key_src, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def crawlo_requirement(pin: Optional[str], extras: List[str], default_spec: str,
+                       req_mentions_crawlo: bool) -> Optional[str]:
+    """venv 安装的 crawlo 规格：钉住版本时带 extras（crawlo[render]==X）；否则按默认规格 / requirements。"""
+    tag = f"[{','.join(extras)}]" if extras else ""
+    if pin:
+        return f"crawlo{tag}=={pin}"
+    if not req_mentions_crawlo:
+        base = default_spec or "crawlo"
+        if extras and base.startswith("crawlo") and "[" not in base:
+            return "crawlo" + tag + base[len("crawlo"):]
+        return base
+    # requirements 自己声明了 crawlo：需要 extras 时再显式安装 crawlo[extras]（同一次 pip 解析）
+    return f"crawlo{tag}" if extras else None
+
+
+def build_docker_env(spec_env: Optional[dict], base_env: Optional[dict] = None) -> Dict[str, str]:
+    """容器环境变量：只带 LANG/LC_*/TZ + 镜像内约定的 PATH/VIRTUAL_ENV/HOME/TMPDIR + spec.env。"""
+    src = os.environ if base_env is None else base_env
+    env: Dict[str, str] = {}
+    for key, value in src.items():
+        if key in ("LANG", "LC_ALL", "TZ") or key.startswith("LC_"):
+            env[key] = value
+    env.update({
+        "PATH": "/opt/venv/bin:/usr/local/bin:/usr/bin:/bin",
+        "VIRTUAL_ENV": "/opt/venv",
+        "HOME": DOCKER_CONTAINER_RUN_DIR,
+        "TMPDIR": f"{DOCKER_CONTAINER_RUN_DIR}/tmp",
+        "PYTHONUNBUFFERED": "1",
+    })
+    for key, value in (spec_env or {}).items():
+        env[str(key)] = str(value)
+    return env
+
+
+def docker_exec(docker_bin: str, argv: List[str], **kwargs):
+    """可注入的 Docker 命令执行函数（测试可替换本函数，或用 --docker-bin 指向 fake docker 脚本）"""
+    return subprocess.run([docker_bin, *[str(a) for a in argv]], **kwargs)
+
+
+def docker_popen(docker_bin: str, argv: List[str], **kwargs):
+    return subprocess.Popen([docker_bin, *[str(a) for a in argv]], **kwargs)
+
+
+def docker_logs_argv(container_id: str, since: Optional[str] = None) -> List[str]:
+    argv = ["logs", "--follow", "--timestamps"]
+    if since:
+        argv += ["--since", str(since)]
+    argv.append(str(container_id))
+    return argv
+
+
+def docker_run_argv(*, name: str, image: str, run_id: int, attempt: int, worker_id: str,
+                    env_file: Path, code_dir: Path, run_dir: Path, container_cwd: str,
+                    container_argv: List[str], limits: dict, browser: bool,
+                    checkpoint_root: Optional[Path], pids_limit: int, shm_size: str,
+                    uid: Optional[int] = None, gid: Optional[int] = None) -> List[str]:
+    """拼 docker run -d 的 argv（除 docker 可执行文件本身；便于单测断言）"""
+    args: List[str] = [
+        "run", "-d", "--name", f"crawlopilot-{run_id}-{attempt}-{worker_id}",
+        "--label", f"crawlopilot.run_id={run_id}",
+        "--label", f"crawlopilot.attempt={attempt}",
+        "--label", f"crawlopilot.worker_id={worker_id}",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--pids-limit", str(int(pids_limit)), "--init",
+    ]
+    memory = (limits or {}).get("memory")
+    if memory:
+        args += ["--memory", str(memory)]
+    cpus = (limits or {}).get("cpus")
+    if cpus is not None:
+        args += ["--cpus", str(cpus)]
+    if browser:
+        args += ["--shm-size", str(shm_size or "1g")]
+    if uid is not None and gid is not None:
+        args += ["--user", f"{int(uid)}:{int(gid)}"]
+    args += [
+        "--env-file", str(env_file),
+        "-v", f"{code_dir}:{DOCKER_CONTAINER_CODE_DIR}:ro",
+        "-v", f"{run_dir}:{DOCKER_CONTAINER_RUN_DIR}",
+    ]
+    if checkpoint_root is not None:
+        args += ["-v", f"{checkpoint_root}:{DOCKER_CONTAINER_DATA_DIR}/checkpoints"]
+    args += ["-w", container_cwd, str(image), *[str(a) for a in container_argv]]
+    return args
 
 
 _REDIS_CRED_RE = re.compile(r"(rediss?://[^/@\s:]*:)([^@\s/]+)(@)")
@@ -272,7 +406,7 @@ def redact_argv(argv: List[str]) -> List[str]:
 
 
 def redact_for_spec(spec: dict, text: Optional[str]) -> str:
-    """按 spec.cluster.redis_url 额外隐藏完整地址与密码（即使输出单独打印了密码或 URL）"""
+    """按 spec.cluster.redis_url 与敏感 env 值额外隐藏完整地址与密码（即使输出单独打印了 URL / 密钥）"""
     out = redact_redis_text(text)
     if not out:
         return out
@@ -284,6 +418,11 @@ def redact_for_spec(spec: dict, text: Optional[str]) -> str:
         m = _REDIS_CRED_RE.match(str(url))
         if m and m.group(2):
             out = out.replace(m.group(2), "***")
+    for key, value in ((spec or {}).get("env") or {}).items():
+        if not isinstance(value, str) or len(value) < 4:
+            continue
+        if re.search(r"(secret|token|password|passwd|api[_-]?key|access[_-]?key)", str(key), re.I):
+            out = out.replace(value, "***")
     return out
 
 
@@ -552,14 +691,15 @@ def discover_pythons(extra: Optional[List[str]] = None) -> Dict[str, str]:
     return out
 
 
-def docker_version() -> Optional[str]:
-    exe = shutil.which("docker")
+def docker_version(exe: str = "docker") -> Optional[str]:
     if not exe:
         return None
     try:
-        out = subprocess.run([exe, "version", "--format", "{{.Client.Version}}"],
-                             capture_output=True, text=True, timeout=5)
+        out = docker_exec(exe, ["version", "--format", "{{.Client.Version}}"],
+                          capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
         return None
     v = out.stdout.strip()
     return v or None
@@ -856,6 +996,12 @@ class Run:
         return (self.spec.get("mode") or "standalone") == "distributed"
 
     @property
+    def runtime_kind(self) -> str:
+        if self.meta.get("runtime_kind"):
+            return str(self.meta["runtime_kind"])
+        return str(((self.spec.get("runtime") or {}).get("kind")) or "venv")
+
+    @property
     def spec(self) -> dict:
         return self.meta["spec"]
 
@@ -1011,7 +1157,14 @@ class Agent:
         self._art_guard = threading.Lock()
         self._venv_guard = threading.Lock()
         self._venv_locks: Dict[str, threading.Lock] = {}
+        self._docker_guard = threading.Lock()
+        self._docker_locks: Dict[str, threading.Lock] = {}
         self._lock_fd: Optional[int] = None
+        self.docker_bin = getattr(args, "docker_bin", None) or os.environ.get("CRAWLO_AGENT_DOCKER_BIN") or "docker"
+        self.docker_env_dir = self.data_dir / "cache" / "docker-envs"
+        self.docker_pids_limit = int(getattr(args, "docker_pids_limit", 0) or 512)
+        self.docker_shm_size = str(getattr(args, "docker_shm_size", None) or "1g")
+        self.docker_image_keep = int(getattr(args, "docker_image_keep", None) or 5)
         self._last_gc = 0.0
         self.python_override = args.python or os.environ.get("CRAWLO_AGENT_PYTHON") or None
         self.pythons: Dict[str, str] = {}
@@ -1019,7 +1172,7 @@ class Agent:
 
     # ---------------- 启动 ----------------
     def setup_dirs(self) -> None:
-        for d in (self.data_dir, self.runs_dir, self.art_dir, self.venv_dir):
+        for d in (self.data_dir, self.runs_dir, self.art_dir, self.venv_dir, self.docker_env_dir):
             d.mkdir(parents=True, exist_ok=True)
         os.chmod(self.data_dir, 0o700)
 
@@ -1119,7 +1272,8 @@ class Agent:
         return out
 
     def scan_runs(self) -> None:
-        """重启接管：扫描 runs/*/run.json（协议第 2 节、计划 5.3）"""
+        """重启接管：扫描 runs/*/run.json（协议第 2 节、计划 5.3）；Docker 运行再按标签扫描容器。"""
+        to_start: List[Run] = []
         for d in sorted(self.runs_dir.iterdir() if self.runs_dir.exists() else []):
             meta = read_json(d / "run.json")
             if not isinstance(meta, dict) or "run_id" not in meta:
@@ -1133,10 +1287,12 @@ class Agent:
             st = run.state
             if meta.get("discarded"):
                 log(f"[run {run.run_id}] 接管：已被丢弃，继续补传日志后清理")
-                self.start_worker(run)
+                to_start.append(run)
                 continue
             if st in ("running", "paused", "stopping"):
-                if pid_alive(meta.get("pid"), meta.get("pid_start")):
+                if run.runtime_kind == "docker":
+                    log(f"[run {run.run_id}] 接管：容器任务（{meta.get('container_id') or '待发现'}），继续监督")
+                elif pid_alive(meta.get("pid"), meta.get("pid_start")):
                     log(f"[run {run.run_id}] 接管：进程 {meta.get('pid')} 仍在运行，继续监督")
                 elif (d / "exit.json").exists():
                     log(f"[run {run.run_id}] 接管：进程已结束（有 exit.json），补发 finished")
@@ -1149,7 +1305,64 @@ class Agent:
                 run.save()
             elif st == "preparing":
                 log(f"[run {run.run_id}] 接管：准备阶段被中断，重新准备")
+            to_start.append(run)
+        # Docker：docker ps --filter label=crawlopilot.run_id 找运行中的容器并接管（按退出码补发 finished）
+        self.discover_docker_containers()
+        for run in to_start:
+            if run.runtime_kind == "docker":
+                cid = run.meta.get("container_id")
+                if cid and run.state in ("running", "paused", "stopping", "exited") \
+                        and not run.meta.get("discarded"):
+                    # 补采重启期间容器产生的日志（按 docker_log_ts 游标续采）
+                    self.start_docker_log_follower(run, str(cid))
             self.start_worker(run)
+
+    def discover_docker_containers(self) -> None:
+        """扫描带 crawlopilot.run_id 标签的运行中容器；匹配本机运行并记录 container_id。"""
+        if not self.docker_bin_available():
+            return
+        try:
+            cp = self._docker(["ps", "--filter", "label=crawlopilot.run_id", "--format", "{{.ID}}"],
+                              timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return
+        if cp.returncode != 0:
+            return
+        for cid in [x.strip() for x in (cp.stdout or "").splitlines() if x.strip()]:
+            labels = self._docker_labels(cid)
+            if not labels:
+                continue
+            try:
+                key = (int(labels.get("crawlopilot.run_id")),
+                       int(labels.get("crawlopilot.attempt") or 1),
+                       str(labels.get("crawlopilot.worker_id") or "w0"))
+            except (TypeError, ValueError):
+                continue
+            with self.runs_lock:
+                run = self.runs.get(key)
+            if run is None:
+                log(f"发现带标签的容器 {cid}（run={key[0]} worker={key[2]}）但没有本机运行记录，忽略", "WARN")
+                continue
+            with run.lock:
+                if not run.meta.get("container_id"):
+                    run.meta["container_id"] = cid
+                    run.meta["runtime_kind"] = "docker"
+                    run.save()
+                    log(f"[run {run.run_id}] 接管：按标签发现容器 {cid}")
+
+    def _docker_labels(self, cid: str) -> Optional[dict]:
+        try:
+            cp = self._docker(["inspect", "--format", "{{json .Config.Labels}}", str(cid)], timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if cp.returncode != 0:
+            return None
+        raw = (cp.stdout or "").strip()
+        try:
+            labels = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return labels if isinstance(labels, dict) else None
 
     def start_worker(self, run: Run) -> None:
         t = threading.Thread(target=self.run_worker, args=(run,),
@@ -1174,7 +1387,7 @@ class Agent:
             "modes": ["standalone", "distributed"], "distributed": True}
         if self.python_override:
             caps["python_override"] = True
-        dv = docker_version()
+        dv = docker_version(self.docker_bin)
         if dv:
             runtimes.append("docker")
             caps["docker_version"] = dv
@@ -1506,8 +1719,11 @@ class Agent:
         try:
             run.check_abort()
             runtime = spec.get("runtime") or {}
-            if (runtime.get("kind") or "venv") != "venv":
-                raise PrepareError(f"本 Agent 不支持运行时 {runtime.get('kind')}（P2 只支持 venv）")
+            runtime_kind = runtime.get("kind") or "venv"
+            if runtime_kind not in ("venv", "docker"):
+                raise PrepareError(f"本 Agent 不支持运行时 {runtime_kind}（支持 venv / docker）")
+            if runtime_kind == "docker" and not self.docker_bin_available():
+                raise PrepareError("本机没有可用的 Docker（能力未上报），请改用 venv 运行时")
             if (spec.get("mode") or "standalone") not in ("standalone", "distributed"):
                 raise PrepareError(f"本 Agent 不支持运行模式 {spec.get('mode')}")
             art = spec.get("artifact") or {}
@@ -1537,14 +1753,23 @@ class Agent:
             run.check_abort()
 
             run.add_event("preparing", {"stage": "env"})
+            if runtime_kind == "docker":
+                image = self.prepare_docker_env(run, cwd, code_dir)
+                run.check_abort()
+                if (spec.get("checkpoint") or {}).get("enabled"):
+                    run.update(checkpoint_snapshot=self.checkpoint_snapshot(run))
+                self.launch_docker(run, cwd, code_dir, image)
+                return
             python, venv = self.prepare_env(run, cwd, code_dir)
             run.update(python=python)
             run.check_abort()
             try:
-                argv = argv_from_command(spec.get("command") or {}, python, str(run.dir))
+                argv = argv_from_command(spec.get("command") or {}, python, str(run.dir), str(self.data_dir))
             except (KeyError, ValueError) as e:
                 raise PrepareError(f"命令不合法: {e}")
             env = build_child_env(spec.get("env"), venv)
+            if (spec.get("checkpoint") or {}).get("enabled"):
+                run.update(checkpoint_snapshot=self.checkpoint_snapshot(run), runtime_kind="venv")
             self.launch(run, argv, cwd, env)
         except Aborted as a:
             reason = str(a)
@@ -1567,6 +1792,356 @@ class Agent:
             log(f"[run {run.run_id}] 准备失败：{e}", "WARN")
             self.finish_env_error(run, str(e))
 
+    # ---------------- Docker 运行时（镜像三层 / 容器生命周期 / 日志 / 接管） ----------------
+
+    def docker_bin_available(self) -> bool:
+        if not self.docker_bin:
+            return False
+        if os.path.sep in self.docker_bin:
+            return os.path.exists(self.docker_bin) and os.access(self.docker_bin, os.X_OK)
+        return bool(shutil.which(self.docker_bin))
+
+    def _docker(self, args: List[str], timeout: float = 30.0):
+        """所有 Docker 命令经此（或 docker_exec）调用；测试用 --docker-bin 指向 fake docker 脚本"""
+        return docker_exec(self.docker_bin, [str(a) for a in args], capture_output=True, text=True,
+                           timeout=timeout, env=build_child_env(None))
+
+    def append_log_text(self, run: Run, text: str) -> None:
+        if not text:
+            return
+        try:
+            fd = os.open(str(run.log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+            try:
+                os.write(fd, text.encode("utf-8", errors="replace"))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        self.uplink_wake.set()
+
+    def run_docker_prep(self, run: Run, argv: List[str], timeout: float) -> int:
+        """准备阶段的 Docker 命令（docker build）：输出逐行脱敏后写运行日志；可被 stop / cancel 中止"""
+        shown = redact_argv(["docker", *argv])
+        run.note("$ " + " ".join(shown))
+        try:
+            proc = docker_popen(self.docker_bin, argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True,
+                                env=build_child_env(None))
+        except OSError as e:
+            raise PrepareError(f"无法执行 Docker 命令: {e}")
+        run.prep_proc = proc
+
+        def _pump():
+            try:
+                for line in proc.stdout or []:
+                    self.append_log_text(run, redact_for_spec(run.spec, line))
+            except Exception:  # pragma: no cover - 读管道异常
+                pass
+
+        reader = threading.Thread(target=_pump, daemon=True)
+        reader.start()
+        start = last = time.time()
+        try:
+            while True:
+                try:
+                    rc = proc.wait(timeout=0.5)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                self.uplink_wake.set()
+                now = time.time()
+                if run.cancelled.is_set() or run.meta.get("stop_requested") or run.meta.get("lease_lost"):
+                    killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    run.check_abort()
+                if now - start > timeout:
+                    killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    raise PrepareError(f"docker 命令超过 {int(timeout)} 秒未完成")
+                if now - last >= PREPARING_REFRESH_S:
+                    last = now
+                    run.add_event("preparing", {"stage": "env", "message": "构建 Docker 依赖层中"})
+        finally:
+            run.prep_proc = None
+            reader.join(timeout=5)
+        return rc
+
+    def touch_docker_env(self, env_key: str) -> None:
+        try:
+            self.docker_env_dir.mkdir(parents=True, exist_ok=True)
+            used = self.docker_env_dir / f"{env_key}.used"
+            used.touch()
+            os.utime(used, None)
+        except OSError:
+            pass
+
+    def prepare_docker_env(self, run: Run, project_dir: Path, code_dir: Path) -> str:
+        """依赖层镜像 crawlopilot/env:<env_key>：FROM runner + pip install -r requirements -c constraints。
+
+        env_key 算法与 venv 一致（platform / python / crawlo / extras / requirements 摘要）；
+        命中缓存（docker image inspect 成功）直接复用，否则在本机构建并缓存。"""
+        runtime = run.spec.get("runtime") or {}
+        extras = runtime_extras(runtime)
+        crawlo_pin = runtime.get("crawlo_version")
+        py = str(runtime.get("python") or DOCKER_DEFAULT_PYTHON)
+        minor = ".".join(py.split(".")[:2])
+        runner = runner_image(runtime)
+        req = None
+        for cand in (project_dir / "requirements.txt", code_dir / "requirements.txt"):
+            if cand.is_file():
+                req = cand
+                break
+        req_digest = runtime.get("requirements_digest") or (
+            hashlib.sha256(req.read_bytes()).hexdigest() if req else "none")
+        key_src = {"platform": f"docker-{sys.platform}-{platform.machine()}", "python": minor,
+                   "crawlo": crawlo_pin or "latest", "extras": sorted(extras),
+                   "requirements": req_digest}
+        env_key = compute_env_key(key_src)
+        image_tag = docker_env_image(env_key)
+        run.update(env_key=env_key, docker_image=image_tag, docker_runner_image=runner)
+        try:
+            self.docker_env_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise PrepareError(f"无法创建 Docker 环境缓存目录: {e}")
+        with self._lock_for(self._docker_locks, self._docker_guard, env_key):
+            lock_fd = os.open(str(self.docker_env_dir / f"{env_key}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                while True:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        run.check_abort()
+                        time.sleep(0.5)
+                try:
+                    hit = self._docker(["image", "inspect", image_tag], timeout=30)
+                except (OSError, subprocess.SubprocessError):
+                    hit = None
+                if hit is not None and hit.returncode == 0:
+                    self.touch_docker_env(env_key)
+                    run.note(f"Docker 运行环境命中缓存 {env_key}（{image_tag}）")
+                    return image_tag
+                context = self.docker_env_dir / f".build-{env_key}-{uuid.uuid4().hex[:6]}"
+                try:
+                    context.mkdir(parents=True, exist_ok=False)
+                    (context / "requirements.txt").write_bytes(req.read_bytes() if req else b"")
+                    cons_text = f"crawlo=={crawlo_pin}\n" if crawlo_pin else ""
+                    (context / "constraints.txt").write_text(cons_text, encoding="utf-8")
+                    dockerfile = (
+                        f"FROM {runner}\n"
+                        "USER root\n"
+                        "COPY requirements.txt /tmp/requirements.txt\n"
+                        "COPY constraints.txt /tmp/constraints.txt\n"
+                        "RUN pip install --no-cache-dir --disable-pip-version-check "
+                        "-r /tmp/requirements.txt -c /tmp/constraints.txt\n"
+                        "USER crawlo\n"
+                        f"WORKDIR {DOCKER_CONTAINER_RUN_DIR}\n"
+                    )
+                    (context / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+                    run.note(f"构建 Docker 依赖层 {env_key}：{json.dumps(key_src, ensure_ascii=False)}")
+                    rc = self.run_docker_prep(
+                        run, ["build", "-t", image_tag, "-f", str(context / "Dockerfile"), str(context)],
+                        float(self.args.pip_timeout))
+                    if rc != 0:
+                        raise PrepareError(
+                            f"Docker 依赖层构建失败（退出码 {rc}）：\n{tail_text(run.log_path, 2500)}")
+                except (OSError, subprocess.SubprocessError) as e:
+                    raise PrepareError(f"Docker 依赖层构建失败: {e}")
+                finally:
+                    if context.exists():
+                        rmtree_force(context)
+                self.touch_docker_env(env_key)
+                run.note(f"Docker 运行环境就绪 {env_key}（{image_tag}）")
+                return image_tag
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+
+    def write_container_env_file(self, run: Run, env: Dict[str, str]) -> Path:
+        path = run.dir / "container.env"
+        lines = []
+        for key in sorted(env):
+            value = str(env[key])
+            if "\n" in value or "\r" in value:
+                raise PrepareError(f"Docker 环境变量 {key} 的值不能包含换行")
+            lines.append(f"{key}={value}\n")
+        atomic_write(path, "".join(lines).encode("utf-8"), 0o600)
+        return path
+
+    def launch_docker(self, run: Run, cwd: Path, code_dir: Path, image_tag: str) -> None:
+        spec = run.spec
+        runtime = spec.get("runtime") or {}
+        extras = runtime_extras(runtime)
+        browser = browser_required(extras)
+        limits = spec.get("limits") or {}
+        container_argv = argv_from_command(spec.get("command") or {}, DOCKER_PYTHON,
+                                           DOCKER_CONTAINER_RUN_DIR, DOCKER_CONTAINER_DATA_DIR)
+        cwd_rel = (spec.get("cwd_rel") or "").strip().strip("/")
+        container_cwd = DOCKER_CONTAINER_CODE_DIR + (f"/{cwd_rel}" if cwd_rel else "")
+        env = build_docker_env(spec.get("env"))
+        env_file = self.write_container_env_file(run, env)
+        try:
+            (run.dir / "tmp").mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        checkpoint_root = None
+        if (spec.get("checkpoint") or {}).get("enabled"):
+            checkpoint_root = self.data_dir / "checkpoints"
+            try:
+                checkpoint_root.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise PrepareError(f"无法创建检查点目录: {e}")
+        pids_limit = int(limits.get("pids_limit") or self.docker_pids_limit)
+        uid = gid = None
+        if hasattr(os, "getuid") and os.getuid() != 0:
+            uid, gid = os.getuid(), os.getgid()
+        name = f"crawlopilot-{run.run_id}-{run.attempt}-{run.worker_id}"
+        try:
+            args = docker_run_argv(
+                name=name, image=image_tag, run_id=run.run_id, attempt=run.attempt,
+                worker_id=run.worker_id, env_file=env_file, code_dir=code_dir, run_dir=run.dir,
+                container_cwd=container_cwd, container_argv=container_argv, limits=limits,
+                browser=browser, checkpoint_root=checkpoint_root, pids_limit=pids_limit,
+                shm_size=str(limits.get("shm_size") or self.docker_shm_size), uid=uid, gid=gid,
+            )
+        except (KeyError, ValueError) as e:
+            raise PrepareError(f"命令不合法: {e}")
+        shown = redact_argv(["docker", *args])
+        run.update(state="launching", argv=shown, runtime_kind="docker", docker_image=image_tag)
+        run.note(f"启动容器：{' '.join(shown)}（工作目录 {container_cwd}）")
+        try:
+            cp = self._docker(args, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise PrepareError(f"无法启动 Docker 容器: {e}")
+        if cp.returncode != 0:
+            out = redact_for_spec(spec, ((cp.stdout or "") + (cp.stderr or "")).strip())
+            self.append_log_text(run, (out + "\n") if out else "")
+            try:
+                self._docker(["rm", "-f", name], timeout=20)
+            except Exception:
+                pass
+            raise PrepareError(f"Docker 启动容器失败（退出码 {cp.returncode}）：{out[-1200:]}")
+        cid = (cp.stdout or "").strip().splitlines()[0].strip() if (cp.stdout or "").strip() else ""
+        if not cid:
+            raise PrepareError("Docker 没有返回容器 ID")
+        run.update(state="running", container_id=cid, launched_at=time.time(),
+                   paused_total=0.0, paused_since=None, pid=None)
+        self.start_docker_log_follower(run, cid)
+        run.add_event("started", {"container_id": cid, "argv": shown})
+        log(f"[run {run.run_id} {run.worker_id}] 已启动容器 {cid[:12]}（{image_tag}）")
+
+    def start_docker_log_follower(self, run: Run, cid: str) -> None:
+        if getattr(run, "docker_log_thread", None) is not None and run.docker_log_thread.is_alive():
+            return
+        t = threading.Thread(target=self.docker_log_follower, args=(run, cid),
+                             name=f"docker-logs-{run.run_id}-{run.worker_id}", daemon=True)
+        run.docker_log_thread = t
+        t.start()
+
+    def docker_log_follower(self, run: Run, cid: str) -> None:
+        """docker logs --follow --timestamps 采集到 output.log（脱敏）；游标 docker_log_ts 支持重启续采"""
+        cursor = str(run.meta.get("docker_log_ts") or "") or None
+        argv = docker_logs_argv(cid, since=cursor)
+        try:
+            proc = docker_popen(self.docker_bin, argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True,
+                                env=build_child_env(None))
+        except OSError as e:
+            log(f"[run {run.run_id}] 启动 docker logs 失败: {e}", "WARN")
+            return
+        run.docker_log_proc = proc
+        last_save = 0.0
+        try:
+            for line in proc.stdout or []:
+                raw = line.rstrip("\n")
+                m = re.match(r"^(\d{4}-\d{2}-\d{2}T\S+)(?:\s(.*))?$", raw)
+                if m:
+                    ts, text = m.group(1), m.group(2) or ""
+                else:
+                    ts, text = "", raw
+                if cursor and ts and ts <= cursor:
+                    continue
+                if ts:
+                    cursor = ts
+                    if time.time() - last_save >= 0.5:
+                        with run.lock:
+                            run.meta["docker_log_ts"] = ts
+                            run.save()
+                        last_save = time.time()
+                self.append_log_text(run, redact_for_spec(run.spec, text) + "\n")
+            proc.wait()
+        except Exception as e:  # pragma: no cover - 管道异常
+            log(f"[run {run.run_id}] 采集 docker logs 异常: {e}", "WARN")
+        finally:
+            if cursor:
+                with run.lock:
+                    run.meta["docker_log_ts"] = cursor
+                    run.save()
+            run.docker_log_proc = None
+
+    def wait_docker_logs(self, run: Run, timeout: float = 3.0) -> None:
+        t = getattr(run, "docker_log_thread", None)
+        proc = getattr(run, "docker_log_proc", None)
+        if t is not None and t.is_alive():
+            t.join(timeout)
+            if t.is_alive() and proc is not None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                t.join(1.0)
+
+    def remove_container(self, run: Run) -> None:
+        cid = run.meta.get("container_id")
+        if not cid:
+            return
+        try:
+            self._docker(["rm", "-f", str(cid)], timeout=20)
+        except Exception:
+            pass
+
+    # ---------------- 检查点目录检测 ----------------
+
+    def checkpoint_base(self, run: Run) -> Optional[Path]:
+        info = run.spec.get("checkpoint") or {}
+        rel = info.get("dir")
+        if not info.get("enabled") or not rel:
+            return None
+        try:
+            base = (self.data_dir / str(rel)).resolve()
+            root = self.data_dir.resolve()
+            if base != root and not str(base).startswith(str(root) + os.sep):
+                return None
+            return base
+        except OSError:
+            return None
+
+    def checkpoint_snapshot(self, run: Run) -> Dict[str, list]:
+        base = self.checkpoint_base(run)
+        out: Dict[str, list] = {}
+        if base is None or not base.is_dir():
+            return out
+        for p in base.rglob("*"):
+            try:
+                if not p.is_file():
+                    continue
+                st = p.stat()
+                out[str(p.relative_to(base))] = [int(st.st_mtime_ns), int(st.st_size)]
+            except OSError:
+                continue
+        return out
+
+    def checkpoint_changed(self, run: Run) -> bool:
+        if not (run.spec.get("checkpoint") or {}).get("enabled"):
+            return False
+        before = run.meta.get("checkpoint_snapshot")
+        if not isinstance(before, dict):
+            before = {}
+        after = self.checkpoint_snapshot(run)
+        return any(k not in before or before.get(k) != v for k, v in after.items())
+
     def launch(self, run: Run, argv: List[str], cwd: Path, env: Dict[str, str]) -> None:
         shown = redact_argv(argv)
         run.update(state="launching", argv=shown)
@@ -1584,11 +2159,40 @@ class Agent:
         os.close(out)
         run.proc = proc
         run.update(state="running", pid=proc.pid, pid_start=proc_start_token(proc.pid),
-                   launched_at=time.time(), paused_total=0.0, paused_since=None)
+                   launched_at=time.time(), paused_total=0.0, paused_since=None, runtime_kind="venv")
         run.add_event("started", {"pid": proc.pid, "argv": shown})
         log(f"[run {run.run_id} {run.worker_id}] 已启动 pid={proc.pid}")
 
+    def poll_exit_docker(self, run: Run) -> Optional[dict]:
+        cid = run.meta.get("container_id")
+        if not cid:
+            return {"exit_code": None, "lost": True, "finished_at": time.time()}
+        try:
+            cp = self._docker(["inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", str(cid)],
+                              timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None  # Docker 暂时不可达：下轮再查
+        if cp.returncode != 0:
+            if run.meta.get("kill_sent_at"):
+                return {"exit_code": None, "lost": True, "finished_at": time.time()}
+            return {"exit_code": None, "lost": True, "finished_at": time.time()}
+        parts = (cp.stdout or "").strip().split()
+        if not parts:
+            return None
+        running = parts[0].lower() == "true"
+        if running:
+            return None
+        code = None
+        if len(parts) > 1:
+            try:
+                code = int(parts[1])
+            except ValueError:
+                code = None
+        return {"exit_code": code, "signal": None, "finished_at": time.time(), "container_id": str(cid)}
+
     def poll_exit(self, run: Run) -> Optional[dict]:
+        if run.runtime_kind == "docker":
+            return self.poll_exit_docker(run)
         exit_file = run.dir / "exit.json"
         if run.proc is not None:
             rc = run.proc.poll()
@@ -1649,27 +2253,70 @@ class Agent:
                 if run.meta.get("paused_since"):
                     paused += now - float(run.meta["paused_since"])
                 if now - float(run.meta["launched_at"]) - paused >= timeout_s:
-                    run.note(f"运行超过 {timeout_s} 秒，发送 SIGTERM（{stop_grace} 秒后强制结束）")
-                    log(f"[run {run.run_id}] 超时，终止进程组")
+                    if run.runtime_kind == "docker":
+                        run.note(f"运行超过 {timeout_s} 秒，docker stop -t {stop_grace}（超时后 docker kill）")
+                        log(f"[run {run.run_id}] 超时，终止容器")
+                    else:
+                        run.note(f"运行超过 {timeout_s} 秒，发送 SIGTERM（{stop_grace} 秒后强制结束）")
+                        log(f"[run {run.run_id}] 超时，终止进程组")
                     run.update(timed_out=True)
                     self.begin_terminate(run, stop_grace, now)
             # 宽限期满 → SIGKILL
             deadline = run.meta.get("kill_deadline")
             if deadline and not run.meta.get("kill_sent_at") and now >= float(deadline):
                 run.note("宽限期已到，发送 SIGKILL")
-                killpg(pgid, signal.SIGKILL)
+                if run.runtime_kind == "docker":
+                    cid = run.meta.get("container_id")
+                    if cid:
+                        try:
+                            self._docker(["kill", str(cid)], timeout=15)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    log(f"[run {run.run_id}] 宽限期满，docker kill")
+                else:
+                    killpg(pgid, signal.SIGKILL)
                 run.update(kill_sent_at=now)
             run.wake.wait(0.2)
             run.wake.clear()
         self.on_exit(run, rec)
 
-    def begin_terminate(self, run: Run, grace: int, now: float) -> None:
-        pgid = run.meta.get("pid")
+    def _docker_stop_sync(self, run: Run, cid: str, grace: int) -> None:
+        """docker stop -t <grace>（Docker 自己会在宽限期满后 SIGKILL；调用方另有 deadline 兜底）"""
+        try:
+            self._docker(["stop", "-t", str(max(0, int(grace))), str(cid)],
+                         timeout=max(5, int(grace)) + 15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def begin_terminate(self, run: Run, grace: int, now: float, sig: int = signal.SIGTERM) -> None:
         if run.meta.get("term_sent_at"):
             return
-        killpg(pgid, signal.SIGTERM)
+        if run.runtime_kind == "docker":
+            cid = run.meta.get("container_id")
+            deadline = now + max(0, int(grace))
+            if not cid:
+                run.update(term_sent_at=now, kill_deadline=deadline, state="stopping")
+                return
+            if run.state == "paused":
+                try:
+                    self._docker(["unpause", str(cid)], timeout=15)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if sig == signal.SIGINT:
+                try:
+                    self._docker(["kill", "-s", "INT", str(cid)], timeout=15)
+                except (OSError, subprocess.SubprocessError) as e:
+                    run.note(f"docker kill -s INT 失败: {e}")
+                run.update(term_sent_at=now, kill_deadline=deadline, state="stopping")
+            else:
+                # docker stop -t <grace>（阻塞到容器退出或 grace 到期）；supervise 的 deadline 兜底 docker kill
+                run.update(term_sent_at=now, kill_deadline=deadline, state="stopping")
+                self._docker_stop_sync(run, str(cid), int(grace))
+            return
+        pgid = run.meta.get("pid")
+        killpg(pgid, sig)
         if run.state == "paused":
-            killpg(pgid, signal.SIGCONT)  # 暂停中的进程要先恢复才能处理 SIGTERM
+            killpg(pgid, signal.SIGCONT)  # 暂停中的进程要先恢复才能处理信号
         run.update(term_sent_at=now, kill_deadline=now + max(0, int(grace)), state="stopping")
 
     def cluster_argv(self, run: Run, action: str, python: Optional[str] = None) -> Optional[List[str]]:
@@ -1735,22 +2382,56 @@ class Agent:
         elif action == "stop":
             grace = kw.get("grace_s")
             grace = int(grace) if isinstance(grace, (int, float)) else default_grace
+            checkpoint = bool(kw.get("checkpoint")) or kw.get("signal") == "SIGINT"
             run.update(stopped=True)
+            if checkpoint:
+                run.update(checkpoint_requested=True)
             if run.distributed:
                 run.note("收到停止指令：先向集群发送 shutdown")
                 self.run_cluster_cli(run, "shutdown")
-            run.note(f"收到停止指令，发送 SIGTERM（{grace} 秒后强制结束）")
-            self.begin_terminate(run, grace, now)
+            if run.runtime_kind == "docker":
+                if checkpoint:
+                    run.note(f"收到停止并保留断点指令，向容器发送 SIGINT（{grace} 秒后强制结束）")
+                    self.begin_terminate(run, grace, now, sig=signal.SIGINT)
+                else:
+                    run.note(f"收到停止指令，docker stop -t {grace}（超时后 docker kill）")
+                    self.begin_terminate(run, grace, now)
+            elif checkpoint:
+                run.note(f"收到停止并保留断点指令，发送 SIGINT（{grace} 秒后强制结束）")
+                self.begin_terminate(run, grace, now, sig=signal.SIGINT)
+            else:
+                run.note(f"收到停止指令，发送 SIGTERM（{grace} 秒后强制结束）")
+                self.begin_terminate(run, grace, now)
         elif action in ("kill", "discard_kill"):
             if action == "kill":
                 run.update(stopped=True)
-            run.note("收到强制结束指令，发送 SIGKILL" if action == "kill" else "控制面不认该运行，发送 SIGKILL")
-            killpg(pgid, signal.SIGKILL)
+            if run.runtime_kind == "docker":
+                cid = run.meta.get("container_id")
+                run.note("收到强制结束指令，发送 SIGKILL" if action == "kill" else "控制面不认该运行，发送 SIGKILL")
+                if cid:
+                    try:
+                        self._docker(["kill", str(cid)], timeout=15)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            else:
+                run.note("收到强制结束指令，发送 SIGKILL" if action == "kill" else "控制面不认该运行，发送 SIGKILL")
+                killpg(pgid, signal.SIGKILL)
             run.update(kill_sent_at=now, state="stopping")
         elif action == "pause":
             if run.state != "running" or run.meta.get("term_sent_at"):
                 return
-            if run.distributed:
+            if run.runtime_kind == "docker":
+                cid = run.meta.get("container_id")
+                if cid:
+                    try:
+                        cp = self._docker(["pause", str(cid)], timeout=15)
+                    except (OSError, subprocess.SubprocessError):
+                        cp = None
+                    if cp is not None and cp.returncode == 0:
+                        run.update(state="paused", paused_since=now)
+                        run.note("已暂停（docker pause）")
+                        run.add_event("paused", {})
+            elif run.distributed:
                 if self.run_cluster_cli(run, "pause") and run.state == "running" and not run.meta.get("term_sent_at"):
                     run.update(state="paused", paused_since=now)
                     run.note("已暂停（cluster pause）")
@@ -1763,7 +2444,20 @@ class Agent:
         elif action == "resume":
             if run.state != "paused":
                 return
-            if run.distributed:
+            if run.runtime_kind == "docker":
+                cid = run.meta.get("container_id")
+                if cid:
+                    try:
+                        cp = self._docker(["unpause", str(cid)], timeout=15)
+                    except (OSError, subprocess.SubprocessError):
+                        cp = None
+                    if cp is not None and cp.returncode == 0:
+                        total = float(run.meta.get("paused_total") or 0) + (
+                            now - float(run.meta.get("paused_since") or now))
+                        run.update(state="running", paused_since=None, paused_total=total)
+                        run.note("已恢复（docker unpause）")
+                        run.add_event("resumed", {})
+            elif run.distributed:
                 if self.run_cluster_cli(run, "resume") and run.state == "paused":
                     total = float(run.meta.get("paused_total") or 0) + (
                         now - float(run.meta.get("paused_since") or now))
@@ -1782,9 +2476,13 @@ class Agent:
             run.update(paused_since=None)
         run.update(state="exited", exit=rec)
         log(f"[run {run.run_id}] 进程结束：{rec}")
+        if run.runtime_kind == "docker":
+            self.wait_docker_logs(run)
         if run.meta.get("discarded"):
             return
         self.emit_finished(run)
+        if run.runtime_kind == "docker":
+            self.remove_container(run)
 
     def flush_logs_before_finish(self, run: Run) -> None:
         deadline = time.time() + LOG_FLUSH_BEFORE_FINISH_S
@@ -1814,19 +2512,39 @@ class Agent:
             error_message = f"进程退出码 {exit_code}；日志末尾：\n{tail_text(run.log_path, 1500)}"
         if exit_code is not None and exit_code < 0:
             run.note(f"进程被信号 {-exit_code} 结束")
+        has_checkpoint = False
+        if (run.spec.get("checkpoint") or {}).get("enabled"):
+            try:
+                has_checkpoint = bool(self.checkpoint_changed(run))
+            except Exception:
+                has_checkpoint = False
+            if has_checkpoint:
+                run.note("检查点目录有本次运行产生或更新的文件，结束事件标记 has_checkpoint=true")
         self.flush_logs_before_finish(run)
         record = read_latest_stats(run.dir / "stats")
         data = {"exit_code": exit_code, "reason": stats_reason(record), "stats": record,
                 "failure_class": failure_class, "timed_out": timed_out, "stopped": stopped,
+                "has_checkpoint": has_checkpoint,
                 "error_message": (error_message or None) and str(error_message)[:ERROR_MESSAGE_MAX]}
         run.add_event("finished", data)
         self.claim_wake.set()
 
     def discard_after_kill(self, run: Run) -> None:
-        """kill_runs kill：SIGKILL 进程组；尽力把剩余日志传完；不再发事件；从本地运行表删除"""
+        """kill_runs kill：SIGKILL 进程组 / 容器；尽力把剩余日志传完；不再发事件；从本地运行表删除"""
         if run.state in ("running", "paused", "stopping", "launching") and not run.meta.get("kill_sent_at"):
-            killpg(run.meta.get("pid"), signal.SIGKILL)
+            if run.runtime_kind == "docker":
+                cid = run.meta.get("container_id")
+                if cid:
+                    try:
+                        self._docker(["kill", str(cid)], timeout=15)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                self.wait_docker_logs(run)
+            else:
+                killpg(run.meta.get("pid"), signal.SIGKILL)
             run.update(kill_sent_at=time.time())
+        if run.runtime_kind == "docker":
+            self.wait_docker_logs(run)
         deadline = time.time() + LOG_FLUSH_BEFORE_FINISH_S
         while time.time() < deadline and not self.stopping.is_set():
             if (run.meta.get("log_done") or run.meta.get("logs_lost")
@@ -1835,6 +2553,8 @@ class Agent:
             self.uplink_wake.set()
             time.sleep(0.2)
         run.update(state="done", done_at=time.time())
+        if run.runtime_kind == "docker":
+            self.remove_container(run)
         self.drop_run(run, delete_dir=True)
 
     # ---------------- 代码包 ----------------
@@ -2027,14 +2747,13 @@ class Agent:
         req_digest = runtime.get("requirements_digest") or (
             hashlib.sha256(req.read_bytes()).hexdigest() if req else "none")
         req_mentions_crawlo = bool(req and re.search(r"(?im)^\s*crawlo\b", req.read_text(errors="replace")))
-        crawlo_spec = None
-        if crawlo_pin:
-            crawlo_spec = f"crawlo=={crawlo_pin}"
-        elif not req_mentions_crawlo:
-            crawlo_spec = self.args.crawlo_spec or "crawlo"
+        extras = runtime_extras(runtime)
+        crawlo_spec = crawlo_requirement(crawlo_pin, extras, self.args.crawlo_spec or "crawlo",
+                                         req_mentions_crawlo)
         key_src = {"platform": f"{sys.platform}-{platform.machine()}", "python": f"{ver[0]}.{ver[1]}",
-                   "crawlo": crawlo_pin or (self.args.crawlo_spec or "unpinned"), "requirements": req_digest}
-        env_key = hashlib.sha256(json.dumps(key_src, sort_keys=True).encode()).hexdigest()[:24]
+                   "crawlo": crawlo_pin or (self.args.crawlo_spec or "unpinned"),
+                   "extras": sorted(set(extras)), "requirements": req_digest}
+        env_key = compute_env_key(key_src)
         final = self.venv_dir / env_key
         marker = final / ".crawlo-env.json"
         run.update(env_key=env_key)
@@ -2341,6 +3060,54 @@ class Agent:
                         except OSError:
                             pass
             total -= size
+        self.gc_docker_images(now)
+
+    def gc_docker_images(self, now: Optional[float] = None) -> None:
+        """Docker 依赖层镜像按 LRU 回收：只保留最近使用的 docker_image_keep 个，活跃运行在用的不删。"""
+        keep = max(1, int(self.docker_image_keep or 5))
+        if not self.docker_bin_available():
+            return
+        prefix = f"{DOCKER_ENV_PREFIX}:"
+        try:
+            cp = self._docker(["images", "--format", "{{.Repository}}:{{.Tag}}"], timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return
+        if cp.returncode != 0:
+            return
+        tags = sorted({line.strip() for line in (cp.stdout or "").splitlines()
+                       if line.strip().startswith(prefix)})
+        if len(tags) <= keep:
+            return
+        in_use = {r.meta.get("docker_image") for r in self.runs_snapshot() if r.meta.get("docker_image")}
+        entries = []
+        for tag in tags:
+            key = tag[len(prefix):]
+            used = self.docker_env_dir / f"{key}.used"
+            try:
+                last = used.stat().st_mtime
+            except OSError:
+                last = 0.0
+            entries.append((last, tag, key))
+        entries.sort()
+        excess = len(entries) - keep
+        for _last, tag, key in entries:
+            if excess <= 0:
+                break
+            if tag in in_use:
+                continue
+            log(f"回收 Docker 依赖层镜像 {tag}")
+            try:
+                res = self._docker(["rmi", tag], timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode not in (0, 1):
+                continue
+            for name in (f"{key}.used", f"{key}.lock"):
+                try:
+                    (self.docker_env_dir / name).unlink()
+                except OSError:
+                    pass
+            excess -= 1
 
     # ---------------- 主流程 ----------------
     def run_forever(self) -> int:
@@ -2407,6 +3174,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-download-bytes", type=int, default=1024 ** 3)
     p.add_argument("--max-extract-bytes", type=int, default=2 * 1024 ** 3)
     p.add_argument("--rotate-days", type=float, default=30, help="节点令牌轮换周期（天，0 = 不自动轮换）")
+    p.add_argument("--docker-bin", default=os.environ.get("CRAWLO_AGENT_DOCKER_BIN") or "docker",
+                   help="docker 可执行文件（默认 docker；测试可指向 fake 脚本）")
+    p.add_argument("--docker-pids-limit", type=int, default=512, help="容器 --pids-limit（默认 512）")
+    p.add_argument("--docker-shm-size", default="1g", help="浏览器变体容器 --shm-size（默认 1g）")
+    p.add_argument("--docker-image-keep", type=int, default=5, help="保留的 Docker 依赖层镜像数（LRU）")
     p.add_argument("--version", action="version", version=AGENT_VERSION)
     return p.parse_args(argv)
 

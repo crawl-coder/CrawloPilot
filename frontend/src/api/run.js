@@ -61,3 +61,14 @@ export function getSpiderRunTrend(spiderId, limit = 30, config = {}) {
 export function runEventsUrl(id) {
   return `${request.defaults.baseURL}/runs/${id}/events`
 }
+
+
+// V3 P4：停止运行；keepCheckpoint=true 时"停止并保留断点"（Agent 发 SIGINT 优雅关闭）
+export function stopRun(id, keepCheckpoint = false) {
+  return request.post(`/runs/${id}/stop`, null, { params: { keep_checkpoint: !!keepCheckpoint } })
+}
+
+// V3 P4：从断点继续（新建 run，固定同服务器、同 revision；body: { use_latest_code: false }）
+export function resumeRun(id, data = {}) {
+  return request.post(`/runs/${id}/resume`, data)
+}

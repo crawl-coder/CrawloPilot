@@ -469,7 +469,18 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         if server.is_local and not task_service._is_admin(actor):
             raise RunCreateError(LOCAL_SERVER_ADMIN_ONLY_MESSAGE, 403)
 
+    from app.services import runtime_config
+    runtime = runtime_config.runtime_for_objects(project, spider)
     distributed = mode == "distributed"
+    if distributed:
+        if runtime.get("kind") == "docker":
+            raise RunCreateError("分布式运行暂不支持 Docker 运行时，请改用 venv 或单机运行", 400)
+        if getattr(spider, "checkpoint_enabled", False) or checkpoint_dir:
+            raise RunCreateError("断点续爬只支持单机运行（分布式运行不支持检查点）", 400)
+    elif checkpoint_dir is not None:
+        checkpoint_dir = str(checkpoint_dir)[:512]
+    elif getattr(spider, "checkpoint_enabled", False):
+        checkpoint_dir = runtime_config.checkpoint_dir_key(spider.project_id, spider.id)
     conn = None
     if distributed:
         conn = _resolve_cluster_connection(db, cluster_connection_id, team_id, actor)
@@ -536,6 +547,7 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         redis_namespace=f"{project_name}:{spider.name}" if distributed else None,
         cluster_connection_id=conn.id if conn is not None else None,
         project_name=project_name if distributed else None,
+        crawlo_version=runtime.get("crawlo_version"),
         resume_from_run_id=resume_from_run_id,
         checkpoint_dir=checkpoint_dir,
     )

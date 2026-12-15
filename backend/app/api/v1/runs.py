@@ -11,7 +11,7 @@
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
@@ -29,6 +29,14 @@ from app.models import (
 router = APIRouter(prefix="/runs", tags=["运行"])
 
 TERMINAL = (TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.TIMEOUT, TaskStatus.CANCELLED, TaskStatus.LOST)
+
+
+class RunStopIn(BaseModel):
+    keep_checkpoint: Optional[bool] = None
+
+
+class RunResumeIn(BaseModel):
+    use_latest_code: bool = False
 
 
 class RunCreateIn(BaseModel):
@@ -72,7 +80,13 @@ def _duration(run: TaskInstance):
 
 
 def _row(run: TaskInstance, spider_name, project_name, schedule_name, server_name, node_name) -> dict:
+    from app.services import runtime_config
+    spider_obj = getattr(run, "spider", None)
     return {
+        "runtime": runtime_config.runtime_for_run(run),
+        "has_checkpoint": bool(getattr(run, "has_checkpoint", False)),
+        "checkpoint_enabled": bool(getattr(spider_obj, "checkpoint_enabled", False)) if spider_obj is not None else False,
+        "resume_from_run_id": getattr(run, "resume_from_run_id", None),
         "id": run.id,
         "team_id": run.team_id,
         "spider_id": run.spider_id,
@@ -283,7 +297,12 @@ def _detail(db: Session, run_id: int) -> dict:
                 "id": conn.id, "name": conn.name, "team_id": conn.team_id, "is_active": bool(conn.is_active),
                 "host": ep["host"], "port": ep["port"],
             }
+    from app.services import runtime_config
+    spider_obj = getattr(run, "spider", None)
     data.update({
+        "runtime": runtime_config.runtime_for_run(run),
+        "has_checkpoint": bool(getattr(run, "has_checkpoint", False)),
+        "checkpoint_enabled": bool(getattr(spider_obj, "checkpoint_enabled", False)) if spider_obj is not None else False,
         "distribution_mode": run.distribution_mode or "standalone",
         "worker_count": run.worker_count or 1,
         "cluster_connection_id": run.cluster_connection_id,
@@ -340,3 +359,87 @@ async def get_run(
     """运行详情"""
     get_task_for_user(db, current_user, run_id)
     return _detail(db, run_id)
+
+
+@router.post("/{run_id}/stop")
+@audit_action("task.stop", "task")
+async def stop_run(
+    run_id: int,
+    keep_checkpoint: Optional[bool] = Query(None, description="停止并保留断点（SIGINT 优雅关闭）"),
+    body: Optional[RunStopIn] = Body(None),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
+):
+    """停止运行（兼容旧 stop；keep_checkpoint=true 时发送 SIGINT 并保留检查点）"""
+    from app.services.task_service import TaskStopError, stop_task_instance
+
+    task = get_task_for_user(db, current_user, run_id, Perm.TASK_RUN)
+    keep = bool(keep_checkpoint) or bool(body and body.keep_checkpoint)
+    try:
+        result = await stop_task_instance(db, task, keep_checkpoint=keep)
+    except TaskStopError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    audit.log(resource_type="task", resource_id=task.id, resource_name=task.spider_name,
+              team_id=task.team_id, detail=f"keep_checkpoint={keep}, status={result.get('status')}")
+    db.commit()
+    return result
+
+
+@router.post("/{run_id}/resume")
+@audit_action("task.resume", "task")
+async def resume_run(
+    run_id: int,
+    body: Optional[RunResumeIn] = Body(None),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
+):
+    """从断点继续：要求原运行 has_checkpoint=true、服务器在线；固定同服务器、同 revision（可选用最新代码）"""
+    from app.services.run_service import RunCreateError, create_run as svc_create
+
+    task = get_task_for_user(db, current_user, run_id, Perm.TASK_RUN)
+    if task.status not in TERMINAL:
+        raise HTTPException(status_code=400, detail="运行尚未结束，无法从断点继续")
+    if not bool(getattr(task, "has_checkpoint", False)):
+        raise HTTPException(status_code=400, detail="该运行没有可用的检查点，无法从断点继续")
+    if (getattr(task, "distribution_mode", None) or "standalone") == "distributed":
+        raise HTTPException(status_code=400, detail="分布式运行不支持从断点继续")
+    spider = db.get(Spider, task.spider_id) if task.spider_id else None
+    if spider is None:
+        raise HTTPException(status_code=400, detail="运行关联的爬虫已删除，无法从断点继续")
+    if spider.status == "disabled" or getattr(spider, "enabled", True) is False or getattr(spider, "missing", False):
+        raise HTTPException(status_code=400, detail="爬虫已禁用或在当前版本中不存在，无法从断点继续")
+    if not task.server_id:
+        raise HTTPException(status_code=400, detail="原运行没有关联服务器，无法从断点继续")
+    server = db.get(Server, task.server_id)
+    if server is None:
+        raise HTTPException(status_code=400, detail="原运行所在的服务器已删除，无法从断点继续")
+    if server.agent_state != "online":
+        raise HTTPException(status_code=409, detail="服务器当前不在线，无法从断点继续")
+    use_latest = bool(body and body.use_latest_code)
+    settings = dict(task.settings) if isinstance(task.settings, dict) else None
+    spider_args = dict(task.spider_args) if isinstance(task.spider_args, dict) else None
+    env = dict(task.env) if isinstance(task.env, dict) else None
+    try:
+        result = svc_create(
+            db, spider_id=spider.id, target={"server_id": task.server_id},
+            settings=settings, spider_args=spider_args, env=env, legacy_args=task.legacy_args,
+            timeout_seconds=task.timeout_seconds, memory_limit=task.memory_limit, cpu_limit=task.cpu_limit,
+            use_latest_code=use_latest, revision_id=None if use_latest else task.revision_id,
+            actor=current_user, trigger="resume", resume_from_run_id=task.id,
+            checkpoint_dir=task.checkpoint_dir, mode="standalone", allow_local=False,
+        )
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    new_id = result["task_id"]
+    audit.log(resource_type="task", resource_id=new_id, resource_name=spider.name,
+              team_id=task.team_id,
+              detail=f"resume_from_run_id={task.id}, use_latest_code={use_latest}")
+    db.commit()
+    data = _detail(db, new_id)
+    data["message"] = result.get("message")
+    data["resume_from_run_id"] = task.id
+    return data

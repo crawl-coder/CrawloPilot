@@ -38,8 +38,10 @@ from app.models import (
     CodeRevision, DeployMode, EventOutbox, Project, RunEvent, RunWorker, Server, ServerStatus, Spider,
     TaskInstance, TaskStatus,
 )
-from app.services import run_state
-from app.services.crawlo_command import RUN_DIR_PLACEHOLDER, build_command_spec, project_subdir_from_names
+from app.services import run_state, runtime_config
+from app.services.crawlo_command import (
+    RUN_DIR_PLACEHOLDER, build_command_spec, project_subdir_from_names, uses_crawlo_cli,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -396,8 +398,13 @@ def pending_commands(db, server_id: int, now: Optional[datetime] = None) -> List
             if asked and (now - asked).total_seconds() > grace + settings.AGENT_HEARTBEAT_INTERVAL_SECONDS:
                 cmd = {"type": "kill", "grace_s": 0, "reason": "stop_grace_expired"}
             else:
+                checkpoint_stop = run.desired_state == "stop_checkpoint"
                 cmd = {"type": "stop", "grace_s": grace,
-                       "checkpoint": run.desired_state == "stop_checkpoint", "reason": "user_stop"}
+                       "checkpoint": checkpoint_stop, "reason": "user_stop"}
+                if checkpoint_stop:
+                    # 可选增量字段：旧 Agent 忽略 signal，按 checkpoint 与否都发 SIGTERM；
+                    # 新 Agent 对 stop_checkpoint 用 SIGINT（Crawlo 优雅关闭并保存检查点）
+                    cmd["signal"] = "SIGINT"
         elif st == S.RUNNING and run.desired_state == "pause":
             cmd = {"type": "pause"}
         elif st == S.PAUSED and run.desired_state == "run":
@@ -430,8 +437,11 @@ def pending_commands(db, server_id: int, now: Optional[datetime] = None) -> List
             if asked and (now - asked).total_seconds() > grace + settings.AGENT_HEARTBEAT_INTERVAL_SECONDS:
                 cmd = {"type": "kill", "grace_s": 0, "reason": "stop_grace_expired"}
             else:
+                checkpoint_stop = run.desired_state == "stop_checkpoint"
                 cmd = {"type": "cluster", "action": "shutdown", "grace_s": grace,
-                       "checkpoint": run.desired_state == "stop_checkpoint", "reason": "user_stop"}
+                       "checkpoint": checkpoint_stop, "reason": "user_stop"}
+                if checkpoint_stop:
+                    cmd["signal"] = "SIGINT"
         elif st == S.RUNNING and run.desired_state == "pause":
             cmd = {"type": "cluster", "action": "pause"}
         elif st == S.PAUSED and run.desired_state == "run":
@@ -762,15 +772,36 @@ def server_capacity(server: Server) -> int:
     return 1
 
 
+def _run_runtime(run: TaskInstance) -> Dict[str, Any]:
+    """读取运行对应爬虫 / 项目的生效运行环境（爬虫覆盖项目；按需懒加载关系）"""
+    return runtime_config.runtime_for_run(run)
+
+
 def required_runtime(run: TaskInstance) -> str:
-    """P2：一律 venv（Docker 运行时的选择规则见协议文档"待定"）"""
-    return "venv"
+    """运行要求的运行时 kind：venv | docker（读爬虫 / 项目 runtime 配置）"""
+    return _run_runtime(run)["kind"]
 
 
 def capability_ok(server: Server, run: TaskInstance) -> bool:
+    """服务器能力是否满足运行环境：
+
+    - venv：capabilities.runtimes 含 venv；指定了 Python 小版本时 pythons 必须包含该版本；
+    - docker：capabilities.runtimes 含 docker（python 由官方 runner 镜像 tag 决定，不查 pythons）。
+    """
     caps = server.capabilities or {}
     runtimes = caps.get("runtimes") or ["venv"]
-    return required_runtime(run) in runtimes
+    rt = _run_runtime(run)
+    kind = rt["kind"]
+    if kind not in runtimes:
+        return False
+    if kind == "venv":
+        want = rt.get("python")
+        if want:
+            minor = ".".join(str(want).split(".")[:2])
+            pythons = [str(x) for x in (caps.get("pythons") or [])]
+            if minor not in pythons:
+                return False
+    return True
 
 
 def target_matches(server: Server, run: TaskInstance) -> bool:
@@ -884,6 +915,12 @@ def build_run_spec(db, run: TaskInstance, worker_id: Optional[str] = None) -> di
     entry_file = spider.entry_file if spider else None
     distributed = _distributed(run)
     wid = str(worker_id or "w0")
+    project = spider.project if spider is not None else None
+    if project is None and run.project_id is not None:
+        project = db.get(Project, run.project_id)
+    runtime = runtime_config.runtime_for_objects(project, spider)
+    if distributed and runtime.get("kind") == "docker":
+        raise ValueError("分布式运行暂不支持 Docker 运行时")
     settings_dict = dict(run.settings) if isinstance(run.settings, dict) else {}
     cluster_obj = None
     resolved_url = None
@@ -898,14 +935,32 @@ def build_run_spec(db, run: TaskInstance, worker_id: Optional[str] = None) -> di
         if compat:
             settings_dict["QUEUE_SERIALIZATION_COMPAT"] = compat
         cluster_obj = {"project_name": project_name, "spider": spider_name, "redis_url": resolved_url}
+    forced_settings = {"STATS_RECORD_DIR": f"{RUN_DIR_PLACEHOLDER}/stats", "CRON_ENABLED": False}
+    checkpoint_info = None
+    resuming = (run.trigger or "manual") == "resume"
+    if not distributed and uses_crawlo_cli(entry_file):
+        want_checkpoint = bool(spider is not None and getattr(spider, "checkpoint_enabled", False))
+        if want_checkpoint or (resuming and (run.checkpoint_dir or getattr(spider, "checkpoint_enabled", False))):
+            ckpt_dir = run.checkpoint_dir or runtime_config.checkpoint_dir_key(
+                run.project_id or (spider.project_id if spider is not None else 0),
+                run.spider_id or (spider.id if spider is not None else 0))
+            # 检查点目录在节点 data_dir 下按项目 + 爬虫固定（占位符由 Agent 替换；容器内映射到挂载点）
+            forced_settings["CHECKPOINT_ENABLED"] = True
+            forced_settings["CHECKPOINT_SAVE_ON_SIGNAL"] = True
+            forced_settings["CHECKPOINT_DIR"] = runtime_config.checkpoint_dir_setting(ckpt_dir)
+            checkpoint_info = {
+                "enabled": True,
+                "dir": ckpt_dir,
+                "keep_runs": int(getattr(spider, "checkpoint_keep_runs", None) or 5),
+            }
     command = build_command_spec(
         spider_name,
         entry_file,
         settings=settings_dict,
         spider_args=run.spider_args if isinstance(run.spider_args, dict) else None,
         legacy_args=run.legacy_args,
-        fresh=(run.trigger or "manual") != "resume",
-        forced_settings={"STATS_RECORD_DIR": f"{RUN_DIR_PLACEHOLDER}/stats", "CRON_ENABLED": False},
+        fresh=not resuming,
+        forced_settings=forced_settings,
         mode="distributed" if distributed else None,
     )
     timeout = int(run.timeout_seconds or 0)
@@ -934,9 +989,11 @@ def build_run_spec(db, run: TaskInstance, worker_id: Optional[str] = None) -> di
         "cwd_rel": _cwd_rel(rev, path) if command["kind"] == "crawlo" else "",
         "env": env,
         "runtime": {
-            "kind": required_runtime(run),
-            "python": None,
-            "crawlo_version": run.crawlo_version,
+            "kind": runtime["kind"],
+            "python": runtime.get("python"),
+            "extras": list(runtime.get("extras") or []),
+            "image": runtime.get("image"),
+            "crawlo_version": run.crawlo_version or runtime.get("crawlo_version"),
             "requirements_digest": rev.requirements_digest,
         },
         "artifact": {
@@ -951,9 +1008,13 @@ def build_run_spec(db, run: TaskInstance, worker_id: Optional[str] = None) -> di
             "stop_grace_s": stop_grace_seconds(),
             "memory": run.memory_limit,
             "cpus": run.cpu_limit,
+            "pids_limit": int(settings.DOCKER_PIDS_LIMIT),
+            "shm_size": str(settings.DOCKER_SHM_SIZE or "1g"),
             "log_max_bytes": settings.AGENT_RUN_LOG_MAX_BYTES,
         },
     }
+    if checkpoint_info is not None:
+        spec["checkpoint"] = checkpoint_info
     if cluster_obj is not None:
         spec["cluster"] = cluster_obj
         spec["project_name"] = project_name
@@ -1309,6 +1370,8 @@ def _apply_event(db, run: TaskInstance, ev: dict) -> str:
         fields = {}
         if isinstance(data.get("pid"), int):
             fields["process_id"] = data["pid"]
+        if data.get("container_id"):
+            fields["container_id"] = str(data["container_id"])[:64]
         if st == S.PENDING:
             ok = run_state.transition(db, rid, {S.PENDING}, S.RUNNING, **fields)
             return "applied" if ok else "ignored"
@@ -1326,6 +1389,15 @@ def _apply_event(db, run: TaskInstance, ev: dict) -> str:
         return "applied" if ok else "ignored"
     if etype == "finished":
         to, fields = judge_finished(st, data)
+        # 停止并保留断点：Agent 检查检查点目录有本次运行产生 / 更新的文件后上报 has_checkpoint；
+        # 旧 Agent 不带该字段时退回看 Crawlo 结束原因是否为 shutdown（正常保存）
+        if run.desired_state == "stop_checkpoint":
+            raw_reason = data.get("reason") or (normalize_stats(data.get("stats")) or {}).get("reason")
+            if "has_checkpoint" in data:
+                if data.get("has_checkpoint"):
+                    fields["has_checkpoint"] = True
+            elif raw_reason == "shutdown":
+                fields["has_checkpoint"] = True
         if st == S.PENDING and to != S.FAILED and to != S.CANCELLED:
             # 进程启动过但 started 事件没有单独上报（启动即退出）：先进 RUNNING
             run_state.transition(db, rid, {S.PENDING}, S.RUNNING, commit=False)

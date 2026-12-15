@@ -17,7 +17,8 @@
       <div class="spacer" />
       <span class="meta">
         <template v-if="size != null">{{ fmtBytes(size) }}</template>
-        <el-tag v-if="truncated" type="warning" size="small" effect="plain" style="margin-left: 6px">已截断</el-tag>
+        <el-tag v-if="hasCheckpoint" type="success" size="small" effect="plain" style="margin-left: 6px">有断点</el-tag>
+      <el-tag v-if="truncated" type="warning" size="small" effect="plain" style="margin-left: 6px">已截断</el-tag>
       </span>
       <el-button size="small" :loading="loading" @click="reload">
         <el-icon><Refresh /></el-icon> 刷新
@@ -55,7 +56,8 @@ const props = defineProps({
   runId: { type: [String, Number], required: true },
   terminal: { type: Boolean, default: false },
   // 详情接口的 workers（[{worker_id, ...}]），用于首屏 worker 下拉；之后以日志接口返回的 workers 为准
-  workers: { type: Array, default: () => [] }
+  workers: { type: Array, default: () => [] },
+  hasCheckpoint: { type: Boolean, default: false }
 })
 const emit = defineEmits(['status', 'stats', 'end', 'connected'])
 

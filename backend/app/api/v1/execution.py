@@ -9,7 +9,7 @@ import logging
 from datetime import timedelta
 from app.core.time_utils import cn_now
 from typing import List, Optional
-from fastapi import APIRouter, Body, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Body, Depends, HTTPException, BackgroundTasks, Query
 from sqlalchemy.orm import Session
 
 from app.core.audit import AuditContext, audit_action, get_audit
@@ -241,6 +241,7 @@ async def resume_task(
 @audit_action("task.stop", "task")
 async def stop_task(
     task_id: str,
+    keep_checkpoint: bool = Query(False, description="停止并保留断点（Agent v1）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -256,7 +257,7 @@ async def stop_task(
 
     from app.services.task_service import stop_task_instance, TaskStopError
     try:
-        result = await stop_task_instance(db, task)
+        result = await stop_task_instance(db, task, keep_checkpoint=keep_checkpoint)
     except TaskStopError as e:
         logger.warning(f"Stop task {task_id} 失败: {e}")
         raise HTTPException(status_code=e.status_code, detail=str(e))
@@ -545,9 +546,16 @@ def _serialize_task(task: TaskInstance, spider: Optional[Spider] = None) -> dict
     ):
         from app.core.time_utils import cn_now
         duration = round((cn_now() - task.started_at).total_seconds(), 1)
+    from app.services import runtime_config
     return {
         "id": task.id,
         "spider_id": task.spider_id,
+        "runtime": runtime_config.runtime_for_objects(
+            getattr(spider, "project", None) if spider is not None else None, spider),
+        "has_checkpoint": bool(getattr(task, "has_checkpoint", False)),
+        "checkpoint_enabled": bool(getattr(spider, "checkpoint_enabled", False)) if spider is not None else False,
+        "resume_from_run_id": getattr(task, "resume_from_run_id", None),
+        "checkpoint_dir": getattr(task, "checkpoint_dir", None),
         "spider_name": spider.name if spider else task.spider_name,
         "project_id": spider.project_id if spider else None,
         "project_name": spider.project.name if spider and spider.project else None,

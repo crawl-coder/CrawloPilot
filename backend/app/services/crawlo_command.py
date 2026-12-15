@@ -108,6 +108,7 @@ def project_subdir(code_dir: Union[str, Path], entry_file: Optional[str] = None)
 # 新版 Agent 内联同样的规则，tests/test_agent_protocol_v1.py 用这里的实现固定行为。
 
 RUN_DIR_PLACEHOLDER = "${RUN_DIR}"  # settings 值里出现时由 Agent 替换为本次运行目录的绝对路径
+AGENT_DATA_DIR_PLACEHOLDER = "${AGENT_DATA_DIR}"  # settings 值里出现时由 Agent 替换为节点 data_dir（检查点目录）
 
 
 def setting_value(value) -> str:
@@ -175,12 +176,12 @@ def build_command_spec(
     return command
 
 
-def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
+def argv_from_command(command: dict, python: str, run_dir: str, data_dir: Optional[str] = None) -> List[str]:
     """参考实现：Agent 由 command 拼 argv 的规则（顺序固定，不经 shell）。
 
     crawlo：[python, -m, crawlo.cli, run, <spider>, (--fresh), (-s K=V)*（按 K 排序）, (-a k=v)*（按 k 排序）, *args]
     script：[python|bash, <file>, *args]
-    settings 值里的 ``${RUN_DIR}`` 替换为 run_dir。
+    settings 值里的 ``${RUN_DIR}`` 替换为 run_dir；``${AGENT_DATA_DIR}`` 替换为 data_dir（未给出时保留原样）。
     """
     kind = command.get("kind")
     if kind == "script":
@@ -195,6 +196,8 @@ def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
         argv.append("--fresh")
     for key in sorted(command.get("settings") or {}):
         value = str(command["settings"][key]).replace(RUN_DIR_PLACEHOLDER, run_dir)
+        if data_dir is not None:
+            value = value.replace(AGENT_DATA_DIR_PLACEHOLDER, data_dir)
         argv += ["-s", f"{key}={value}"]
     for key in sorted(command.get("spider_args") or {}):
         argv += ["-a", f"{key}={command['spider_args'][key]}"]

@@ -106,7 +106,13 @@ def _validate_source_fields(db: Session, data: dict, existing: Optional[Project]
 
 
 def _validate_project_params(data: dict) -> None:
-    """项目默认参数（V3 P3）：default_settings / default_env 必须是合法键值映射。"""
+    """项目默认参数（V3 P3/P4）：default_settings / default_env 合法键值映射；runtime 合法运行环境。"""
+    from app.services.runtime_config import RuntimeConfigError, normalize_runtime
+    if "runtime" in data:
+        try:
+            data["runtime"] = normalize_runtime(data["runtime"])
+        except RuntimeConfigError as e:
+            raise HTTPException(status_code=422, detail=str(e))
     if "default_settings" not in data and "default_env" not in data:
         return
     from app.services.run_service import RunCreateError, check_params

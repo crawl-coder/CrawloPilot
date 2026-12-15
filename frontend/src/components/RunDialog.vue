@@ -93,6 +93,10 @@
         </template>
       </template>
 
+      <el-alert v-if="spider?.checkpoint_enabled" type="info" :closable="false" show-icon
+                style="margin-bottom: 12px"
+                title="该爬虫已开启断点续爬：手动 / 调度运行会显式带 --fresh 从头开始；运行中可在任务详情选择“停止并保留断点”，结束后“从断点继续”。" />
+
       <el-form-item label="Crawlo 设置">
         <KeyValueTable v-model="form.settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG（留空用默认）" add-label="设置（-s）" />
         <div class="hint">留空则用项目 / 爬虫 / 调度默认值；本次填写的键覆盖默认值（-s KEY=VALUE）。</div>

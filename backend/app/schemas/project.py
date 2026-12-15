@@ -17,6 +17,7 @@ class ProjectBase(BaseModel):
     # V3 P3：项目级默认运行参数（四层合并第一层；PATCH 全量替换）
     default_settings: Optional[Dict[str, Any]] = None
     default_env: Optional[Dict[str, Any]] = None
+    runtime: Optional[Dict[str, Any]] = None
 
 
 class ProjectCreate(ProjectBase):
@@ -29,6 +30,7 @@ class ProjectCreate(ProjectBase):
     auto_sync: bool = False
     default_settings: Optional[Dict[str, Any]] = None
     default_env: Optional[Dict[str, Any]] = None
+    runtime: Optional[Dict[str, Any]] = None
 
 
 class ProjectUpdate(BaseModel):
@@ -42,6 +44,7 @@ class ProjectUpdate(BaseModel):
     auto_sync: Optional[bool] = None
     default_settings: Optional[Dict[str, Any]] = None
     default_env: Optional[Dict[str, Any]] = None
+    runtime: Optional[Dict[str, Any]] = None
     status: Optional[ProjectStatusEnum] = None
 
 
@@ -56,6 +59,7 @@ class ProjectInDB(ProjectBase):
     current_revision_id: Optional[int] = None
     default_settings: Optional[Dict[str, Any]] = None
     default_env: Optional[Dict[str, Any]] = None
+    runtime: Optional[Dict[str, Any]] = None
     status: ProjectStatusEnum
     created_at: datetime
     updated_at: datetime

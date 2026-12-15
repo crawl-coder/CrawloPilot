@@ -228,6 +228,8 @@ class Project(Base):
     # V3 P3：项目级默认运行参数（四层合并的第一层）；值为 None 表示删除下层同名键
     default_settings = Column(JSON, nullable=True)
     default_env = Column(JSON, nullable=True)
+    # V3 P4：项目级默认运行环境（爬虫级覆盖；见 services/runtime_config.py）
+    runtime = Column(JSON, nullable=True)
     status = Column(Enum(ProjectStatus), default=ProjectStatus.ACTIVE)
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
@@ -373,6 +375,10 @@ class Spider(Base):
     default_env = Column(JSON, nullable=True)       # 环境变量默认值
     timeout_seconds = Column(Integer, nullable=True)  # 爬虫默认超时（秒，0=不限；空=未配置）
     retry_policy = Column(JSON, nullable=True)      # P4 重试策略（预留列）
+    # ---- V3 P4：运行环境与断点续爬（计划 5.4 / 5.7） ----
+    runtime = Column(JSON, nullable=True)  # 爬虫级运行环境，覆盖项目级同名字段
+    checkpoint_enabled = Column(Boolean, nullable=False, default=False, server_default=false())
+    checkpoint_keep_runs = Column(Integer, nullable=False, default=5, server_default="5")
     
     # 统计
     last_run_at = Column(DateTime)
@@ -567,6 +573,7 @@ class TaskInstance(Base):
     project_name = Column(String(128), nullable=True)  # Crawlo PROJECT_NAME（分布式命名空间）
     resume_from_run_id = Column(BigInteger, nullable=True)  # 断点续爬来源运行（后续任务使用）
     checkpoint_dir = Column(String(512), nullable=True)  # 节点上检查点目录标识（仅记录）
+    has_checkpoint = Column(Boolean, nullable=False, default=False, server_default=false())  # 终态时是否留有可续断点
     memory_limit = Column(String(16), nullable=True)  # Docker 内存限制，如 "512m" / "1g"
     cpu_limit = Column(Float, nullable=True)  # Docker CPU 配额（核数）
     workspace = Column(String(512))  # SSH模式服务器工作目录

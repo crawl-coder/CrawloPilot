@@ -383,7 +383,9 @@
      `task_instance.target` 若为 `{"labels": {...}}`，服务器 `labels` 必须包含全部键值（值按字符串比较，`agent_v1.target_matches`，在 Python 侧判断）。
    绑定了旧 `node_id` 的运行留给旧 Agent（`/api/v1/nodes/agent/tasks`），v1 不领取；本地 / SSH / Docker 模式的运行也不领取。
 3. **团队可见**：`server.team_id IS NULL`（全平台共享）或 `server.team_id = run.team_id`；
-4. **能力满足**：P2 所有运行都要求运行时 `venv`；`capabilities.runtimes` 缺省视为 `["venv"]`；
+4. **能力满足**：运行环境由运行对应爬虫 / 项目的 `runtime` 配置决定（爬虫覆盖项目，缺省 `venv`）：
+   `venv` 要求 `capabilities.runtimes` 含 `venv`（缺省 `["venv"]`），且 `runtime.python` 非空时
+   `capabilities.pythons` 必须包含该小版本；`docker` 要求 `capabilities.runtimes` 含 `docker`；
 5. **有空槽**：`容量 − 本服务器持有数 > 0`，且（若请求带了）`slots_free > 0`。
    - 容量 = `server.slots_total`（管理员设置，>0 时生效）否则 `server.slots_reported`（Agent 上报），都没有时为 1；
    - 持有数 = 本服务器上 RUNNING / PAUSED / STOPPING，加上已领取的 PENDING；
@@ -435,9 +437,12 @@ UPDATE task_instance
   },
   "cwd_rel": "proj",
   "env": {"FOO": "bar", "CRAWLOPILOT_RUN_ID": "123", "CRAWLOPILOT_RUN_ATTEMPT": "1", "CRAWLOPILOT_TASK_TIMEOUT": "600"},
-  "runtime": {"kind": "venv", "python": null, "crawlo_version": null, "requirements_digest": null},
+  "runtime": {"kind": "venv", "python": null, "extras": [], "image": null,
+              "crawlo_version": "1.8.0", "requirements_digest": null},
+  "checkpoint": {"enabled": true, "dir": "checkpoints/7/42", "keep_runs": 5},
   "artifact": {"sha256": "<64 hex>", "url": "/api/agent/v1/artifacts/<64 hex>", "size": 18342, "format": "tar.gz", "root": "code"},
-  "limits": {"timeout_s": 600, "stop_grace_s": 30, "memory": null, "cpus": null, "log_max_bytes": 209715200}
+  "limits": {"timeout_s": 600, "stop_grace_s": 30, "memory": null, "cpus": null,
+             "pids_limit": 512, "log_max_bytes": 209715200}
 }
 ```
 
@@ -454,10 +459,13 @@ UPDATE task_instance
 | `command` | object | 结构化命令（7.2），**不下发 shell 字符串** |
 | `cwd_rel` | string | 进程工作目录，相对于代码包解出的 `code/` 目录；`""` 表示 `code/` 本身。不允许 `..`（Agent 校验） |
 | `env` | object<string,string> | 运行参数里的环境变量 + 平台注入项（7.3） |
-| `runtime.kind` | `venv` | P2 只有 venv |
-| `runtime.python` | string \| null | 要求的 Python 版本；null = Agent 默认 |
-| `runtime.crawlo_version` | string \| null | 钉住的 crawlo 版本；null = 平台未钉住，Agent 用代码包里 requirements 的约束或其默认版本（见"待定"） |
+| `runtime.kind` | `venv` \| `docker` | 运行环境：venv（共享只读 venv）或 Docker（官方 runner + 依赖层镜像，代码只读挂载） |
+| `runtime.python` | string \| null | 要求的 Python 小版本（如 `3.11`）；venv 时 null = Agent 默认，docker 时服务端补平台默认（默认 `3.12`） |
+| `runtime.extras` | string[] | Crawlo extras（仅允许已知集合，如 `render` / `stealth`）；venv 安装 `crawlo[extras]` 并计入环境缓存键，docker 选择 `-browser` runner（含 render/stealth 时） |
+| `runtime.image` | string \| null | 高级选项：项目自带 Dockerfile 或现成镜像；P4 仅保存与展示，Agent 不使用 |
+| `runtime.crawlo_version` | string \| null | 钉住的 crawlo 版本（平台默认 + 允许列表内项目 / 爬虫覆盖）；null = 未钉住，Agent 用代码包 requirements 约束或默认版本 |
 | `runtime.requirements_digest` | string \| null | 代码版本的依赖摘要（目前可能为 null），Agent 环境缓存键的一部分 |
+| `checkpoint` | object | 仅按爬虫开启断点续爬且单机运行时出现：`{"enabled": true, "dir": "checkpoints/<project_id>/<spider_id>", "keep_runs": 5}`（相对 Agent data_dir 的固定检查点目录） |
 | `artifact` | object | 5.5；`url` 是相对控制面根地址的路径 |
 | `limits.timeout_s` | int | 运行超时，0 = 不限；Agent 自进程启动起本地计时，暂停时长不计入 |
 | `limits.stop_grace_s` | int | stop 后等待多久强杀（也用于超时后的 SIGTERM → SIGKILL） |
@@ -492,6 +500,21 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 - `fresh`：除断点恢复（`trigger=resume`）外都为 true，避免残留断点被静默续上（计划 5.7）。
   分布式运行的**每个 worker 都带 `--fresh`**（Crawlo 的 `--fresh` 只清除该 worker 工作目录下本地的检查点文件，
   去重指纹与队列在共享 Redis，各 worker 同时带无副作用；`trigger=resume` 时所有 worker 都不带）。
+- 断点续爬（V3 P4）：爬虫 `checkpoint_enabled=true` 或 `trigger=resume` 且运行带 `checkpoint_dir` 时，
+  `settings` 额外注入平台强制项 `CHECKPOINT_ENABLED=True`、`CHECKPOINT_SAVE_ON_SIGNAL=True`、
+  `CHECKPOINT_DIR=<节点 data_dir>/checkpoints/<project_id>/<spider_id>`（`settings` 值里写作
+  `${AGENT_DATA_DIR}/...`，由 Agent 替换为节点 data_dir；Docker 容器内替换为 `/agent-data` 并挂载宿主
+  `<data_dir>/checkpoints`）。检查点目录不在运行工作目录内（运行目录会被回收）。
+  `CRAWLO 1.8` 的 schema 没有 `CHECKPOINT_SAVE_INTERVAL`，本版本不注入该键。
+- Docker 运行时（V3 P4）：Agent 先确保依赖层镜像 `crawlopilot/env:<env_key>` 存在（`from runner` +
+  `pip install -r requirements.txt -c constraints.txt`，构建失败即 `env_error`），再 `docker run -d`
+  （标签 `crawlopilot.run_id/attempt/worker_id`、`--cap-drop ALL --security-opt no-new-privileges --init
+  --pids-limit`、资源限额、浏览器 `--shm-size`、`--env-file <run_dir>/container.env`（0600）、
+  `-v <run_dir>/code:/app:ro -v <run_dir>:/work [-v <data_dir>/checkpoints:/agent-data/checkpoints]`），
+  容器内命令为 `python -m crawlo.cli run ...`（`${RUN_DIR}` 解析为 `/work`）。
+  Docker 日志用 `docker logs --follow --timestamps [--since]` 采集到 `output.log`（脱敏 Redis 凭据等）；
+  重启时按 `docker ps --filter label=crawlopilot.run_id` 扫描容器并接管，按 `docker inspect` 退出码补发
+  `finished`。`mode=distributed` 与 `docker` 的组合在控制面创建时被拒绝。
 - 分布式运行的 `command` 额外有可选字段 `"mode": "distributed"`；`settings` 中包含平台注入的
   `PROJECT_NAME`、`REDIS_URL`（领取时按运行的集群连接解密解析，只出现在发往 Agent 的 spec 中，不落库明文）、
   `CRON_ENABLED=False`；`DISTRIBUTED_SERIALIZATION_COMPAT` 配置非空时还会带
@@ -533,7 +556,7 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 |---|---|---|
 | `accepted` | `{}` | 确认领取（停止重发）；无状态变化 |
 | `preparing` | `{"stage": "download"\|"env"\|"extract", "message": "..."}` | 刷新运行心跳（延长准备超时）；无状态变化 |
-| `started` | `{"pid": int, "argv": [...]（仅展示）}` | PENDING → RUNNING，写 `started_at`、`process_id` |
+| `started` | `{"pid": int, "argv": [...], "container_id": "..."}`（docker 时用 `container_id`，无 `pid`） | PENDING → RUNNING，写 `started_at`、`process_id` / `container_id` |
 | `paused` | `{}` | RUNNING → PAUSED |
 | `resumed` | `{}` | PAUSED → RUNNING |
 | `finished` | 见 8.2 | 进入终态（8.3） |
@@ -553,6 +576,7 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 | `failure_class` | string \| null | Agent 判定的失败类别：`env_error`（准备失败）、`timeout`；其他值原样记录 |
 | `timed_out` | bool | 因 `limits.timeout_s` 被终止 |
 | `stopped` | bool | 因 stop / kill 指令（或 kill_runs）被终止 |
+| `has_checkpoint` | bool | V3 P4 增量（可选）：Agent 检查检查点目录有本次运行产生 / 更新的文件时为 true；控制面仅在运行的 `desired_state=stop_checkpoint` 时置 `run.has_checkpoint=true` |
 | `error_message` | string \| null | ≤4000 字符 |
 
 服务端把 `stats` 整份存入 `run.stats`（去掉 Crawlo 1.7 的 `crawlo:` 前缀），并填冗余列：
@@ -606,7 +630,7 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 
 | type | 何时下发 | Agent 动作 |
 |---|---|---|
-| `stop` | 运行处于 STOPPING（用户停止） | 对进程组发 SIGTERM（Crawlo 以 `shutdown` 关闭，按配置保存检查点）；`grace_s` 后仍未退出则 SIGKILL；退出后发 `finished`（`stopped=true`）。`checkpoint=true`（"停止并保留断点"，P2 尚无入口）时同样 SIGTERM |
+| `stop` | 运行处于 STOPPING（用户停止） | 对进程组发 SIGTERM（Crawlo 以 `shutdown` 关闭，按配置保存检查点）；`grace_s` 后仍未退出则 SIGKILL；退出后发 `finished`（`stopped=true`）。`checkpoint=true`（运行 `desired_state=stop_checkpoint`，即"停止并保留断点"）时 Agent 额外收到可选字段 `"signal": "SIGINT"`：venv 对进程组发 SIGINT、docker 执行 `docker kill -s INT <cid>`，宽限期满仍不退则 SIGKILL；旧 Agent 忽略 `signal` 字段仍按原逻辑发 SIGTERM（Crawlo 1.8 对 SIGINT / SIGTERM 都触发优雅关闭） |
 | `kill` | STOPPING 已超过 `grace_s + heartbeat_interval_s` 仍未结束 | 立即 SIGKILL 进程组（cgroup 可用时整组清理）；发 `finished`（`stopped=true`） |
 | `pause` | RUNNING 且 `desired_state=pause` | 分布式：`crawlo cluster pause`；单机：见"待定"。成功后发 `paused` 事件 |
 | `resume` | PAUSED 且 `desired_state=run` | 分布式：`crawlo cluster resume`；单机：见"待定"。成功后发 `resumed` 事件 |
@@ -851,3 +875,58 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 - `schedule`：+ `mode`（standalone|distributed，默认 standalone）、`worker_count`（存量回填 1）。
 - `run_worker`：+ `claimed_at`、`failure_class`、`error_message`（worker 独立结果）。
 - `run_event`：+ `worker_id`（默认 w0）；唯一键改为 `(run_id, attempt, worker_id, seq)`。
+
+
+---
+
+## 18. V3 P4 增量（运行环境与断点续爬，向后兼容）
+
+全部为可选字段 / 兼容扩展；旧 Agent 忽略不认识的字段与指令。
+
+### 18.1 能力匹配
+
+- 运行按对应爬虫 / 项目的 `runtime`（爬虫级覆盖项目级）要求 `venv` 或 `docker`；
+- `venv` 且 `runtime.python` 非空：`capabilities.pythons` 必须包含该小版本（如 `3.11`），否则不领取；
+- `docker`：`capabilities.runtimes` 必须包含 `docker`（`docker_version` 仅展示）；
+- `capabilities.runtimes` 缺省视为 `["venv"]`。
+
+### 18.2 断点续爬
+
+- 爬虫 `checkpoint_enabled=true` 时，run spec 的 `settings` 注入 `CHECKPOINT_ENABLED=True`、
+  `CHECKPOINT_SAVE_ON_SIGNAL=True`、`CHECKPOINT_DIR=${AGENT_DATA_DIR}/checkpoints/<project_id>/<spider_id>`
+  （`${AGENT_DATA_DIR}` 为新增占位符，与 `${RUN_DIR}` 一样在拼 argv 时替换；Crawlo 1.8 的 schema 无
+  `CHECKPOINT_SAVE_INTERVAL`，不注入）；同时带顶层 `checkpoint` 对象。
+- 停止并保留断点：`POST /api/v1/runs/{id}/stop?keep_checkpoint=true`（或 body `{"keep_checkpoint": true}`）
+  把 `desired_state` 置为 `stop_checkpoint` 并转 STOPPING；控制面下发 `stop` 指令带 `checkpoint=true`
+  与 `signal="SIGINT"`。Agent 结束后检查检查点目录相对启动前是否有文件产生 / 更新，在 `finished.data`
+  上报 `has_checkpoint`；控制面仅在 `desired_state=stop_checkpoint` 时把 `run.has_checkpoint` 置 true。
+  `run.finish_reason` 取 Crawlo 统计里的 `reason`（正常保存为 `shutdown`）。
+- 从断点继续：`POST /api/v1/runs/{id}/resume` 要求原运行 `has_checkpoint=true`、已终态、单机且服务器
+  在线；创建新运行：`trigger=resume`、`resume_from_run_id=原运行`、`target={"server_id": 原服务器}`、
+  默认沿用原 `revision_id`（`use_latest_code=true` 可选）、继承参数 / 目标 / 超时 / 资源 / `checkpoint_dir`。
+  run spec 的 `command.fresh=false`，同一检查点目录。分布式运行与断点续爬 / Docker 的组合在创建时拒绝。
+- `finished.data` 新增可选 `has_checkpoint`；`started.data` 新增可选 `container_id`。
+
+### 18.3 Docker 运行时（Agent v1）
+
+- 运行 spec：`runtime.kind=docker`、`runtime.extras`、`runtime.image`（仅保存）、`limits.pids_limit`。
+- 镜像：`crawlopilot/runner:<crawlo版本>-py<python小版本>[-browser]`（官方 runner，见 `docker/runner/`）；
+  依赖层 `crawlopilot/env:<env_key>`（`FROM runner`，`pip install -r requirements.txt -c constraints.txt`）；
+  代码包只读挂载到 `/app`，不进镜像。
+- 容器：`docker run -d --name crawlopilot-<run_id>-<attempt>-<worker_id>`，标签
+  `crawlopilot.run_id/attempt/worker_id`，`--cap-drop ALL --security-opt no-new-privileges --pids-limit
+  <limits.pids_limit> --init`，资源限额 `--memory/--cpus`，extras 含 `render`/`stealth` 时选 `-browser`
+  镜像并加 `--shm-size`；`--env-file <run_dir>/container.env`（0600，密钥不进镜像与命令行，但会在
+  `docker inspect` 的 Config.Env 中可见——Docker 固有限制）；挂载 `/app`（ro）、`/work`（run_dir）、
+  检查点 `/agent-data/checkpoints`；环境变量 `PATH=/opt/venv/bin:...`、`VIRTUAL_ENV=/opt/venv`、
+  `HOME=/work`、`TMPDIR=/work/tmp`。
+- 日志：`docker logs --follow --timestamps [--since <游标>]` 写入 `output.log`（逐行脱敏 Redis 凭据），
+  按既有 offset 上传；构建日志同样脱敏。
+- 控制：stop=`docker stop -t <grace>`（到期兜底 `docker kill`），checkpoint stop=`docker kill -s INT`，
+  kill=`docker kill`，pause/resume=`docker pause` / `docker unpause`，超时同 stop 后宽限 kill；退出码由
+  `docker inspect --format '{{.State.Running}} {{.State.ExitCode}}'` 读取；容器结束并补发事件后 `docker rm -f`。
+- 重启接管：Agent 启动时运行 `docker ps --filter label=crawlopilot.run_id`，解析容器标签匹配本机
+  `run.json`，补全 `container_id` 后接管监督（容器已退出则按 inspect 退出码补发 `finished`）；日志游标
+  `docker_log_ts` 持久化在 `run.json`。
+- 镜像回收：`crawlopilot/env:*` 按 `cache/docker-envs/<env_key>.used` mtime 做 LRU（`--docker-image-keep`，
+  默认 5），活跃运行在用的不删。
