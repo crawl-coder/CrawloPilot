@@ -94,21 +94,17 @@ def test_admin_cannot_deactivate_self(client, admin_token, seed):
 
 
 def test_admin_cannot_remove_own_admin_role(client, admin_token, db_session, seed):
-    from app.models import Role
-    user_role = db_session.query(Role).filter(Role.name == "user").one()
-    resp = client.put(f"{API}/users/{seed['admin']}", json={"role_ids": [user_role.id]}, headers=auth(admin_token))
+    resp = client.put(f"{API}/users/{seed['admin']}", json={"is_superuser": False}, headers=auth(admin_token))
     assert resp.status_code == 400
     me = client.get(f"{API}/auth/me", headers=auth(admin_token)).json()
-    assert [r["name"] for r in me["roles"]] == ["admin"]
+    assert me["is_superuser"] is True
 
 
 def test_admin_can_manage_other_admins_while_one_remains(client, admin_token, db_session, seed):
-    from app.models import Role
-    roles = {r.name: r.id for r in db_session.query(Role).all()}
     h = auth(admin_token)
-    assert client.put(f"{API}/users/{seed['alice']}", json={"role_ids": [roles["admin"]]}, headers=h).status_code == 200
+    assert client.put(f"{API}/users/{seed['alice']}", json={"is_superuser": True}, headers=h).status_code == 200
     assert client.put(f"{API}/users/{seed['alice']}", json={"is_active": False}, headers=h).status_code == 200
-    assert client.put(f"{API}/users/{seed['alice']}", json={"is_active": True, "role_ids": [roles["user"]]},
+    assert client.put(f"{API}/users/{seed['alice']}", json={"status": "active", "is_superuser": False},
                       headers=h).status_code == 200
 
 
@@ -143,9 +139,10 @@ def test_login_wrong_password_for_known_user_keeps_username(login, db_session):
 
 def test_inactive_user_login_is_403(login, db_session, seed):
     from app.models import User
-    db_session.query(User).filter(User.id == seed["bob"]).update({"is_active": False})
+    db_session.query(User).filter(User.id == seed["bob"]).update({"status": "disabled", "is_active": False})
     db_session.commit()
-    assert login("bob", "bob-pass-123").status_code == 403
+    resp = login("bob", "bob-pass-123")
+    assert resp.status_code == 403 and resp.json()["code"] == "account_disabled"
 
 
 def test_auth_config_is_public(client):

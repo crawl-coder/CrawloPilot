@@ -108,7 +108,7 @@ print("\n" + "=" * 60)
 print("  2. USERS 用户管理模块")
 print("=" * 60)
 
-test("角色列表", "GET", "/users/roles", check_fn=lambda d: assert_true(isinstance(d, list)))
+test("团队角色预设", "GET", "/teams/roles", check_fn=lambda d: assert_true(isinstance(d, dict)))
 test("用户列表", "GET", "/users", check_fn=lambda d: assert_keys(d, ["total", "items"]))
 test("用户列表-过滤", "GET", "/users", params={"username": "admin"})
 test("创建用户", "POST", "/users", expected_status=201,

@@ -6,6 +6,7 @@ import 'element-plus/theme-chalk/dark/css-vars.css'
 import { ElMessage } from 'element-plus'
 import App from './App.vue'
 import router from './router'
+import can from './directives/can'
 import './styles/tokens.css'
 import './styles/global.css'
 
@@ -44,5 +45,6 @@ for (const [key, component] of Object.entries(icons)) {
 
 app.use(createPinia())
 app.use(router)
+app.directive('can', can)
 
 app.mount('#app')

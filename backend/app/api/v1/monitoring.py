@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 from app.core.time_utils import cn_now
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_admin
+from app.core.dependencies import get_current_user, require
+from app.core.permissions import Perm
 from app.models import User
 import logging
 
@@ -46,7 +47,7 @@ async def get_health_status(
 @router.get("/health/detail")
 async def get_health_detail(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_SYSTEM))
 ):
     """详细健康信息（仅管理员）：数据库异常文本、Redis 详情、密钥配置告警。
     这些内容原先由公开的 /health 返回，P0 起移到这里。"""

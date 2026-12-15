@@ -19,6 +19,8 @@ from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models import Node, Schedule, ScheduleType, Spider, TaskInstance, User
 from app.core.access import get_schedule_for_user, get_spider_for_user, scope_schedules
+from app.core.audit import AuditContext, audit_action, diff_changes, get_audit
+from app.core.permissions import Perm
 
 router = APIRouter(prefix="/schedules", tags=["定时任务"])
 
@@ -229,6 +231,7 @@ def _get_schedule_or_404(db, schedule_id) -> Schedule:
 @router.get("", response_model=List[ScheduleOut])
 async def list_schedules(
     project_id: Optional[int] = None,
+    team_id: Optional[int] = None,
     spider_id: Optional[int] = None,
     enabled: Optional[bool] = None,
     include_deleted: bool = False,
@@ -245,6 +248,9 @@ async def list_schedules(
         query = query.filter(Schedule.deleted_at.is_(None))
     if project_id:
         query = query.filter(Schedule.project_id == project_id)
+    if team_id:
+        from app.models import Project
+        query = query.filter(Schedule.project_id.in_(db.query(Project.id).filter(Project.team_id == team_id)))
     if spider_id:
         query = query.filter(Schedule.spider_id == spider_id)
     if enabled is not None:
@@ -297,13 +303,15 @@ async def preview_schedule(
 
 
 @router.post("", response_model=ScheduleOut, status_code=201)
+@audit_action("schedule.create", "schedule")
 async def create_schedule(
     data: ScheduleCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
-    """创建调度（一爬虫可多条，始终新增；修改走 PUT /schedules/{id}）"""
-    get_spider_for_user(db, current_user, data.spider_id)
+    """创建调度（一爬虫可多条，始终新增；修改走 PUT /schedules/{id}）。需要爬虫所属团队的 schedule:write。"""
+    get_spider_for_user(db, current_user, data.spider_id, Perm.SCHEDULE_WRITE)
     spider = db.query(Spider).filter(Spider.id == data.spider_id).first()
     if not spider:
         raise HTTPException(status_code=404, detail="爬虫不存在")
@@ -320,6 +328,7 @@ async def create_schedule(
     sched = Schedule(
         name=data.name or f"{spider.name}-调度-{_next_schedule_seq(db, spider.id)}",
         project_id=spider.project_id,
+        team_id=spider.project.team_id if spider.project else spider.team_id,
         spider_id=spider.id,
         spider_name=spider.spider_name or spider.name,
         node_id=data.node_id,
@@ -336,13 +345,12 @@ async def create_schedule(
         retry_strategy={"args": data.args, "env": data.env} if (data.args or data.env) else None,
     )
     db.add(sched)
+    db.flush()
+    audit.log(resource=sched, detail=f"spider_id={spider.id}, type={data.schedule_type}",
+              changes={k: {"from": None, "to": v} for k, v in data.dict().items() if v is not None})
     db.commit()
     from app.services.scheduler_service import get_scheduler_service
     get_scheduler_service().sync_schedule(sched.id)
-    from app.services.audit_service import record_audit
-    record_audit("POST", "/schedules", user_id=current_user.id, username=current_user.username,
-                 resource_type="schedule", resource_id=str(sched.id), resource_name=sched.name,
-                 detail=f"spider_id={spider.id}, type={data.schedule_type}")
     return _reload_schedule(sched.id)
 
 
@@ -357,17 +365,23 @@ async def get_schedule(
 
 
 @router.put("/{schedule_id}", response_model=ScheduleOut)
+@audit_action("schedule.update", "schedule")
 async def update_schedule(
     schedule_id: int,
     data: ScheduleUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
-    get_schedule_for_user(db, current_user, schedule_id)
+    get_schedule_for_user(db, current_user, schedule_id, Perm.SCHEDULE_WRITE)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可修改")
     payload = data.dict(exclude_unset=True)
+    changes = diff_changes(sched, {k: v for k, v in payload.items() if k not in ("args", "env")})
+    for k in ("args", "env"):
+        if k in payload:
+            changes[k] = {"from": (sched.retry_strategy or {}).get(k), "to": payload[k]}
     _apply_payload(sched, payload)
     if "args" in payload or "env" in payload:
         extra = dict(sched.retry_strategy or {})
@@ -394,6 +408,7 @@ async def update_schedule(
         and sched.run_at <= cn_now()
     ):
         raise HTTPException(status_code=400, detail="once 类型的运行时间必须是将来的时间")
+    audit.log(resource=sched, changes=changes)
     db.commit()
     from app.services.scheduler_service import get_scheduler_service
     get_scheduler_service().sync_schedule(sched.id)
@@ -401,13 +416,15 @@ async def update_schedule(
 
 
 @router.delete("/{schedule_id}")
+@audit_action("schedule.delete", "schedule")
 async def delete_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
     """软删除调度（设置 deleted_at，保留任务历史关联，不删行）"""
-    get_schedule_for_user(db, current_user, schedule_id)
+    get_schedule_for_user(db, current_user, schedule_id, Perm.SCHEDULE_WRITE)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除")
@@ -417,23 +434,24 @@ async def delete_schedule(
     # 任务历史完整保留调度关联，调度 history 接口仍可查询
     sched.deleted_at = cn_now()
     sched.enabled = False
+    audit.log(resource=sched)
     db.commit()
-    from app.services.audit_service import record_audit
-    record_audit("DELETE", f"/schedules/{schedule_id}", user_id=current_user.id, username=current_user.username,
-                 resource_type="schedule", resource_id=str(schedule_id), resource_name=sched.name)
     return {"message": "调度已删除"}
 
 
 @router.post("/{schedule_id}/enable", response_model=ScheduleOut)
+@audit_action("schedule.enable", "schedule")
 async def enable_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
-    get_schedule_for_user(db, current_user, schedule_id)
+    get_schedule_for_user(db, current_user, schedule_id, Perm.SCHEDULE_WRITE)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可启停")
+    audit.log(resource=sched, changes={"enabled": {"from": bool(sched.enabled), "to": True}})
     sched.enabled = True
     db.commit()
     from app.services.scheduler_service import get_scheduler_service
@@ -442,16 +460,19 @@ async def enable_schedule(
 
 
 @router.post("/{schedule_id}/disable", response_model=ScheduleOut)
+@audit_action("schedule.disable", "schedule")
 async def disable_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
     """停用：保留行、置 enabled=false、移除 job（不删配置）"""
-    get_schedule_for_user(db, current_user, schedule_id)
+    get_schedule_for_user(db, current_user, schedule_id, Perm.SCHEDULE_WRITE)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可启停")
+    audit.log(resource=sched, changes={"enabled": {"from": bool(sched.enabled), "to": False}})
     sched.enabled = False
     sched.next_run_time = None
     db.commit()
@@ -462,13 +483,15 @@ async def disable_schedule(
 
 
 @router.post("/{schedule_id}/run-now")
+@audit_action("schedule.run_now", "schedule")
 async def run_schedule_now(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
-    """立即执行一次（不改变周期）"""
-    get_schedule_for_user(db, current_user, schedule_id)
+    """立即执行一次（不改变周期；schedule:write）"""
+    get_schedule_for_user(db, current_user, schedule_id, Perm.SCHEDULE_WRITE)
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可运行")
@@ -480,6 +503,8 @@ async def run_schedule_now(
             status_code=409 if result.get("blocked") else 400,
             detail=f"立即执行失败：{result.get('reason') or '未知原因'}",
         )
+    audit.log(resource=sched, detail=f"task_id={result.get('task_id')}")
+    db.commit()
     return {"message": "已触发立即执行", "schedule_id": sched.id,
             "task_id": result.get("task_id"), "mode": result.get("mode")}
 

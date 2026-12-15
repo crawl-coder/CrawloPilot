@@ -14,7 +14,7 @@
                 <el-icon><List /></el-icon> 列表
               </el-radio-button>
             </el-radio-group>
-            <el-button type="primary" @click="showCreateDialog">
+            <el-button v-if="userStore.canAny('spider:create')" type="primary" @click="showCreateDialog">
               <el-icon><Plus /></el-icon> 创建爬虫
             </el-button>
           </div>
@@ -104,7 +104,7 @@
                 </div>
 
                 <div class="card-actions" @click.stop>
-                  <el-button size="small" type="success" @click="handleRun(spider)" :disabled="spider.status === 'disabled'">
+                  <el-button v-can="{ perm: 'task:run', team: spider.team_id }" size="small" type="success" @click="handleRun(spider)" :disabled="spider.status === 'disabled'">
                     <el-icon><VideoPlay /></el-icon> 运行
                   </el-button>
                   <el-button size="small" @click="viewSpider(spider)">
@@ -116,8 +116,8 @@
                     </el-button>
                     <template #dropdown>
                       <el-dropdown-menu>
-                        <el-dropdown-item command="edit">编辑</el-dropdown-item>
-                        <el-dropdown-item command="delete" divided>删除</el-dropdown-item>
+                        <el-dropdown-item v-if="userStore.can('spider:write', spider.team_id)" command="edit">编辑</el-dropdown-item>
+                        <el-dropdown-item v-if="userStore.can('spider:delete', spider.team_id)" command="delete" divided>删除</el-dropdown-item>
                       </el-dropdown-menu>
                     </template>
                   </el-dropdown>
@@ -186,9 +186,9 @@
           <el-table-column label="操作" width="350" fixed="right">
             <template #default="{ row }">
               <el-button size="small" type="primary" @click="viewSpider(row)">详情</el-button>
-              <el-button size="small" type="success" @click="handleRun(row)" :disabled="row.status === 'disabled'">运行</el-button>
-              <el-button size="small" @click="showEditDialog(row)">编辑</el-button>
-              <el-button size="small" type="danger" @click="handleDelete(row)">删除</el-button>
+              <el-button v-can="{ perm: 'task:run', team: row.team_id }" size="small" type="success" @click="handleRun(row)" :disabled="row.status === 'disabled'">运行</el-button>
+              <el-button v-can="{ perm: 'spider:write', team: row.team_id }" size="small" @click="showEditDialog(row)">编辑</el-button>
+              <el-button v-can="{ perm: 'spider:delete', team: row.team_id }" size="small" type="danger" @click="handleDelete(row)">删除</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -292,6 +292,9 @@ import { getProjects } from '@/api/project'
 import { getNodes } from '@/api/node'
 import { getSpiderStatusType as getStatusType, getSpiderStatusText as getStatusText, getSpiderTypeColor, formatDateTime as formatDate, formatRelativeTime, formatDuration as formatTime } from '@/utils/common'
 import SpiderFormDialog from '@/components/SpiderFormDialog.vue'
+import { useUserStore } from '@/stores/user'
+
+const userStore = useUserStore()
 
 const router = useRouter()
 const route = useRoute()
@@ -388,7 +391,9 @@ onMounted(() => {
 
 const loadProjects = async () => {
   try {
-    const response = await getProjects({ skip: 0, limit: 1000 })
+    const projectParams = { skip: 0, limit: 1000 }
+    if (userStore.currentTeamId) projectParams.team_id = userStore.currentTeamId
+    const response = await getProjects(projectParams)
     // API 返回格式: {items: [...], total: N}
     projects.value = response.items || []
   } catch (error) {
@@ -406,6 +411,7 @@ const loadSpiders = async () => {
       skip,
       limit: pageSize.value
     }
+    if (userStore.currentTeamId) params.team_id = userStore.currentTeamId   // 按当前团队过滤
     const response = await getSpiders(params)
     spiders.value = response.items || []
     total.value = response.total || 0

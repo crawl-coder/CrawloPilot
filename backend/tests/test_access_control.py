@@ -1,4 +1,6 @@
-"""S2 资源归属校验：alice（团队 A）访问 bob（团队 B）的资源一律 404，管理员不受限。"""
+"""资源归属校验：alice（团队 A 的 maintainer）访问 bob（团队 B）的资源一律 404，平台管理员不受限。
+
+角色矩阵（viewer / developer / maintainer）见 test_permissions.py。"""
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
@@ -207,8 +209,8 @@ def test_stop_with_task_of_other_spider_is_404(client, user2_token, team_b_world
     assert resp.status_code == 404
 
 
-def test_user_without_team_falls_back_to_default_team(client, login, db_session, seed, make_project):
-    """过渡规则：没有团队的用户视为最早创建的团队（团队 A）成员"""
+def test_user_without_team_sees_nothing(client, login, db_session, seed, make_project):
+    """V3 P1 删除了 P0 的过渡规则：不属于任何团队的用户不再被视为默认团队成员"""
     from app.models import TeamMember
     db_session.query(TeamMember).filter(TeamMember.user_id == seed["bob"]).delete()
     db_session.commit()
@@ -217,7 +219,9 @@ def test_user_without_team_falls_back_to_default_team(client, login, db_session,
 
     token = login("bob", "bob-pass-123").json()["access_token"]
     body = client.get(f"{API}/projects", headers=auth(token)).json()
-    assert [p["name"] for p in body["items"]] == ["a-project"]
+    assert body["items"] == [] and body["total"] == 0
+    resp = client.post(f"{API}/projects", json={"name": "x", "team_id": seed["team_a"]}, headers=auth(token))
+    assert resp.status_code == 404
 
 
 # ---------------------------- WebSocket ----------------------------
@@ -241,7 +245,7 @@ def test_websocket_rejects_missing_or_bad_token(client, team_b_world):
 
 def test_websocket_rejects_inactive_user(client, user2_token, team_b_world, db_session, seed):
     from app.models import User
-    db_session.query(User).filter(User.id == seed["bob"]).update({"is_active": False})
+    db_session.query(User).filter(User.id == seed["bob"]).update({"status": "disabled", "is_active": False})
     db_session.commit()
     assert _ws_rejected(client, team_b_world["task_id"], user2_token) == 4401
 
@@ -259,6 +263,12 @@ def test_websocket_owner_receives_status(client, user2_token, team_b_world):
 
 # ---------------------------- 审计 ----------------------------
 
-def test_audit_logs_require_admin(client, user_token, admin_token):
-    assert client.get(f"{API}/audit/logs", headers=auth(user_token)).status_code == 403
+def test_audit_logs_require_audit_read(client, user_token, admin_token, make_member, seed):
+    """audit:read 从 maintainer 起；viewer / developer 403"""
+    from app.core.permissions import TeamRole
+    _, viewer = make_member(seed["team_a"], TeamRole.VIEWER)
+    _, dev = make_member(seed["team_a"], TeamRole.DEVELOPER)
+    assert client.get(f"{API}/audit/logs", headers=auth(viewer)).status_code == 403
+    assert client.get(f"{API}/audit/logs", headers=auth(dev)).status_code == 403
+    assert client.get(f"{API}/audit/logs", headers=auth(user_token)).status_code == 200
     assert client.get(f"{API}/audit/logs", headers=auth(admin_token)).status_code == 200

@@ -12,8 +12,10 @@ from typing import List, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.orm import Session
 
+from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
+from app.core.permissions import Perm
 from app.models import TaskInstance, TaskStatus, Spider, User, DeployMode
 from app.schemas.task import TaskCreate, TaskResponse, TaskStatusResponse, TaskLogResponse
 from app.core.access import get_spider_for_user, get_task_for_user, get_schedule_for_user, scope_tasks
@@ -54,11 +56,13 @@ MAX_LOG_TAIL = 10000
 
 
 @router.post("/tasks", response_model=TaskResponse)
+@audit_action("task.run", "task")
 async def create_and_execute_task(
     task_data: TaskCreate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
     """
     创建并执行任务（委托统一任务服务，按节点自动分发 local/ssh/docker/agent）
@@ -73,7 +77,7 @@ async def create_and_execute_task(
     """
     from app.services.task_service import create_and_run_task, DistributedNotAvailable
 
-    get_spider_for_user(db, current_user, task_data.spider_id)
+    get_spider_for_user(db, current_user, task_data.spider_id, Perm.TASK_RUN)
     try:
         result = create_and_run_task(
             db,
@@ -95,10 +99,9 @@ async def create_and_execute_task(
 
     task = db.query(TaskInstance).filter(TaskInstance.id == result["task_id"]).first()
     spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
-    from app.services.audit_service import record_audit
-    record_audit("POST", "/execution/tasks", user_id=current_user.id, username=current_user.username,
-                 resource_type="task", resource_id=str(task.id), resource_name=spider.name if spider else "",
-                 detail=f"spider_id={task.spider_id}, deploy={task.deploy_mode}, dist={task.distribution_mode}")
+    audit.log(resource_type="task", resource_id=task.id, resource_name=spider.name if spider else "",
+              detail=f"spider_id={task.spider_id}, deploy={task.deploy_mode}, dist={task.distribution_mode}")
+    db.commit()
     return TaskResponse(
         id=task.id,
         spider_id=task.spider_id,
@@ -113,6 +116,7 @@ async def create_and_execute_task(
 
 
 @router.post("/tasks/distributed")
+@audit_action("task.run_distributed", "task")
 async def create_distributed_tasks(
     spider_id: Optional[int] = None,
     node_ids: Optional[List[int]] = Body(None, embed=True),
@@ -124,18 +128,19 @@ async def create_distributed_tasks(
     """模式 C（多节点共享队列）：V3 重做，当前返回 501"""
     from app.services.task_service import DISTRIBUTED_UNAVAILABLE_MESSAGE
     if spider_id is not None:
-        get_spider_for_user(db, current_user, spider_id)
+        get_spider_for_user(db, current_user, spider_id, Perm.TASK_RUN)
     raise HTTPException(status_code=501, detail=DISTRIBUTED_UNAVAILABLE_MESSAGE)
 
 
 @router.post("/tasks/{task_id}/pause")
+@audit_action("task.pause", "task")
 async def pause_task(
     task_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """暂停任务"""
-    get_task_for_user(db, current_user, task_id)
+    """暂停任务（task:run）"""
+    get_task_for_user(db, current_user, task_id, Perm.TASK_RUN)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -160,13 +165,14 @@ async def pause_task(
 
 
 @router.post("/tasks/{task_id}/resume")
+@audit_action("task.resume", "task")
 async def resume_task(
     task_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """恢复任务"""
-    get_task_for_user(db, current_user, task_id)
+    """恢复任务（task:run）"""
+    get_task_for_user(db, current_user, task_id, Perm.TASK_RUN)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -191,6 +197,7 @@ async def resume_task(
 
 
 @router.post("/tasks/{task_id}/stop")
+@audit_action("task.stop", "task")
 async def stop_task(
     task_id: str,
     db: Session = Depends(get_db),
@@ -201,7 +208,7 @@ async def stop_task(
     找得到执行器句柄才停止；Agent 任务写停止标记（排队中的直接取消）；
     找不到句柄时返回 409，任务状态保持不变（不再无条件写 CANCELLED）。
     """
-    get_task_for_user(db, current_user, task_id)
+    get_task_for_user(db, current_user, task_id, Perm.TASK_RUN)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -213,9 +220,6 @@ async def stop_task(
         logger.warning(f"Stop task {task_id} 失败: {e}")
         raise HTTPException(status_code=e.status_code, detail=str(e))
 
-    from app.services.audit_service import record_audit
-    record_audit("POST", f"/execution/tasks/{task_id}/stop", user_id=current_user.id, username=current_user.username,
-                 resource_type="task", resource_id=str(task_id))
     return result
 
 
@@ -571,6 +575,7 @@ async def get_task_detail(
 
 
 @router.post("/tasks/{task_id}/retry")
+@audit_action("task.retry", "task")
 async def retry_task(
     task_id: str,
     background_tasks: BackgroundTasks,
@@ -584,7 +589,7 @@ async def retry_task(
     V3 P1：trigger=retry、retry_of_run_id=原任务、attempt+1；沿用原任务的代码版本（revision_id）、
     节点、参数、schedule_id / scheduled_for。`use_latest_code=true` 时改用当前代码目录重新打包的版本。
     """
-    get_task_for_user(db, current_user, task_id)
+    get_task_for_user(db, current_user, task_id, Perm.TASK_RUN)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -601,13 +606,15 @@ async def retry_task(
 
 
 @router.delete("/tasks/{task_id}")
+@audit_action("task.delete", "task")
 async def delete_task(
     task_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
 ):
-    """删除任务记录"""
-    get_task_for_user(db, current_user, task_id)
+    """删除任务记录（task:delete）"""
+    get_task_for_user(db, current_user, task_id, Perm.TASK_DELETE)
     task = db.query(TaskInstance).filter(TaskInstance.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -622,6 +629,8 @@ async def delete_task(
             logger.warning(f"停止任务失败: {e}")
     
     # 删除数据库记录
+    audit.log(resource_type="task", resource_id=task.id, resource_name=task.spider_name,
+              detail=f"status={getattr(task.status, 'value', task.status)}")
     db.delete(task)
     db.commit()
     

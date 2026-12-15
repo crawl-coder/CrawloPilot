@@ -1,15 +1,26 @@
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
-from datetime import timedelta
-from app.core.database import get_db
-from app.core.time_utils import cn_now
-from app.core.security import verify_password, get_password_hash, create_access_token, password_policy_error
+
+from app.core.audit import AuditContext, audit_action, diff_changes, get_audit, no_audit
+from app.core.auth import client_ip, generate_api_token, issue_access_token, revoke_user_sessions
 from app.core.config import settings
-from app.core.dependencies import get_current_user, get_current_user_optional
-from app.models import User, LoginLog
-from app.schemas.user import UserCreate, UserInDB, Token, GitCredentialPayload, GitCredentialInfo
+from app.core.database import get_db
+from app.core.dependencies import ApiError, get_current_user_optional, get_principal
+from app.core.permissions import Perm, Principal, normalize_scopes
+from app.core.security import get_password_hash, verify_password
+from app.core.time_utils import cn_now
+from app.models import ApiToken, LoginLog, Team, User, UserStatus
+from app.schemas.user import (
+    ApiTokenCreate, ApiTokenCreated, ApiTokenOut, ChangePasswordRequest, GitCredentialInfo,
+    GitCredentialPayload, ProfileUpdate, RegisterRequest, Token, UserOut,
+)
+from app.services.account_service import (
+    check_password_policy, me_payload, permission_catalog, set_password,
+)
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
@@ -17,15 +28,12 @@ logger = logging.getLogger(__name__)
 
 
 def _get_client_ip(request: Request) -> str:
-    """从请求中提取客户端IP"""
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """来源 IP（遵守 TRUSTED_PROXIES，见 core.auth.client_ip）"""
+    return client_ip(request)
 
 
 def _record_login(db: Session, user_id, username: str, ip: str, user_agent: str,
-                  success: bool, detail: str = None):
+                  success: bool, detail: str = None, failure_code: str = None, method: str = "password"):
     """写入一条登录日志（成功/失败均记录）"""
     try:
         db.add(LoginLog(
@@ -35,6 +43,8 @@ def _record_login(db: Session, user_id, username: str, ip: str, user_agent: str,
             user_agent=(user_agent or "")[:256],
             success=success,
             detail=detail,
+            failure_code=failure_code,
+            method=method,
             login_at=cn_now(),
         ))
         db.commit()
@@ -55,7 +65,14 @@ def auth_config():
     return {"allow_register": bool(settings.ALLOW_OPEN_REGISTER)}
 
 
+@router.get("/permissions")
+def permissions_catalog(principal: Principal = Depends(get_principal)):
+    """权限码与团队角色预设（前端展示用）"""
+    return permission_catalog()
+
+
 @router.post("/login", response_model=Token)
+@no_audit("登录另有 login_log（含失败原因、来源 IP）")
 def login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
@@ -63,14 +80,32 @@ def login(
 ):
     ip = _get_client_ip(request)
     user_agent = request.headers.get("User-Agent", "")
+    now = cn_now()
 
     user = db.query(User).filter(User.username == form_data.username).first()
-    if not user or not verify_password(form_data.password, user.password_hash):
+
+    # 锁定期内直接拒绝，不校验密码（防止锁定期间继续爆破）
+    if user is not None and user.locked_until is not None and user.locked_until > now:
+        _record_login(db, user.id, user.username, ip, user_agent, success=False,
+                      detail="账号已锁定", failure_code="locked")
+        minutes = max(1, int((user.locked_until - now).total_seconds() // 60) + 1)
+        raise ApiError(423, "account_locked", f"登录失败次数过多，账号已锁定，请 {minutes} 分钟后再试")
+
+    if not user or not user.password_hash or not verify_password(form_data.password, user.password_hash):
+        failure_code = "bad_credentials" if user else "unknown_user"
+        detail = "用户名或密码错误"
+        if user is not None:
+            user.failed_login_count = (user.failed_login_count or 0) + 1
+            if user.failed_login_count >= settings.LOGIN_MAX_FAILURES:
+                user.locked_until = now + timedelta(minutes=settings.LOGIN_LOCK_MINUTES)
+                user.failed_login_count = 0
+                failure_code = "locked"
+                detail = f"连续失败 {settings.LOGIN_MAX_FAILURES} 次，锁定 {settings.LOGIN_LOCK_MINUTES} 分钟"
+            db.commit()
         _record_login(
             db, user.id if user else None,
             user.username if user else _mask_unknown_username(form_data.username),
-            ip, user_agent,
-            success=False, detail="用户名或密码错误",
+            ip, user_agent, success=False, detail=detail, failure_code=failure_code,
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -78,21 +113,40 @@ def login(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if not user.is_active:
-        _record_login(db, user.id, user.username, ip, user_agent, success=False, detail="账号已停用")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="账号已停用"
-        )
+    if user.status == UserStatus.PENDING:
+        _record_login(db, user.id, user.username, ip, user_agent, success=False,
+                      detail="账号待审批", failure_code="pending")
+        raise ApiError(status.HTTP_403_FORBIDDEN, "account_pending", "账号正在等待管理员审批")
+    if user.status != UserStatus.ACTIVE:
+        _record_login(db, user.id, user.username, ip, user_agent, success=False,
+                      detail="账号已停用", failure_code="disabled")
+        raise ApiError(status.HTTP_403_FORBIDDEN, "account_disabled", "账号已停用")
 
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(
-        data={"sub": str(user.id)}, expires_delta=access_token_expires
-    )
+    user.failed_login_count = 0
+    user.locked_until = None
+    user.last_login_at = now
+    db.commit()
+    access_token = issue_access_token(user)
 
     logger.info(f"User {user.username} logged in from IP {ip}")
     _record_login(db, user.id, user.username, ip, user_agent, success=True)
-    return {"access_token": access_token, "token_type": "bearer"}
+    return {"access_token": access_token, "token_type": "bearer",
+            "must_change_password": bool(user.must_change_password)}
+
+
+@router.post("/logout")
+@audit_action("auth.logout", "user")
+def logout(
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
+):
+    """登出：令本账号已签发的全部登录 token 失效（所有设备）。API Token 不受影响。"""
+    user = principal.user
+    revoke_user_sessions(user)
+    audit.log(resource=user)
+    db.commit()
+    return {"message": "已登出"}
 
 
 @router.get("/login-logs")
@@ -102,15 +156,14 @@ def list_login_logs(
     username: str = None,
     success: bool = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(get_principal),
 ):
-    """登录日志：admin 看全部，普通用户只看自己"""
+    """登录日志：有 platform:users 的管理员看全部，其他人只看自己"""
     from app.core.pagination import clamp_pagination
     skip, limit = clamp_pagination(skip, limit, default_limit=20)
     query = db.query(LoginLog)
-    is_admin = any(r.name == "admin" for r in current_user.roles)
-    if not is_admin:
-        query = query.filter(LoginLog.user_id == current_user.id)
+    if not principal.has(Perm.PLATFORM_USERS):
+        query = query.filter(LoginLog.user_id == principal.user.id)
     if username:
         query = query.filter(LoginLog.username.like(f"%{username}%"))
     if success is not None:
@@ -128,6 +181,8 @@ def list_login_logs(
                 "user_agent": log.user_agent,
                 "success": log.success,
                 "detail": log.detail,
+                "failure_code": log.failure_code,
+                "method": log.method,
                 "login_at": log.login_at.isoformat() if log.login_at else None,
             }
             for log in items
@@ -137,83 +192,200 @@ def list_login_logs(
     }
 
 
-@router.post("/register", response_model=UserInDB)
+@router.post("/register", response_model=UserOut)
+@audit_action("auth.register", "user")
 def register(
-    user_data: UserCreate,
+    user_data: RegisterRequest,
     db: Session = Depends(get_db),
-    current_user: User | None = Depends(get_current_user_optional),
+    current_user: Principal | None = Depends(get_current_user_optional),
+    audit: AuditContext = Depends(get_audit),
 ):
-    # 开放注册关闭时，仅 admin 可通过此接口创建账号
-    if not settings.ALLOW_OPEN_REGISTER:
-        if not current_user or not any(r.name == "admin" for r in current_user.roles):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="平台未开放注册，请联系管理员创建账号"
-            )
+    """注册。
 
-    err = password_policy_error(user_data.password)
-    if err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=err)
-
-    # 用户名唯一性（必填项）
-    existing_user = db.query(User).filter(User.username == user_data.username).first()
-    if existing_user:
+    - 平台管理员调用：直接创建启用的账号（不属于任何团队，可在用户管理里分配）。
+    - 开放注册（ALLOW_OPEN_REGISTER=true）时匿名调用：账号为"待审批"，不属于任何团队，
+      管理员 POST /users/{id}/approve 后才能登录。
+    - 未开放注册时匿名调用：403。"""
+    by_admin = bool(current_user) and current_user.has(Perm.PLATFORM_USERS)
+    if not by_admin and not settings.ALLOW_OPEN_REGISTER:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Username already registered"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="平台未开放注册，请联系管理员创建账号"
         )
 
+    check_password_policy(user_data.password)
+
+    if db.query(User).filter(User.username == user_data.username).first():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Username already registered")
     # 邮箱唯一性（可选项，仅在提供时检查；空值跳过避免 IS NULL 误判）
-    if user_data.email:
-        existing_email = db.query(User).filter(User.email == user_data.email).first()
-        if existing_email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email already registered"
-            )
-    
-    # Create new user
+    if user_data.email and db.query(User).filter(User.email == user_data.email).first():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email already registered")
+
     new_user = User(
         username=user_data.username,
         email=user_data.email,
         full_name=user_data.full_name,
-        password_hash=get_password_hash(user_data.password)
+        password_hash=get_password_hash(user_data.password),
+        password_changed_at=cn_now(),
+        status=UserStatus.ACTIVE if by_admin else UserStatus.PENDING,
     )
-    
     db.add(new_user)
+    db.flush()
+    audit.log(resource=new_user, actor=current_user if by_admin else new_user,
+              changes={"status": {"from": None, "to": new_user.status.value}})
     db.commit()
     db.refresh(new_user)
-    
-    return new_user
+    return UserOut.from_user(new_user, teams=[])
 
 
-@router.get("/me", response_model=UserInDB)
+# ==================== 本人 ====================
+
+@router.get("/me")
 def get_current_user_info(
-    current_user: User = Depends(get_current_user)
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_principal),
 ):
-    return current_user
+    """当前用户：{..., is_superuser, must_change_password, teams:[{id,name,role,permissions}]}"""
+    return me_payload(db, principal)
+
+
+@router.patch("/me")
+@audit_action("user.profile.update", "user")
+def update_my_profile(
+    body: ProfileUpdate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
+):
+    """修改本人资料（姓名、邮箱）"""
+    user = principal.user
+    data = body.model_dump(exclude_unset=True)
+    if data.get("email") and data["email"] != user.email:
+        if db.query(User).filter(User.email == data["email"], User.id != user.id).first():
+            raise HTTPException(status_code=400, detail="邮箱已被使用")
+    changes = diff_changes(user, data)
+    for key, value in data.items():
+        setattr(user, key, value)
+    audit.log(resource=user, changes=changes)
+    db.commit()
+    return me_payload(db, principal)
+
+
+@router.put("/me/password")
+@audit_action("auth.password.change", "user")
+def change_my_password(
+    body: ChangePasswordRequest,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
+):
+    """修改本人密码（需要旧密码）。成功后旧的登录 token 全部失效，响应里返回新的 access_token。"""
+    if principal.token is not None:
+        raise HTTPException(status_code=403, detail="API Token 不能修改密码，请登录后操作")
+    user = principal.user
+    if not user.password_hash or not verify_password(body.old_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="旧密码不正确")
+    if body.old_password == body.new_password:
+        raise HTTPException(status_code=400, detail="新密码不能与旧密码相同")
+    set_password(user, body.new_password, must_change=False)
+    audit.log(resource=user, changes={"password": {"from": "***", "to": "***"}})
+    db.commit()
+    return {"message": "密码已修改", "access_token": issue_access_token(user), "token_type": "bearer"}
+
+
+# ==================== 个人 API Token ====================
+
+def _token_query(db: Session, user_id: int):
+    return db.query(ApiToken).filter(ApiToken.user_id == user_id)
+
+
+@router.get("/me/tokens", response_model=list[ApiTokenOut])
+def list_my_tokens(
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_principal),
+):
+    rows = _token_query(db, principal.user.id).order_by(ApiToken.created_at.desc(), ApiToken.id.desc()).all()
+    return [ApiTokenOut.from_row(r) for r in rows]
+
+
+@router.post("/me/tokens", response_model=ApiTokenCreated, status_code=201)
+@audit_action("token.create", "api_token")
+def create_my_token(
+    body: ApiTokenCreate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
+):
+    """创建 API Token。明文（cpt_<prefix>_<secret>）只在这次响应里返回。
+
+    - scopes 为空：与本人权限相同；否则有效权限 = 本人权限 ∩ scopes（如只给 Prometheus 用：["metrics:read"]）。
+    - team_id：限定只在该团队内有效（本人必须是该团队成员）。"""
+    if principal.token is not None:
+        raise HTTPException(status_code=403, detail="不能用 API Token 创建新的 API Token")
+    try:
+        scopes = normalize_scopes(body.scopes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if body.team_id is not None:
+        team = db.query(Team).filter(Team.id == body.team_id, Team.archived_at.is_(None)).first()
+        if team is None or (body.team_id not in principal.memberships and not principal.is_superuser):
+            raise HTTPException(status_code=404, detail="团队不存在")
+    token, prefix, token_hash = generate_api_token()
+    row = ApiToken(
+        user_id=principal.user.id, team_id=body.team_id, name=body.name, prefix=prefix,
+        token_hash=token_hash, scopes=scopes,
+        expires_at=cn_now() + timedelta(days=body.expires_in_days) if body.expires_in_days else None,
+        created_at=cn_now(),
+    )
+    db.add(row)
+    db.flush()
+    audit.log(resource=row, team_id=body.team_id,
+              changes={"scopes": {"from": None, "to": scopes}, "team_id": {"from": None, "to": body.team_id}})
+    db.commit()
+    db.refresh(row)
+    return ApiTokenCreated(**ApiTokenOut.from_row(row).model_dump(), token=token)
+
+
+@router.delete("/me/tokens/{token_id}")
+@audit_action("token.revoke", "api_token")
+def revoke_my_token(
+    token_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
+):
+    row = _token_query(db, principal.user.id).filter(ApiToken.id == token_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Token 不存在")
+    if row.revoked_at is None:
+        row.revoked_at = cn_now()
+        audit.log(resource=row, team_id=row.team_id)
+        db.commit()
+    return {"message": "已吊销", "id": token_id}
 
 
 # ==================== 个人 Git 凭据 ====================
 
 @router.get("/me/git-credentials", response_model=GitCredentialInfo)
 def get_my_git_credentials(
-    current_user: User = Depends(get_current_user)
+    current_user: Principal = Depends(get_principal)
 ):
     """获取当前用户的个人 Git 凭据（脱敏，不回传秘密本体）"""
     from app.services.credential_service import mask_user_credentials
 
-    masked = mask_user_credentials(current_user)
+    masked = mask_user_credentials(current_user.user)
     if masked is None:
         return GitCredentialInfo(configured=False)
     return GitCredentialInfo(configured=True, **masked)
 
 
 @router.put("/me/git-credentials", response_model=GitCredentialInfo)
+@audit_action("user.git_credential.update", "user")
 def save_my_git_credentials(
     payload: GitCredentialPayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
 ):
     """
     保存/更新当前用户的个人 Git 凭据（加密落库）
@@ -223,10 +395,11 @@ def save_my_git_credentials(
         pack_user_credentials, unpack_user_credentials, mask_user_credentials,
     )
 
+    user = current_user.user
     if payload.auth_type not in ("password", "ssh"):
         raise HTTPException(status_code=400, detail="认证方式仅支持 password 或 ssh")
 
-    existing = unpack_user_credentials(current_user) or {}
+    existing = unpack_user_credentials(user) or {}
 
     new_password = payload.password if payload.password else existing.get("password")
     new_ssh_key = payload.ssh_key if payload.ssh_key else existing.get("ssh_key")
@@ -235,7 +408,7 @@ def save_my_git_credentials(
     if payload.auth_type == "ssh" and not new_ssh_key:
         raise HTTPException(status_code=400, detail="SSH 私钥不能为空")
 
-    current_user.git_credentials = pack_user_credentials({
+    user.git_credentials = pack_user_credentials({
         "auth_type": payload.auth_type,
         "username": payload.username if payload.username is not None else existing.get("username"),
         "password": new_password,
@@ -243,18 +416,22 @@ def save_my_git_credentials(
         "passphrase": payload.passphrase if payload.passphrase else existing.get("passphrase"),
         "default_branch": payload.default_branch if payload.default_branch is not None else existing.get("default_branch"),
     })
+    audit.log(resource=user, changes={"auth_type": payload.auth_type, "git_password": "***"})
     db.commit()
 
-    masked = mask_user_credentials(current_user)
+    masked = mask_user_credentials(user)
     return GitCredentialInfo(configured=True, **masked)
 
 
 @router.delete("/me/git-credentials")
+@audit_action("user.git_credential.delete", "user")
 def delete_my_git_credentials(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
 ):
     """清除当前用户的个人 Git 凭据"""
-    current_user.git_credentials = None
+    current_user.user.git_credentials = None
+    audit.log(resource=current_user.user)
     db.commit()
     return {"message": "已清除个人 Git 凭据"}

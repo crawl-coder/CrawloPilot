@@ -77,10 +77,13 @@ async def task_websocket(websocket: WebSocket, task_id: str):
     3. 周期性推送状态更新
     4. 可发送控制命令 (暂停/恢复/停止)
     """
-    # WebSocket 鉴权（连接时完整校验）：token 有效 + 用户存在且启用 + 任务归属
-    if not _authorize_task_socket(websocket.query_params.get("token"), task_id):
+    # WebSocket 鉴权（连接时完整校验，与 REST 同一个 authenticate_token）：
+    # token 有效（JWT 或 API Token）+ 用户启用 + 任务所属团队的 task:read；控制命令另需 task:run
+    access = _authorize_task_socket(websocket.query_params.get("token"), task_id)
+    if not access:
         await websocket.close(code=4401, reason="未授权")
         return
+    can_control = access["can_control"]
 
     await manager.connect(task_id, websocket)
     broadcaster = get_log_broadcaster()
@@ -152,6 +155,10 @@ async def task_websocket(websocket: WebSocket, task_id: str):
             mtype = message.get("type")
             if mtype not in ("pause", "resume", "stop"):
                 continue
+            if not can_control:
+                await send({"type": "error", "message": "没有权限（需要 task:run）"})
+                continue
+            _audit_socket_command(access, task_id, mtype)
 
             new_status = {"pause": "paused", "resume": "running", "stop": "cancelled"}[mtype]
 
@@ -230,29 +237,48 @@ async def task_websocket(websocket: WebSocket, task_id: str):
         manager.disconnect(task_id, websocket)
 
 
-def _authorize_task_socket(token, task_id: str) -> bool:
-    """校验 WebSocket 连接：token 有效、用户存在且启用、任务存在且当前用户有权访问。
+def _authorize_task_socket(token, task_id: str):
+    """校验 WebSocket 连接：token 有效、用户启用、不需要先改密、任务存在且有 task:read。
 
+    通过时返回 {"user_id", "username", "token_id", "actor_type", "team_id", "can_control"}，否则 None。
     任务不存在与无权访问不做区分（都按未授权关闭），不泄露任务是否存在。"""
-    from app.core.security import decode_access_token
-    from app.core.access import can_access_task
-    from app.models import User
+    from app.core.access import can_access_task, task_team_id
+    from app.core.auth import AuthError, authenticate_token
+    from app.core.permissions import Perm
 
-    payload = decode_access_token(token) if token else None
-    if not payload:
-        return False
-    try:
-        user_id = int(payload.get("sub"))
-    except (TypeError, ValueError):
-        return False
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.id == user_id).first()
-        if user is None or not user.is_active:
-            return False
-        return can_access_task(db, user, _get_task(db, task_id))
+        try:
+            principal = authenticate_token(db, token)
+        except AuthError:
+            return None
+        if principal.user.must_change_password:
+            return None
+        task = _get_task(db, task_id)
+        if not can_access_task(db, principal, task, Perm.TASK_READ):
+            return None
+        return {
+            "user_id": principal.user.id,
+            "username": principal.user.username,
+            "token_id": principal.token_id,
+            "actor_type": principal.actor_type,
+            "team_id": task_team_id(db, task),
+            "can_control": can_access_task(db, principal, task, Perm.TASK_RUN),
+        }
     finally:
         db.close()
+
+
+def _audit_socket_command(access: dict, task_id: str, command: str) -> None:
+    """WebSocket 控制命令（暂停 / 恢复 / 停止）记审计"""
+    from app.core.audit import write_separately
+    from app.models import AuditLog
+    write_separately(AuditLog(
+        actor_type=access.get("actor_type") or "user", user_id=access.get("user_id"),
+        username=access.get("username"), token_id=access.get("token_id"), team_id=access.get("team_id"),
+        action=f"task.{command}", result="success", resource_type="task", resource_id=str(task_id),
+        method="WS", path=f"/ws/tasks/{task_id}", detail="WebSocket 控制命令",
+    ))
 
 
 def _get_task(db, task_id: str):

@@ -101,8 +101,8 @@ def main():
     print("\n[2] Layout 用户信息")
     status, d = http("GET", "/auth/me", token=token)
     check("GET /auth/me", status == 200 and get_val(d, "username") == "admin", f"({status}) user={get_val(d,'username')}")
-    roles = get_val(d, "roles", default=[])
-    check("admin 含 admin 角色", any(r.get("name") == "admin" for r in roles), f"(isAdmin=期望true)")
+    is_superuser = get_val(d, "is_superuser", default=False)
+    check("admin 是平台管理员", bool(is_superuser), f"(is_superuser=期望true)")
 
     # ================= Dashboard =================
     print("\n[3] Dashboard 仪表盘")
@@ -272,8 +272,8 @@ def main():
     print("\n[13] Users 用户管理 (admin)")
     status, d = http("GET", "/users?skip=0&limit=50", token=token)
     check("GET /users 列表(admin)", status == 200, f"({status})")
-    status, d = http("GET", "/users/roles", token=token)
-    check("GET /users/roles", status == 200, f"({status})")
+    status, d = http("GET", "/teams/roles", token=token)
+    check("GET /teams/roles", status == 200, f"({status})")
 
     # ================= 清理 =================
     print("\n[14] 清理联调数据")

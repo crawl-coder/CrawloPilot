@@ -5,15 +5,16 @@
       <div class="hero-info">
         <div class="hero-name-row">
           <span class="hero-name">{{ user?.username || '未知用户' }}</span>
+          <el-tag v-if="user?.is_superuser" type="primary" effect="light" size="small" round>平台管理员</el-tag>
           <el-tag
-            v-for="role in user?.roles || []"
-            :key="role.id"
-            :type="role.name === 'admin' ? 'primary' : 'info'"
+            v-for="team in (user?.teams || []).filter(t => t.role)"
+            :key="team.id"
+            type="info"
             effect="light"
             size="small"
             round
           >
-            {{ role.name }}
+            {{ team.name }} · {{ team.role }}
           </el-tag>
         </div>
         <div class="hero-meta">
@@ -28,6 +29,10 @@
           <span class="meta-item">
             <el-icon><Calendar /></el-icon>
             注册于 {{ formatDateTime(user?.created_at) }}
+          </span>
+          <span class="meta-item" v-if="user?.last_login_at">
+            <el-icon><Calendar /></el-icon>
+            最近登录 {{ formatDateTime(user?.last_login_at) }}
           </span>
         </div>
       </div>

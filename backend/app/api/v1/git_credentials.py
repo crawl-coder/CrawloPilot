@@ -9,13 +9,14 @@ from sqlalchemy.orm import Session
 from typing import List
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import require
+from app.core.audit import audit_action
+from app.core.permissions import Perm
 from app.core.crypto import encrypt_text
 from app.models import User, GitCredential, Spider
 from app.schemas.git_credential import (
     GitCredentialCreate, GitCredentialUpdate, GitCredentialOut,
 )
-from app.services.credential_service import require_admin
 
 router = APIRouter(prefix="/git-credentials", tags=["共享Git凭据"])
 
@@ -50,7 +51,7 @@ def _validate_payload(auth_type: str, password: str, ssh_key: str):
 async def list_git_credentials(
     include_inactive: bool = False,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.CREDENTIAL_READ)),
 ):
     """共享凭据列表（脱敏）；默认仅返回启用中的"""
     query = db.query(GitCredential)
@@ -60,10 +61,11 @@ async def list_git_credentials(
 
 
 @router.post("", response_model=GitCredentialOut, status_code=status.HTTP_201_CREATED)
+@audit_action("credential.create", "git_credential")
 async def create_git_credential(
     payload: GitCredentialCreate,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_admin),
+    admin: User = Depends(require(Perm.PLATFORM_CREDENTIALS)),
 ):
     """创建共享凭据（仅 admin）"""
     if db.query(GitCredential).filter(GitCredential.name == payload.name).first():
@@ -90,11 +92,12 @@ async def create_git_credential(
 
 
 @router.put("/{cred_id}", response_model=GitCredentialOut)
+@audit_action("credential.update", "git_credential")
 async def update_git_credential(
     cred_id: int,
     payload: GitCredentialUpdate,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_admin),
+    admin: User = Depends(require(Perm.PLATFORM_CREDENTIALS)),
 ):
     """更新共享凭据（仅 admin）；秘密字段留空表示保留原值"""
     cred = db.query(GitCredential).filter(GitCredential.id == cred_id).first()
@@ -131,10 +134,11 @@ async def update_git_credential(
 
 
 @router.delete("/{cred_id}")
+@audit_action("credential.delete", "git_credential")
 async def delete_git_credential(
     cred_id: int,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_admin),
+    admin: User = Depends(require(Perm.PLATFORM_CREDENTIALS)),
 ):
     """删除共享凭据（仅 admin）；被爬虫引用时拒绝删除"""
     cred = db.query(GitCredential).filter(GitCredential.id == cred_id).first()

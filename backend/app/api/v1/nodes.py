@@ -8,7 +8,9 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_admin
+from app.core.dependencies import require
+from app.core.audit import audit_action
+from app.core.permissions import Perm
 from app.models import User, Node, NodeStatus
 from app.services.node_service import NodeService
 import logging
@@ -111,10 +113,11 @@ class NodeTestResult(BaseModel):
 # ==================== API Endpoints ====================
 
 @router.post("", response_model=NodeCreatedResponse)
+@audit_action("node.create", "node")
 async def create_node(
     node_data: NodeCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """
     创建节点
@@ -153,11 +156,12 @@ async def create_node(
 
 
 @router.put("/{node_id}", response_model=NodeResponse)
+@audit_action("node.update", "node")
 async def update_node(
     node_id: int,
     node_data: NodeUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """
     更新节点信息
@@ -200,7 +204,7 @@ async def list_nodes(
     limit: int = 100,
     offset: int = 0,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require(Perm.NODE_READ))
 ):
     """获取节点列表"""
     try:
@@ -226,7 +230,7 @@ async def list_nodes(
 async def get_node(
     node_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require(Perm.NODE_READ))
 ):
     """获取节点详情"""
     try:
@@ -246,10 +250,11 @@ async def get_node(
 
 
 @router.post("/{node_id}/agent-token/rotate", response_model=AgentTokenResponse)
+@audit_action("node.agent_token.rotate", "node")
 async def rotate_agent_token(
     node_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """轮换 Agent 注册令牌（仅管理员）：新令牌只在本次响应中返回一次，旧令牌立即失效。
     用于令牌遗失后重新生成安装命令。"""
@@ -259,18 +264,15 @@ async def rotate_agent_token(
         raise HTTPException(status_code=404, detail="Agent 节点不存在")
     node.agent_token = secrets.token_hex(32)
     db.commit()
-    from app.services.audit_service import record_audit
-    record_audit("POST", f"/nodes/{node_id}/agent-token/rotate", user_id=current_user.id,
-                 username=current_user.username, resource_type="node",
-                 resource_id=str(node_id), resource_name=node.name)
     return AgentTokenResponse(node_id=node.id, agent_token=node.agent_token)
 
 
 @router.post("/{node_id}/test", response_model=NodeTestResult)
+@audit_action("node.test", "node")
 async def test_node_connection(
     node_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """
     测试节点连接
@@ -288,9 +290,10 @@ async def test_node_connection(
 
 
 @router.post("/health-check")
+@audit_action("node.health_check", "node")
 async def check_all_nodes_health(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """检查所有节点健康状态"""
     try:
@@ -302,10 +305,11 @@ async def check_all_nodes_health(
 
 
 @router.post("/{node_id}/drain")
+@audit_action("node.drain", "node")
 async def drain_node(
     node_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """
     排空节点（停止所有容器，准备维护）
@@ -327,10 +331,11 @@ async def drain_node(
 
 
 @router.post("/{node_id}/activate")
+@audit_action("node.activate", "node")
 async def activate_node(
     node_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """
     激活节点
@@ -353,10 +358,11 @@ async def activate_node(
 
 
 @router.delete("/{node_id}")
+@audit_action("node.delete", "node")
 async def delete_node(
     node_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin)
+    current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """
     删除节点（需要先排空）
@@ -381,7 +387,7 @@ async def delete_node(
 async def get_node_containers(
     node_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require(Perm.NODE_READ))
 ):
     """获取节点上的所有容器"""
     try:

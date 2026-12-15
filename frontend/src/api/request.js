@@ -94,6 +94,17 @@ request.interceptors.response.use(
         return Promise.reject(error)
       }
 
+      // 必须先改密：跳转改密页（不重复提示）
+      if (status === 403 && error.response.data?.code === 'password_change_required') {
+        import('@/router').then(({ default: router }) => {
+          const current = router.currentRoute.value
+          if (current.path !== '/change-password') {
+            router.push({ path: '/change-password', query: { redirect: current.fullPath } })
+          }
+        })
+        return Promise.reject(error)
+      }
+
       if (!silent) {
         switch (status) {
           case 403:

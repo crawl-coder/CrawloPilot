@@ -73,7 +73,8 @@ def local_executor_enabled() -> bool:
 
 
 def _is_admin(user) -> bool:
-    return bool(user) and any(getattr(r, "name", None) == "admin" for r in (getattr(user, "roles", None) or []))
+    """平台管理员（V3 P1：读 is_superuser；Principal 与 User 都适用，限定团队的 API Token 不算）"""
+    return bool(user) and bool(getattr(user, "is_superuser", False))
 
 
 def check_local_execution_allowed(actor) -> None:

@@ -29,9 +29,9 @@ def test_login_unknown_user(login):
 
 def test_login_inactive_user(login, db_session, seed):
     from app.models import User
-    db_session.query(User).filter(User.id == seed["alice"]).update({"is_active": False})
+    db_session.query(User).filter(User.id == seed["alice"]).update({"status": "disabled", "is_active": False})
     db_session.commit()
-    assert login(USER_A["username"], USER_A["password"]).status_code == 403   # P0：停用用户返回 403
+    assert login(USER_A["username"], USER_A["password"]).status_code == 403   # 停用用户返回 403
 
 
 def test_login_writes_login_log(login, db_session):
@@ -46,12 +46,16 @@ def test_me_returns_current_user(client, admin_token, user_token):
     me = client.get(f"{API}/auth/me", headers=auth(admin_token))
     assert me.status_code == 200
     assert me.json()["username"] == "admin"
-    assert [r["name"] for r in me.json()["roles"]] == ["admin"]
+    assert me.json()["is_superuser"] is True
+    assert me.json()["must_change_password"] is False
     assert "password_hash" not in me.json()
 
-    me = client.get(f"{API}/auth/me", headers=auth(user_token))
-    assert me.json()["username"] == "alice"
-    assert [r["name"] for r in me.json()["roles"]] == ["user"]
+    me = client.get(f"{API}/auth/me", headers=auth(user_token)).json()
+    assert me["username"] == "alice"
+    assert me["is_superuser"] is False
+    assert [(t["name"], t["role"]) for t in me["teams"]] == [("团队A", "maintainer")]
+    assert "project:write" in me["teams"][0]["permissions"]
+    assert "team:write" not in me["teams"][0]["permissions"]
 
 
 @pytest.mark.parametrize("method,path", [

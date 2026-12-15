@@ -3,7 +3,7 @@
     <div class="page-header">
       <div class="page-title">
         <h2>用户管理</h2>
-        <span class="page-subtitle">系统账号与角色权限管理</span>
+        <span class="page-subtitle">账号、团队归属与审批</span>
       </div>
       <el-button type="primary" @click="showCreateDialog">
         <el-icon><Plus /></el-icon>
@@ -17,24 +17,20 @@
         <el-form-item label="用户名">
           <el-input v-model="searchForm.username" placeholder="请输入用户名" clearable style="width: 180px" />
         </el-form-item>
-        <el-form-item label="角色">
-          <el-select v-model="searchForm.role_id" placeholder="全部" clearable style="width: 150px">
-            <el-option
-              v-for="role in roles"
-              :key="role.id"
-              :label="role.name"
-              :value="role.id"
-            />
+        <el-form-item label="团队">
+          <el-select v-model="searchForm.team_id" placeholder="全部" clearable style="width: 150px">
+            <el-option v-for="team in teams" :key="team.id" :label="team.name" :value="team.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="状态">
-          <el-select v-model="searchForm.is_active" placeholder="全部" clearable style="width: 120px">
-            <el-option label="启用" :value="true" />
-            <el-option label="禁用" :value="false" />
+          <el-select v-model="searchForm.status" placeholder="全部" clearable style="width: 120px">
+            <el-option label="启用" value="active" />
+            <el-option label="禁用" value="disabled" />
+            <el-option label="待审批" value="pending" />
           </el-select>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" @click="loadUsers">搜索</el-button>
+          <el-button type="primary" @click="loadUsers({ page: 1 })">搜索</el-button>
           <el-button @click="resetSearch">重置</el-button>
         </el-form-item>
       </el-form>
@@ -47,55 +43,58 @@
         <el-table-column prop="username" label="用户名" min-width="130">
           <template #default="{ row }">
             <span class="username-cell">{{ row.username }}</span>
+            <el-tag v-if="row.is_superuser" type="primary" size="small" effect="light" round style="margin-left: 6px">管理员</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="email" label="邮箱" min-width="180" show-overflow-tooltip>
+        <el-table-column prop="email" label="邮箱" min-width="170" show-overflow-tooltip>
           <template #default="{ row }">{{ row.email || '-' }}</template>
         </el-table-column>
         <el-table-column prop="full_name" label="姓名" width="110">
           <template #default="{ row }">{{ row.full_name || '-' }}</template>
         </el-table-column>
-        <el-table-column label="角色" min-width="150">
+        <el-table-column label="团队" min-width="200">
           <template #default="{ row }">
             <el-tag
-              v-for="role in row.roles"
-              :key="role.id"
-              :type="role.name === 'admin' ? 'primary' : 'info'"
+              v-for="team in row.teams"
+              :key="team.id"
+              :type="team.role === 'owner' ? 'warning' : 'info'"
               effect="light"
               size="small"
               round
               style="margin-right: 5px"
             >
-              {{ role.name }}
+              {{ team.name }} · {{ team.role }}
             </el-tag>
-            <span v-if="!row.roles || row.roles.length === 0" style="color: var(--cp-info)">无</span>
+            <span v-if="!row.teams || row.teams.length === 0" style="color: var(--cp-info)">无</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="90">
+        <el-table-column label="状态" width="100">
           <template #default="{ row }">
-            <span class="status-pill" :class="row.is_active ? 'is-on' : 'is-off'">
-              <span class="pill-dot"></span>{{ row.is_active ? '启用' : '禁用' }}
+            <span class="status-pill" :class="row.status === 'active' ? 'is-on' : 'is-off'">
+              <span class="pill-dot"></span>{{ statusLabel(row.status) }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column prop="created_at" label="创建时间" width="170">
-          <template #default="{ row }">
-            {{ formatDateTime(row.created_at) }}
-          </template>
+        <el-table-column label="最近登录" width="170">
+          <template #default="{ row }">{{ row.last_login_at ? formatDateTime(row.last_login_at) : '-' }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="280" fixed="right">
+        <el-table-column label="操作" width="300" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" @click="showEditDialog(row)">编辑</el-button>
-            <el-button size="small" type="warning" plain @click="showResetPasswordDialog(row)">重置密码</el-button>
-            <el-button
-              size="small"
-              :type="row.is_active ? 'warning' : 'success'"
-              plain
-              @click="handleToggleStatus(row)"
-            >
-              {{ row.is_active ? '禁用' : '启用' }}
-            </el-button>
-            <el-button size="small" type="danger" plain @click="handleDelete(row)">删除</el-button>
+            <template v-if="row.status === 'pending'">
+              <el-button size="small" type="success" @click="showApproveDialog(row)">审批</el-button>
+            </template>
+            <template v-else>
+              <el-button size="small" @click="showEditDialog(row)">编辑</el-button>
+              <el-button size="small" type="warning" plain @click="showResetPasswordDialog(row)">重置密码</el-button>
+              <el-button
+                size="small"
+                :type="row.status === 'active' ? 'warning' : 'success'"
+                plain
+                @click="handleToggleStatus(row)"
+              >
+                {{ row.status === 'active' ? '禁用' : '启用' }}
+              </el-button>
+            </template>
           </template>
         </el-table-column>
       </el-table>
@@ -110,7 +109,7 @@
     </el-card>
 
     <!-- 创建/编辑对话框 -->
-    <el-dialog v-model="showUserDialog" :title="editingUser ? '编辑用户' : '创建用户'" width="500px">
+    <el-dialog v-model="showUserDialog" :title="editingUser ? '编辑用户' : '创建用户'" width="560px">
       <el-form :model="userForm" :rules="rules" ref="formRef" label-width="100px">
         <el-form-item label="用户名" prop="username">
           <el-input v-model="userForm.username" :disabled="!!editingUser" />
@@ -124,37 +123,62 @@
           <el-input v-model="userForm.full_name" />
         </el-form-item>
 
-        <el-form-item label="角色">
-          <el-select
-            v-model="userForm.role_ids"
-            multiple
-            placeholder="请选择角色"
-            style="width: 100%"
-          >
-            <el-option
-              v-for="role in roles"
-              :key="role.id"
-              :label="role.name"
-              :value="role.id"
-            >
-              <span>{{ role.name }}</span>
-              <span style="color: #999; margin-left: 10px; font-size: 12px">{{ role.description }}</span>
-            </el-option>
-          </el-select>
+        <el-form-item label="平台管理员">
+          <el-switch v-model="userForm.is_superuser" />
+        </el-form-item>
+
+        <el-form-item label="团队归属">
+          <div class="team-rows">
+            <div v-for="(item, idx) in userForm.teams" :key="idx" class="team-row">
+              <el-select v-model="item.team_id" placeholder="团队" style="width: 180px">
+                <el-option v-for="team in teams" :key="team.id" :label="team.name" :value="team.id" />
+              </el-select>
+              <el-select v-model="item.role" style="width: 170px">
+                <el-option v-for="o in TEAM_ROLE_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+              </el-select>
+              <el-button link type="danger" @click="userForm.teams.splice(idx, 1)">移除</el-button>
+            </div>
+            <el-button size="small" @click="userForm.teams.push({ team_id: null, role: 'developer' })">添加团队</el-button>
+          </div>
         </el-form-item>
 
         <el-form-item v-if="!editingUser" label="密码" prop="password">
           <el-input v-model="userForm.password" type="password" show-password />
         </el-form-item>
 
-        <el-form-item v-if="editingUser" label="状态">
-          <el-switch v-model="userForm.is_active" />
+        <el-form-item v-if="!editingUser" label="首次登录改密">
+          <el-switch v-model="userForm.must_change_password" />
+        </el-form-item>
+
+        <el-form-item v-if="editingUser" label="启用">
+          <el-switch v-model="userForm.active" />
         </el-form-item>
       </el-form>
 
       <template #footer>
         <el-button @click="showUserDialog = false">取消</el-button>
         <el-button type="primary" @click="handleSubmit">确定</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 审批对话框 -->
+    <el-dialog v-model="approveVisible" title="审批注册" width="420px">
+      <p>通过 "{{ approveTarget?.username }}" 的注册申请，并可同时加入一个团队：</p>
+      <el-form label-width="70px">
+        <el-form-item label="团队">
+          <el-select v-model="approveForm.team_id" clearable placeholder="暂不加入" style="width: 100%">
+            <el-option v-for="team in teams" :key="team.id" :label="team.name" :value="team.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="角色">
+          <el-select v-model="approveForm.role" :disabled="!approveForm.team_id" style="width: 100%">
+            <el-option v-for="o in TEAM_ROLE_OPTIONS" :key="o.value" :label="o.label" :value="o.value" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="approveVisible = false">取消</el-button>
+        <el-button type="primary" @click="handleApprove">通过</el-button>
       </template>
     </el-dialog>
 
@@ -167,7 +191,7 @@
         <el-form-item label="确认密码" prop="confirmPassword">
           <el-input v-model="passwordForm.confirmPassword" type="password" show-password placeholder="请再次输入新密码" />
         </el-form-item>
-        <el-alert title="重置密码后，用户需要使用新密码登录" type="warning" :closable="false" />
+        <el-alert title="重置后该用户所有已登录会话失效，下次登录必须先修改密码" type="warning" :closable="false" />
       </el-form>
 
       <template #footer>
@@ -183,12 +207,13 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Plus } from '@element-plus/icons-vue'
-import { getUsers, createUser, updateUser, deleteUser, resetPassword, toggleUserStatus, getRoles } from '@/api/user'
+import { getUsers, createUser, updateUser, resetPassword, toggleUserStatus, approveUser } from '@/api/user'
+import { getTeams, TEAM_ROLE_OPTIONS } from '@/api/team'
 import { formatDateTime } from '@/utils/common'
 import Pagination from '@/components/Pagination.vue'
 
 const users = ref([])
-const roles = ref([])
+const teams = ref([])
 const loading = ref(false)
 const showUserDialog = ref(false)
 const showPasswordDialog = ref(false)
@@ -199,26 +224,34 @@ const total = ref(0)
 const currentPage = ref(1)
 const pageSize = ref(10)
 const targetUser = ref(null)
+const approveVisible = ref(false)
+const approveTarget = ref(null)
+const approveForm = reactive({ team_id: null, role: 'viewer' })
 
 const searchForm = reactive({
   username: '',
-  role_id: null,
-  is_active: null
+  team_id: null,
+  status: null
 })
 
-const userForm = reactive({
+const emptyUserForm = () => ({
   username: '',
   email: '',
   full_name: '',
   password: '',
-  role_ids: [],
-  is_active: true
+  is_superuser: false,
+  must_change_password: true,
+  teams: [],
+  active: true
 })
+const userForm = reactive(emptyUserForm())
 
 const passwordForm = reactive({
   password: '',
   confirmPassword: ''
 })
+
+const statusLabel = (s) => ({ active: '启用', disabled: '禁用', pending: '待审批' }[s] || s)
 
 const rules = {
   username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
@@ -226,11 +259,11 @@ const rules = {
     // 可选，但填写则需为合法邮箱
     { type: 'email', message: '请输入有效的邮箱地址', trigger: 'blur' }
   ],
-  password: [{ required: true, message: '请输入密码', trigger: 'blur', min: 6 }]
+  password: [{ required: true, message: '密码至少 8 位', trigger: 'blur', min: 8 }]
 }
 
 const passwordRules = {
-  password: [{ required: true, message: '请输入新密码', trigger: 'blur', min: 6 }],
+  password: [{ required: true, message: '密码至少 8 位', trigger: 'blur', min: 8 }],
   confirmPassword: [
     { required: true, message: '请再次输入密码', trigger: 'blur' },
     {
@@ -247,15 +280,15 @@ const passwordRules = {
 }
 
 onMounted(() => {
-  loadRoles()
+  loadTeams()
   loadUsers()
 })
 
-const loadRoles = async () => {
+const loadTeams = async () => {
   try {
-    roles.value = await getRoles()
+    teams.value = await getTeams()
   } catch (error) {
-    console.error('加载角色列表失败', error)
+    console.error('加载团队列表失败', error)
   }
 }
 
@@ -265,16 +298,15 @@ const loadUsers = async ({ page, size } = {}) => {
     const currentPageNum = page || currentPage.value
     const pageSizeNum = size || pageSize.value
     const skip = (currentPageNum - 1) * pageSizeNum
-    
-    const params = {
-      ...searchForm,
-      skip,
-      limit: pageSizeNum
-    }
+
+    const params = { skip, limit: pageSizeNum }
+    if (searchForm.username) params.username = searchForm.username
+    if (searchForm.team_id) params.team_id = searchForm.team_id
+    if (searchForm.status) params.status = searchForm.status
     const response = await getUsers(params)
     users.value = response.items || []
     total.value = response.total || 0
-    
+
     currentPage.value = currentPageNum
     pageSize.value = pageSizeNum
   } catch (error) {
@@ -285,27 +317,26 @@ const loadUsers = async ({ page, size } = {}) => {
 }
 
 const resetSearch = () => {
-  searchForm.username = ''
-  searchForm.role_id = null
-  searchForm.is_active = null
-  currentPage.value = 1
-  loadUsers()
+  Object.assign(searchForm, { username: '', team_id: null, status: null })
+  loadUsers({ page: 1 })
 }
 
 const showCreateDialog = () => {
   editingUser.value = null
-  resetUserForm()
+  Object.assign(userForm, emptyUserForm())
   showUserDialog.value = true
 }
 
 const showEditDialog = (row) => {
   editingUser.value = row
   Object.assign(userForm, {
+    ...emptyUserForm(),
     username: row.username,
     email: row.email,
     full_name: row.full_name,
-    role_ids: row.roles ? row.roles.map(r => r.id) : [],
-    is_active: row.is_active
+    is_superuser: row.is_superuser,
+    teams: (row.teams || []).map(t => ({ team_id: t.id, role: t.role })),
+    active: row.status === 'active'
   })
   showUserDialog.value = true
 }
@@ -313,46 +344,56 @@ const showEditDialog = (row) => {
 const handleSubmit = async () => {
   try {
     await formRef.value.validate()
-    
+
     // 邮箱可选：空串转 null，避免后端格式校验 422
     const email = userForm.email?.trim() || null
+    const teamsPayload = userForm.teams.filter(t => t.team_id)
 
     if (editingUser.value) {
-      // 更新用户
       await updateUser(editingUser.value.id, {
         email,
         full_name: userForm.full_name,
-        is_active: userForm.is_active,
-        role_ids: userForm.role_ids
+        status: userForm.active ? 'active' : 'disabled',
+        is_superuser: userForm.is_superuser,
+        teams: teamsPayload
       })
       ElMessage.success('更新成功')
     } else {
-      // 创建用户
-      await createUser({ ...userForm, email })
+      await createUser({
+        username: userForm.username,
+        password: userForm.password,
+        email,
+        full_name: userForm.full_name,
+        is_superuser: userForm.is_superuser,
+        must_change_password: userForm.must_change_password,
+        teams: teamsPayload
+      })
       ElMessage.success('创建成功')
     }
-    
+
     showUserDialog.value = false
-    resetUserForm()
     loadUsers()
   } catch (error) {
+    if (error === false || error?.fields) return
     notifyError(error, '操作失败')
   }
 }
 
-const handleDelete = async (row) => {
+const showApproveDialog = (row) => {
+  approveTarget.value = row
+  Object.assign(approveForm, { team_id: null, role: 'viewer' })
+  approveVisible.value = true
+}
+
+const handleApprove = async () => {
   try {
-    await ElMessageBox.confirm(`确定要删除用户 "${row.username}" 吗？`, '提示', {
-      type: 'warning'
-    })
-    
-    await deleteUser(row.id)
-    ElMessage.success('删除成功')
+    const body = approveForm.team_id ? { team_id: approveForm.team_id, role: approveForm.role } : {}
+    await approveUser(approveTarget.value.id, body)
+    ElMessage.success('已通过审批')
+    approveVisible.value = false
     loadUsers()
   } catch (error) {
-    if (error !== 'cancel') {
-      notifyError(error, '删除失败')
-    }
+    notifyError(error, '审批失败')
   }
 }
 
@@ -366,22 +407,23 @@ const showResetPasswordDialog = (row) => {
 const handleResetPassword = async () => {
   try {
     await passwordFormRef.value.validate()
-    
+
     await resetPassword(targetUser.value.id, passwordForm.password)
     ElMessage.success('密码重置成功')
     showPasswordDialog.value = false
   } catch (error) {
+    if (error === false || error?.fields) return
     notifyError(error, '密码重置失败')
   }
 }
 
 const handleToggleStatus = async (row) => {
   try {
-    const action = row.is_active ? '禁用' : '启用'
+    const action = row.status === 'active' ? '禁用' : '启用'
     await ElMessageBox.confirm(`确定要${action}用户 "${row.username}" 吗？`, '提示', {
       type: 'warning'
     })
-    
+
     await toggleUserStatus(row.id)
     ElMessage.success(`${action}成功`)
     loadUsers()
@@ -391,21 +433,22 @@ const handleToggleStatus = async (row) => {
     }
   }
 }
-
-const resetUserForm = () => {
-  Object.assign(userForm, {
-    username: '',
-    email: '',
-    full_name: '',
-    password: '',
-    role_ids: [],
-    is_active: true
-  })
-}
-
 </script>
 
 <style scoped>
+.team-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.team-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
 .page-header {
   display: flex;
   justify-content: space-between;

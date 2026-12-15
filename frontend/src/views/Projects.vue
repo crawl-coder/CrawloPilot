@@ -2,7 +2,7 @@
   <div>
     <div style="display: flex; justify-content: space-between; margin-bottom: 20px">
       <h2>项目管理</h2>
-      <el-button type="primary" @click="showCreateDialog = true">
+      <el-button v-if="writableTeams.length" type="primary" @click="openCreate">
         <el-icon><Plus /></el-icon>
         创建项目
       </el-button>
@@ -11,6 +11,9 @@
     <el-table :data="projects" v-loading="loading" style="width: 100%">
       <el-table-column prop="id" label="ID" width="80" />
       <el-table-column prop="name" label="项目名称" />
+      <el-table-column label="团队" width="140">
+        <template #default="{ row }">{{ teamName(row.team_id) }}</template>
+      </el-table-column>
       <el-table-column prop="description" label="描述" />
       <el-table-column prop="status" label="状态" width="100">
         <template #default="{ row }">
@@ -25,8 +28,8 @@
       <el-table-column label="操作" width="240">
         <template #default="{ row }">
           <el-button size="small" type="primary" @click="viewProject(row)">详情</el-button>
-          <el-button size="small" @click="handleEdit(row)">编辑</el-button>
-          <el-button size="small" type="danger" @click="handleDelete(row)">删除</el-button>
+          <el-button v-can="{ perm: 'project:write', team: row.team_id }" size="small" @click="handleEdit(row)">编辑</el-button>
+          <el-button v-can="{ perm: 'project:delete', team: row.team_id }" size="small" type="danger" @click="handleDelete(row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -47,9 +50,10 @@
         </el-form-item>
         
         <el-form-item label="所属团队" prop="team_id">
-          <el-select v-model="projectForm.team_id" placeholder="请选择团队" style="width: 100%">
+          <el-select v-model="projectForm.team_id" placeholder="请选择团队" style="width: 100%"
+                     :disabled="!!editingProject">
             <el-option
-              v-for="team in teams"
+              v-for="team in writableTeams"
               :key="team.id"
               :label="team.name"
               :value="team.id"
@@ -71,19 +75,22 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Plus } from '@element-plus/icons-vue'
 import { getProjects, createProject, updateProject, deleteProject } from '@/api/project'
-import { getTeams } from '@/api/team'
+import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/common'
 import Pagination from '@/components/Pagination.vue'
 
 const router = useRouter()
+const userStore = useUserStore()
 const projects = ref([])
-const teams = ref([])
+// 新建项目的团队下拉：只列有 project:write 的团队
+const writableTeams = computed(() => userStore.teamsWith('project:write'))
+const teamName = (id) => userStore.teams.find(t => t.id === id)?.name || `#${id}`
 const loading = ref(false)
 const showCreateDialog = ref(false)
 const editingProject = ref(null)
@@ -95,7 +102,7 @@ const pageSize = ref(10)
 const projectForm = reactive({
   name: '',
   description: '',
-  team_id: 1
+  team_id: null
 })
 
 const rules = {
@@ -105,15 +112,18 @@ const rules = {
 
 onMounted(() => {
   loadProjects()
-  loadTeams()
 })
 
-const loadTeams = async () => {
-  try {
-    teams.value = await getTeams()
-  } catch (error) {
-    console.error('加载团队列表失败', error)
-  }
+const defaultTeamId = () => {
+  const current = userStore.currentTeamId
+  if (current && writableTeams.value.some(t => t.id === current)) return current
+  return writableTeams.value[0]?.id ?? null
+}
+
+const openCreate = () => {
+  editingProject.value = null
+  resetProjectForm()
+  showCreateDialog.value = true
 }
 
 const loadProjects = async ({ page, size } = {}) => {
@@ -123,7 +133,9 @@ const loadProjects = async ({ page, size } = {}) => {
     const pageSizeNum = size || pageSize.value
     const skip = (currentPageNum - 1) * pageSizeNum
     
-    const response = await getProjects({ skip, limit: pageSizeNum })
+    const params = { skip, limit: pageSizeNum }
+    if (userStore.currentTeamId) params.team_id = userStore.currentTeamId   // 按当前团队过滤
+    const response = await getProjects(params)
     projects.value = response.items || []
     total.value = response.total || 0
     
@@ -142,7 +154,8 @@ const handleSubmit = async () => {
     await formRef.value.validate()
     
     if (editingProject.value) {
-      await updateProject(editingProject.value.id, projectForm)
+      const { name, description } = projectForm
+      await updateProject(editingProject.value.id, { name, description })
       ElMessage.success('更新成功')
     } else {
       await createProject(projectForm)
@@ -186,7 +199,7 @@ const resetProjectForm = () => {
   Object.assign(projectForm, {
     name: '',
     description: '',
-    team_id: 1
+    team_id: defaultTeamId()
   })
 }
 </script>

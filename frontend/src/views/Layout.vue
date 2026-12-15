@@ -37,14 +37,24 @@
           <span>定时任务</span>
         </el-menu-item>
 
-        <el-menu-item v-if="userStore.isAdmin" index="/nodes">
+        <el-menu-item v-if="userStore.canAny('platform:nodes')" index="/nodes">
           <el-icon><Monitor /></el-icon>
           <span>节点管理</span>
         </el-menu-item>
 
-        <el-menu-item index="/alerts/records">
+        <el-menu-item v-if="userStore.canAny('alert:read')" index="/alerts/records">
           <el-icon><Bell /></el-icon>
           <span>告警记录</span>
+        </el-menu-item>
+
+        <el-menu-item index="/teams">
+          <el-icon><UserFilled /></el-icon>
+          <span>团队</span>
+        </el-menu-item>
+
+        <el-menu-item v-if="userStore.canAny('audit:read') && !userStore.isAdmin" index="/audit">
+          <el-icon><Document /></el-icon>
+          <span>操作审计</span>
         </el-menu-item>
 
         <el-sub-menu v-if="userStore.isAdmin" index="system">
@@ -52,11 +62,11 @@
             <el-icon><Setting /></el-icon>
             <span>系统管理</span>
           </template>
-          <el-menu-item index="/users">
+          <el-menu-item v-if="userStore.canAny('platform:users')" index="/users">
             <el-icon><User /></el-icon>
             <span>用户管理</span>
           </el-menu-item>
-          <el-menu-item index="/alerts/rules">
+          <el-menu-item v-if="userStore.canAny('platform:alerts')" index="/alerts/rules">
             <el-icon><Bell /></el-icon>
             <span>告警规则</span>
           </el-menu-item>
@@ -64,7 +74,7 @@
             <el-icon><Document /></el-icon>
             <span>操作审计</span>
           </el-menu-item>
-          <el-menu-item index="/login-logs">
+          <el-menu-item v-if="userStore.canAny('platform:users')" index="/login-logs">
             <el-icon><Document /></el-icon>
             <span>登录日志</span>
           </el-menu-item>
@@ -79,6 +89,21 @@
             <el-breadcrumb-item>{{ $route.meta.title || $route.name }}</el-breadcrumb-item>
           </el-breadcrumb>
           <div class="user-info">
+            <el-select
+              class="team-switcher"
+              :model-value="userStore.currentTeamId"
+              placeholder="全部团队"
+              clearable
+              size="small"
+              @update:model-value="onTeamChange"
+            >
+              <el-option
+                v-for="team in userStore.teams"
+                :key="team.id"
+                :label="team.role ? `${team.name}（${team.role}）` : team.name"
+                :value="team.id"
+              />
+            </el-select>
             <el-tooltip :content="themeStore.isDark ? '切换到浅色模式' : '切换到暗色模式'" placement="bottom">
               <el-icon class="theme-toggle" @click="themeStore.toggle()">
                 <Sunny v-if="themeStore.isDark" />
@@ -104,7 +129,7 @@
       <el-main>
         <router-view v-slot="{ Component }">
           <transition name="cp-page" mode="out-in">
-            <component :is="Component" />
+            <component :is="Component" :key="`${$route.fullPath}#team-${userStore.currentTeamId || 'all'}`" />
           </transition>
         </router-view>
       </el-main>
@@ -116,7 +141,8 @@
 import { computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Odometer, Files, User, ArrowDown, Monitor, List, Aim, Setting, Moon, Sunny, Clock, Document, Bell } from '@element-plus/icons-vue'
+import { Odometer, Files, User, UserFilled, ArrowDown, Monitor, List, Aim, Setting, Moon, Sunny, Clock, Document, Bell } from '@element-plus/icons-vue'
+import { logout as apiLogout } from '@/api/auth'
 import { useUserStore } from '@/stores/user'
 import { useThemeStore } from '@/stores/theme'
 
@@ -137,8 +163,16 @@ onMounted(async () => {
   }
 })
 
-const handleCommand = (command) => {
+// 切换"当前团队"：列表页默认按当前团队过滤，按钮权限按当前团队判断
+// （router-view 的 key 含 currentTeamId，切换后当前页面重新挂载并按新团队加载）
+const onTeamChange = (teamId) => {
+  userStore.setCurrentTeam(teamId || null)
+}
+
+const handleCommand = async (command) => {
   if (command === 'logout') {
+    // 服务端吊销本账号已签发的登录 token（失败也照常退出）
+    try { await apiLogout() } catch (e) { /* 忽略 */ }
     userStore.logout()
     ElMessage.success('已退出登录')
     router.push('/login')
@@ -202,6 +236,10 @@ const handleCommand = (command) => {
   display: flex;
   align-items: center;
   gap: var(--cp-space-md);
+}
+
+.team-switcher {
+  width: 200px;
 }
 
 .theme-toggle {

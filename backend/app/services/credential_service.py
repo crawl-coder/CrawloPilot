@@ -13,7 +13,6 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.core.crypto import encrypt_text, decrypt_text, decrypt_or_plain
-from app.core.dependencies import require_admin  # noqa: F401（re-export，兼容既有引用）
 from app.models import User, GitCredential
 
 

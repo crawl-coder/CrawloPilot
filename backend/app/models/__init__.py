@@ -1,34 +1,74 @@
 from app.core.database import Base
-from sqlalchemy import Column, BigInteger, String, Text, DateTime, Enum, Boolean, ForeignKey, JSON, DECIMAL, Integer, UniqueConstraint, Float, Index
-from sqlalchemy.orm import relationship
+from sqlalchemy import Column, BigInteger, String, Text, DateTime, Enum, Boolean, ForeignKey, JSON, DECIMAL, Integer, UniqueConstraint, Float, Index, false
+from sqlalchemy.orm import relationship, validates
 from datetime import datetime
 from app.core.time_utils import cn_now
+from app.core.permissions import TeamRole
 import enum
+
+
+def _enum_values(e):
+    return [x.value for x in e]
+
+
+class UserStatus(str, enum.Enum):
+    ACTIVE = "active"
+    DISABLED = "disabled"
+    PENDING = "pending"     # 自助注册，等待管理员审批
 
 
 class User(Base):
     __tablename__ = "user"
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     username = Column(String(64), unique=True, nullable=False, index=True)
     email = Column(String(128), unique=True, nullable=True, index=True)  # 邮箱可选
-    password_hash = Column(String(256), nullable=False)
+    # 外部身份源（SSO，V3 只预留）的用户没有本地密码
+    password_hash = Column(String(256), nullable=True)
     full_name = Column(String(128))
+    # V3 P1：账号状态以 status 为准。is_active 是兼容列（P0 代码读它），保留一个版本，
+    # 由下面的 @validates 与 status 同步写入；代码不要再读 is_active。
+    status = Column(Enum(UserStatus, values_callable=_enum_values, name="userstatus"),
+                    nullable=False, default=UserStatus.ACTIVE, server_default=UserStatus.ACTIVE.value)
     is_active = Column(Boolean, default=True)
+    is_superuser = Column(Boolean, nullable=False, default=False, server_default=false())
+    # JWT 里的 ver 必须等于它；改密 / 登出 / 禁用 / 重置密码时加一，旧 token 全部失效
+    token_version = Column(Integer, nullable=False, default=0, server_default="0")
+    must_change_password = Column(Boolean, nullable=False, default=False, server_default=false())
+    password_changed_at = Column(DateTime)
+    last_login_at = Column(DateTime)
+    failed_login_count = Column(Integer, nullable=False, default=0, server_default="0")
+    locked_until = Column(DateTime)
+    auth_provider = Column(String(32), nullable=False, default="local", server_default="local")
+    external_id = Column(String(128))
     # 个人 Git 凭据（Fernet 加密的 JSON：auth_type/username/password/ssh_key/passphrase/default_branch）
     git_credentials = Column(Text)
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
-    
+
     # Relationships
-    teams = relationship("TeamMember", back_populates="user")
+    teams = relationship("TeamMember", back_populates="user", foreign_keys="TeamMember.user_id")
+    # 旧角色表（V3 P1 起不再读取，下一版删除）
     roles = relationship("Role", secondary="user_role", back_populates="users")
+
+    @validates("status")
+    def _sync_is_active(self, key, value):
+        value = UserStatus(value)
+        self.is_active = value == UserStatus.ACTIVE
+        return value
+
+    @property
+    def is_enabled(self) -> bool:
+        return self.status == UserStatus.ACTIVE
 
 
 class LoginLog(Base):
     """登录日志：记录用户、IP、时间与结果"""
 
     __tablename__ = "login_log"
+    __table_args__ = (
+        Index("ix_login_log_user_id_login_at", "user_id", "login_at"),
+    )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     user_id = Column(BigInteger, nullable=True, index=True)
@@ -37,18 +77,41 @@ class LoginLog(Base):
     user_agent = Column(String(256))
     success = Column(Boolean, default=True)
     detail = Column(String(128))  # 失败原因（成功为空）
+    method = Column(String(16))          # password / api_token
+    failure_code = Column(String(32))    # bad_credentials / disabled / pending / locked / ...
+    token_id = Column(BigInteger)
     login_at = Column(DateTime, default=cn_now, index=True)
+
+
+def slugify(name) -> str:
+    """团队 slug：只保留 ASCII 字母数字，其余字符折叠为连字符"""
+    import re
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")[:48]
+
+
+def default_team_slug(name) -> str:
+    """未显式给出 slug 时的默认值：名称 slug + 随机后缀（保证唯一；接口层会优先尝试不带后缀的值）"""
+    import secrets
+    base = slugify(name) or "team"
+    return f"{base}-{secrets.token_hex(3)}"
 
 
 class Team(Base):
     __tablename__ = "team"
-    
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_team_slug"),
+    )
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128), unique=True, nullable=False)
+    slug = Column(String(64), nullable=False, default=lambda ctx: default_team_slug(
+        ctx.get_current_parameters().get("name")))
     description = Column(Text)
+    created_by = Column(BigInteger, ForeignKey("user.id", name="fk_team_created_by"), nullable=True)
+    archived_at = Column(DateTime)
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
-    
+
     # Relationships
     members = relationship("TeamMember", back_populates="team")
     projects = relationship("Project", back_populates="team")
@@ -56,26 +119,54 @@ class Team(Base):
 
 class TeamMember(Base):
     __tablename__ = "team_member"
-    
+    __table_args__ = (
+        UniqueConstraint("team_id", "user_id", name="uq_team_member_team_user"),
+    )
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     user_id = Column(BigInteger, ForeignKey("user.id"), nullable=False)
     team_id = Column(BigInteger, ForeignKey("team.id"), nullable=False)
-    role = Column(String(32), default="member")  # admin/member
+    role = Column(Enum(TeamRole, values_callable=_enum_values, name="teamrole"),
+                  nullable=False, default=TeamRole.VIEWER)
+    invited_by = Column(BigInteger, ForeignKey("user.id", name="fk_team_member_invited_by"), nullable=True)
     joined_at = Column(DateTime, default=cn_now)
-    
+
     # Relationships
-    user = relationship("User", back_populates="teams")
+    user = relationship("User", back_populates="teams", foreign_keys=[user_id])
     team = relationship("Team", back_populates="members")
 
 
+class ApiToken(Base):
+    """个人 API Token：明文只在创建时返回一次（cpt_<prefix>_<secret>），库里只存 SHA-256"""
+
+    __tablename__ = "api_token"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    user_id = Column(BigInteger, ForeignKey("user.id", name="fk_api_token_user_id"), nullable=False, index=True)
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_api_token_team_id"), nullable=True)
+    name = Column(String(128), nullable=False)
+    prefix = Column(String(16), nullable=False, unique=True, index=True)
+    token_hash = Column(String(128), nullable=False)
+    scopes = Column(JSON)                 # 权限码列表；空表示与用户权限相同
+    expires_at = Column(DateTime)
+    last_used_at = Column(DateTime)
+    last_used_ip = Column(String(64))
+    revoked_at = Column(DateTime)
+    created_at = Column(DateTime, default=cn_now)
+
+    user = relationship("User")
+
+
+# ---- 旧的角色 / 权限表：V3 P1 起代码不再读写（迁移 p1_accounts 据此回填 is_superuser 与团队角色），下一版删除 ----
+
 class Role(Base):
     __tablename__ = "role"
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(64), unique=True, nullable=False)
     description = Column(Text)
     created_at = Column(DateTime, default=cn_now)
-    
+
     # Relationships
     users = relationship("User", secondary="user_role", back_populates="roles")
     permissions = relationship("Permission", secondary="role_permission")
@@ -83,7 +174,7 @@ class Role(Base):
 
 class UserRole(Base):
     __tablename__ = "user_role"
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     user_id = Column(BigInteger, ForeignKey("user.id"), nullable=False)
     role_id = Column(BigInteger, ForeignKey("role.id"), nullable=False)
@@ -91,7 +182,7 @@ class UserRole(Base):
 
 class RolePermission(Base):
     __tablename__ = "role_permission"
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     role_id = Column(BigInteger, ForeignKey("role.id"), nullable=False)
     permission_id = Column(BigInteger, ForeignKey("permission.id"), nullable=False)
@@ -99,7 +190,7 @@ class RolePermission(Base):
 
 class Permission(Base):
     __tablename__ = "permission"
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     code = Column(String(128), unique=True, nullable=False, index=True)
     name = Column(String(128), nullable=False)
@@ -198,6 +289,8 @@ class Spider(Base):
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128), nullable=False, index=True)
     project_id = Column(BigInteger, ForeignKey("project.id"), nullable=False)
+    # 冗余归属（V3 P1）：等于 project.team_id，随项目写入；鉴权仍以项目为准
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_spider_team_id"), nullable=True, index=True)
     description = Column(Text)
     spider_type = Column(Enum(SpiderType, values_callable=lambda e: [x.value for x in e]), default=SpiderType.SCRAPY)
     status = Column(Enum(SpiderStatus), default=SpiderStatus.DRAFT)
@@ -252,6 +345,8 @@ class Schedule(Base):
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128))  # 调度名称（可空，默认"爬虫名-周期"）
     project_id = Column(BigInteger, ForeignKey("project.id"), nullable=False)
+    # 冗余归属（V3 P1）：等于 project.team_id
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_schedule_team_id"), nullable=True, index=True)
     spider_id = Column(BigInteger, ForeignKey("spider.id"), nullable=True)  # 存量未匹配行可能为 NULL（已禁用）
     spider_name = Column(String(128), nullable=False)
     node_id = Column(BigInteger, ForeignKey("node.id"), nullable=True)
@@ -742,17 +837,30 @@ class AlertChannel(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_log"
+    __table_args__ = (
+        Index("ix_audit_log_created_at", "created_at"),
+        Index("ix_audit_log_user_id_created_at", "user_id", "created_at"),
+        Index("ix_audit_log_team_id_created_at", "team_id", "created_at"),
+        Index("ix_audit_log_resource", "resource_type", "resource_id"),
+    )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # user / api_token / system / scheduler / agent
+    actor_type = Column(String(16), default="user", server_default="user")
     user_id = Column(BigInteger, nullable=True)
     username = Column(String(128))
-    action = Column(String(32), nullable=False)
+    token_id = Column(BigInteger, nullable=True)
+    team_id = Column(BigInteger, nullable=True)
+    action = Column(String(64), nullable=False)          # 点分动作，如 spider.update / auth.password.change
+    result = Column(String(16), default="success", server_default="success")  # success / denied / failed
     resource_type = Column(String(32))
     resource_id = Column(String(64))
     resource_name = Column(String(256))
+    changes = Column(JSON)                               # {"字段": {"from": 旧值, "to": 新值}}；敏感字段记 "***"
     method = Column(String(8))
     path = Column(String(512))
     ip = Column(String(64))
     user_agent = Column(String(256))
+    request_id = Column(String(64))
     detail = Column(Text)
     created_at = Column(DateTime, default=cn_now)

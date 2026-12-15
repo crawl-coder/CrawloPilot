@@ -165,10 +165,15 @@ const handleLogin = async () => {
     loading.value = true
     const res = await login(loginForm)
     userStore.setToken(res.access_token)
+    userStore.user = null   // 换了账号：重新拉取 /auth/me（权限、团队）
     ElMessage.success('登录成功')
     const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
       ? route.query.redirect
       : '/'
+    if (res.must_change_password) {
+      router.push({ path: '/change-password', query: { redirect } })
+      return
+    }
     router.push(redirect)
   } catch (error) {
     /* 错误提示由请求拦截器统一给出（登录接口 401 → "用户名或密码错误"） */
@@ -182,8 +187,12 @@ const handleRegister = async () => {
     await registerFormRef.value.validate()
     const { confirm_password, ...data } = registerForm
     data.email = data.email?.trim() || null  // 邮箱可选：空串转 null，避免后端格式校验 422
-    await register(data)
-    ElMessage.success('注册成功，请登录')
+    const created = await register(data)
+    if (created?.status === 'pending') {
+      ElMessage.success('注册成功，账号待管理员审批，审批通过后即可登录')
+    } else {
+      ElMessage.success('注册成功，请登录')
+    }
     showRegister.value = false
   } catch (error) {
     // 表单校验失败由 element 提示；接口错误由请求拦截器统一提示

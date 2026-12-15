@@ -94,6 +94,7 @@ class SpiderOut(BaseModel):
     id: int
     name: str
     project_id: int
+    team_id: Optional[int] = None      # 所属团队（= 项目的团队；前端按它判断按钮权限）
     description: Optional[str] = None
     spider_type: Optional[SpiderType] = None
     status: Optional[SpiderStatus] = None
@@ -127,6 +128,7 @@ class SpiderOut(BaseModel):
             id=spider.id,
             name=spider.name,
             project_id=spider.project_id,
+            team_id=spider.project.team_id if getattr(spider, "project", None) is not None else spider.team_id,
             description=spider.description,
             spider_type=spider.spider_type,
             status=spider.status,

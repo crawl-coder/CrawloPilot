@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.core.audit import no_audit
 from app.core.database import get_db
 from app.models import Node, NodeStatus, TaskInstance, TaskStatus, DeployMode
 from app.services import run_state
@@ -170,6 +171,7 @@ def _append_task_logs(task_id, logs: str):
 # ==================== API ====================
 
 @router.post("/register")
+@no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 async def agent_register(
     data: AgentRegister,
     request: Request,
@@ -216,6 +218,7 @@ async def agent_register(
 
 
 @router.post("/heartbeat")
+@no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 async def agent_heartbeat(
     data: AgentHeartbeat,
     request: Request,
@@ -360,6 +363,7 @@ async def agent_get_task_code(
 
 
 @router.post("/tasks/{task_id}/logs")
+@no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 async def agent_upload_logs(
     task_id: int,
     data: AgentLogs,
@@ -376,6 +380,7 @@ async def agent_upload_logs(
 
 
 @router.post("/tasks/{task_id}/report")
+@no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 async def agent_report_task(
     task_id: int,
     data: AgentTaskReport,

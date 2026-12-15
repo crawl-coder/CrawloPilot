@@ -235,6 +235,7 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
+import { useUserStore } from '@/stores/user'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import {
   getSchedules, createSchedule, updateSchedule, enableSchedule, disableSchedule,
@@ -401,6 +402,8 @@ const loadSchedules = async () => {
     if (filters.enabled !== undefined && filters.enabled !== null) {
       params.enabled = filters.enabled
     }
+    const teamId = useUserStore().currentTeamId
+    if (teamId) params.team_id = teamId   // 按当前团队过滤
     schedules.value = await getSchedules(params)
   } catch (error) {
     notifyError(error, '加载定时任务失败')

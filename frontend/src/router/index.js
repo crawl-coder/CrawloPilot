@@ -8,6 +8,13 @@ const routes = [
     component: () => import('@/views/Login.vue')
   },
   {
+    // 首次登录 / 管理员重置后必须先改密（must_change_password）
+    path: '/change-password',
+    name: 'ChangePassword',
+    meta: { title: '修改密码', allowWhenMustChangePassword: true },
+    component: () => import('@/views/ChangePassword.vue')
+  },
+  {
     path: '/',
     component: () => import('@/views/Layout.vue'),
     redirect: '/dashboard',
@@ -45,13 +52,13 @@ const routes = [
       {
         path: 'nodes',
         name: 'Nodes',
-        meta: { title: '节点管理', requiresAdmin: true },
+        meta: { title: '节点管理', perm: 'platform:nodes' },
         component: () => import('@/views/Nodes.vue')
       },
       {
         path: 'servers/:id',
         name: 'ServerDetail',
-        meta: { title: '服务器详情', requiresAdmin: true },
+        meta: { title: '服务器详情', perm: 'platform:nodes' },
         component: () => import('@/views/ServerDetail.vue')
       },
       {
@@ -75,32 +82,38 @@ const routes = [
       {
         path: 'users',
         name: 'Users',
-        meta: { title: '用户管理', requiresAdmin: true },
+        meta: { title: '用户管理', perm: 'platform:users' },
         component: () => import('@/views/Users.vue')
       },
       {
         path: 'login-logs',
         name: 'LoginLogs',
-        meta: { title: '登录日志', requiresAdmin: true },
+        meta: { title: '登录日志', perm: 'platform:users' },
         component: () => import('@/views/LoginLogs.vue')
       },
       {
         path: 'alerts/rules',
         name: 'AlertRules',
-        meta: { title: '告警规则', requiresAdmin: true },
+        meta: { title: '告警规则', perm: 'platform:alerts' },
         component: () => import('@/views/AlertRules.vue')
       },
       {
         path: 'alerts/records',
         name: 'AlertRecords',
-        meta: { title: '告警记录' },
+        meta: { title: '告警记录', perm: 'alert:read' },
         component: () => import('@/views/AlertRecords.vue')
       },
       {
         path: 'audit',
         name: 'AuditLogs',
-        meta: { title: '操作审计', requiresAdmin: true },
+        meta: { title: '操作审计', perm: 'audit:read' },
         component: () => import('@/views/AuditLogs.vue')
+      },
+      {
+        path: 'teams',
+        name: 'Teams',
+        meta: { title: '团队' },
+        component: () => import('@/views/Teams.vue')
       },
       {
         path: 'profile',
@@ -132,21 +145,31 @@ router.beforeEach(async (to, from, next) => {
     return
   }
 
-  // 需要 admin 权限的路由：确保用户信息已加载后再校验
-  if (to.meta?.requiresAdmin) {
+  const userStore = useUserStore()
+  if (!userStore.user) {
     try {
-      const userStore = useUserStore()
-      if (!userStore.user) {
-        await userStore.fetchUser()
-      }
-      if (!userStore.isAdmin) {
-        next('/dashboard')
+      await userStore.fetchUser()
+    } catch (e) {
+      if (e?.response?.status === 401) {
+        next('/login')
         return
       }
-    } catch (e) {
-      next('/login')
+      // 网络错误等临时故障：放行，由页面自己处理
+      next()
       return
     }
+  }
+
+  // 必须先改密：除改密页外一律跳转
+  if (userStore.mustChangePassword && !to.meta?.allowWhenMustChangePassword) {
+    next({ path: '/change-password', query: { redirect: to.fullPath } })
+    return
+  }
+
+  // 路由权限：meta.perm 为平台权限或"任意团队有该权限"
+  if (to.meta?.perm && !userStore.canAny(to.meta.perm)) {
+    next('/dashboard')
+    return
   }
 
   next()

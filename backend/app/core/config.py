@@ -133,8 +133,17 @@ class Settings(BaseSettings):
             warnings.append("CREDENTIAL_ENCRYPTION_KEY 未设置，回退 SECRET_KEY（建议独立设置）")
         return warnings
 
-    # 开放注册：False 时 /auth/register 仅 admin 可用（内部平台建议关闭）
+    # 开放注册：False 时 /auth/register 仅 admin 可用（内部平台建议关闭）；
+    # 打开时自助注册的账号为"待审批"（status=pending），不属于任何团队，由管理员审批后才能登录
     ALLOW_OPEN_REGISTER: bool = False
+
+    # 登录失败锁定：连续失败 LOGIN_MAX_FAILURES 次锁定 LOGIN_LOCK_MINUTES 分钟
+    LOGIN_MAX_FAILURES: int = 5
+    LOGIN_LOCK_MINUTES: int = 15
+
+    # 可信反向代理（逗号分隔的 IP 或 CIDR，如 "127.0.0.1,10.0.0.0/8"）。
+    # 只有请求的直接来源在名单内时才读取 X-Forwarded-For，否则一律用 TCP 对端地址（防伪造来源 IP）。
+    TRUSTED_PROXIES: str = ""
 
     # Redis（Wave D：分布式模式基础设施；TaskStateStore 心跳、Crawlo 分布式队列）
     REDIS_URL: Optional[str] = None  # e.g. redis://127.0.0.1:6379/0

@@ -13,7 +13,9 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_admin
+from app.core.dependencies import require
+from app.core.audit import audit_action
+from app.core.permissions import Perm
 from app.core.time_utils import cn_now
 from app.models import (
     User, AlertRule, AlertRecord, AlertChannel,
@@ -65,7 +67,7 @@ class AlertChannelUpdate(BaseModel):
 async def list_rules(
     enabled: Optional[bool] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.ALERT_READ)),
 ):
     q = db.query(AlertRule)
     if enabled is not None:
@@ -74,10 +76,11 @@ async def list_rules(
 
 
 @router.post("/rules", status_code=201)
+@audit_action("alert.rule.create", "alert_rule")
 async def create_rule(
     data: AlertRuleCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_ALERTS)),
 ):
     try:
         rule_type = AlertRuleType(data.rule_type)
@@ -98,19 +101,16 @@ async def create_rule(
     db.add(rule)
     db.commit()
     db.refresh(rule)
-    from app.services.audit_service import record_audit
-    record_audit("POST", "/alerts/rules", user_id=current_user.id, username=current_user.username,
-                 resource_type="alert_rule", resource_id=str(rule.id), resource_name=rule.name,
-                 detail=f"type={rule.rule_type.value}, severity={rule.severity.value}")
     return _serialize_rule(rule)
 
 
 @router.put("/rules/{rule_id}")
+@audit_action("alert.rule.update", "alert_rule")
 async def update_rule(
     rule_id: int,
     data: AlertRuleUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_ALERTS)),
 ):
     rule = db.query(AlertRule).get(rule_id)
     if not rule:
@@ -125,20 +125,17 @@ async def update_rule(
 
 
 @router.delete("/rules/{rule_id}")
+@audit_action("alert.rule.delete", "alert_rule")
 async def delete_rule(
     rule_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_ALERTS)),
 ):
     rule = db.query(AlertRule).get(rule_id)
     if not rule:
         raise HTTPException(404, "规则不存在")
-    rule_name = rule.name
     db.delete(rule)
     db.commit()
-    from app.services.audit_service import record_audit
-    record_audit("DELETE", f"/alerts/rules/{rule_id}", user_id=current_user.id, username=current_user.username,
-                 resource_type="alert_rule", resource_id=str(rule_id), resource_name=rule_name)
     return {"message": "规则已删除"}
 
 
@@ -152,7 +149,7 @@ async def list_records(
     skip: int = 0,
     limit: int = 50,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.ALERT_READ)),
 ):
     from app.core.pagination import clamp_pagination
     skip, limit = clamp_pagination(skip, limit, default_limit=50)
@@ -167,10 +164,11 @@ async def list_records(
 
 
 @router.post("/records/{record_id}/acknowledge")
+@audit_action("alert.record.acknowledge", "alert_record")
 async def acknowledge_record(
     record_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.ALERT_WRITE)),
 ):
     record = db.query(AlertRecord).get(record_id)
     if not record:
@@ -187,7 +185,7 @@ async def acknowledge_record(
 @router.get("/channels")
 async def list_channels(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.ALERT_READ)),
 ):
     from app.core.access import is_admin
     # webhook_url 常常自带访问令牌（钉钉 access_token、飞书 hook id 等），非管理员只看脱敏值
@@ -199,10 +197,11 @@ async def list_channels(
 
 
 @router.post("/channels", status_code=201)
+@audit_action("alert.channel.create", "alert_channel")
 async def create_channel(
     data: AlertChannelCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_ALERTS)),
 ):
     try:
         ch_type = AlertChannelType(data.channel_type)
@@ -216,11 +215,12 @@ async def create_channel(
 
 
 @router.put("/channels/{channel_id}")
+@audit_action("alert.channel.update", "alert_channel")
 async def update_channel(
     channel_id: int,
     data: AlertChannelUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_ALERTS)),
 ):
     ch = db.query(AlertChannel).get(channel_id)
     if not ch:
@@ -232,10 +232,11 @@ async def update_channel(
 
 
 @router.delete("/channels/{channel_id}")
+@audit_action("alert.channel.delete", "alert_channel")
 async def delete_channel(
     channel_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_ALERTS)),
 ):
     ch = db.query(AlertChannel).get(channel_id)
     if not ch:

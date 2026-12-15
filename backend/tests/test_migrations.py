@@ -101,7 +101,8 @@ def _write_versions(engine, versions):
 def _legacy_like_metadata(drop_tables=(), drop_columns=(), strip_fk_tables=(), drop_indexes=(),
                           extra_tables=(), type_overrides=None):
     """按基线结构（v3_baseline，不随模型变化）复制一份 MetaData，再删改一部分，模拟旧链建出的存量结构。
-    不能用当前模型：基线之后的迁移改过的结构不属于旧链。"""
+
+    存量库停在旧链上，结构最多与基线一致；基线之后的迁移（p1_accounts 等）由切换后的 upgrade head 执行。"""
     md = sa.MetaData()
     for table in migrate.baseline_metadata().sorted_tables:
         if table.name in drop_tables:
@@ -184,8 +185,8 @@ def test_bigint_primary_key_autoincrements(new_engine):
     engine = new_engine()
     _upgrade(engine)
     with engine.begin() as conn:
-        conn.execute(sa.text("INSERT INTO team (name) VALUES ('a')"))
-        conn.execute(sa.text("INSERT INTO team (name) VALUES ('b')"))
+        conn.execute(sa.text("INSERT INTO team (name, slug) VALUES ('a', 'a')"))
+        conn.execute(sa.text("INSERT INTO team (name, slug) VALUES ('b', 'b')"))
         assert [r[0] for r in conn.execute(sa.text("SELECT id FROM team ORDER BY id"))] == [1, 2]
 
 
@@ -220,7 +221,7 @@ def test_migrate_empty_db_upgrades_to_head(new_engine):
 def test_migrate_switches_legacy_db_without_drift(new_engine):
     """旧链 heads + 结构与基线一致：直接改记 alembic_version。"""
     engine = new_engine()
-    migrate.baseline_metadata().create_all(engine)  # 旧链 heads 对应的是基线结构
+    migrate.baseline_metadata().create_all(engine)
     _write_versions(engine, LEGACY_HEADS)
     _seed_rows(engine)
 

@@ -100,45 +100,53 @@ def pytest_sessionfinish(session, exitstatus):
 # ---------------------------------------------------------------------------
 # 3) 种子数据
 # ---------------------------------------------------------------------------
-ADMIN = {"username": "admin", "password": "admin-pass-123"}
-USER_A = {"username": "alice", "password": "alice-pass-123"}   # 属于团队 A
-USER_B = {"username": "bob", "password": "bob-pass-123"}       # 属于团队 B
+ADMIN = {"username": "admin", "password": "admin-pass-123"}   # 平台管理员（is_superuser）
+USER_A = {"username": "alice", "password": "alice-pass-123"}   # 团队 A 的 maintainer
+USER_B = {"username": "bob", "password": "bob-pass-123"}       # 团队 B 的 maintainer
 
 # bcrypt 默认 12 轮，每次约 0.2s；测试用 4 轮并在整个会话里只算一次
 _HASHES = {
     u["username"]: bcrypt.hashpw(u["password"].encode(), bcrypt.gensalt(rounds=4)).decode()
     for u in (ADMIN, USER_A, USER_B)
 }
+FAST_HASH_CACHE = {}
+
+
+def fast_hash(password: str) -> str:
+    """测试里建用户用的 4 轮 bcrypt 哈希（同一口令只算一次）"""
+    if password not in FAST_HASH_CACHE:
+        FAST_HASH_CACHE[password] = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=4)).decode()
+    return FAST_HASH_CACHE[password]
 
 
 def _seed(db):
-    """两个团队、admin / user 两个角色、一个管理员和两个分属不同团队的普通用户。"""
-    admin_role = models.Role(name="admin", description="系统管理员")
-    user_role = models.Role(name="user", description="普通用户")
-    team_a = models.Team(name="团队A")
-    team_b = models.Team(name="团队B")
-    db.add_all([admin_role, user_role, team_a, team_b])
+    """两个团队；平台管理员 admin（团队 A 的 owner）；alice、bob 分别是团队 A、B 的 maintainer。"""
+    from app.core.permissions import TeamRole
+    team_a = models.Team(name="团队A", slug="team-a")
+    team_b = models.Team(name="团队B", slug="team-b")
+    db.add_all([team_a, team_b])
     db.flush()
 
     plan = [
-        (ADMIN, admin_role, team_a, "admin"),
-        (USER_A, user_role, team_a, "member"),
-        (USER_B, user_role, team_b, "member"),
+        (ADMIN, True, team_a, TeamRole.OWNER),
+        (USER_A, False, team_a, TeamRole.MAINTAINER),
+        (USER_B, False, team_b, TeamRole.MAINTAINER),
     ]
     ids = {"team_a": team_a.id, "team_b": team_b.id}
-    for spec, role, team, team_role in plan:
+    for spec, superuser, team, team_role in plan:
         user = models.User(
             username=spec["username"],
             email=f"{spec['username']}@example.com",
             password_hash=_HASHES[spec["username"]],
             full_name=spec["username"].title(),
-            is_active=True,
+            is_superuser=superuser,
         )
-        user.roles = [role]
         db.add(user)
         db.flush()
         db.add(models.TeamMember(user_id=user.id, team_id=team.id, role=team_role))
         ids[spec["username"]] = user.id
+    # 团队 B 也需要一个 owner（bob 是 maintainer）
+    db.add(models.TeamMember(user_id=ids["admin"], team_id=team_b.id, role=TeamRole.OWNER))
     db.commit()
     return ids
 
@@ -233,6 +241,28 @@ def user2_token(login):
 def auth(token):
     """Authorization 请求头。"""
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def make_member(db_session, login):
+    """make_member(team_id, role, username=None, password='member-pass-123') -> (user_id, token)
+
+    在团队里建一个指定角色的成员并登录。role 为 None 时不加入任何团队。"""
+    counter = {"n": 0}
+
+    def _make(team_id, role, username=None, password="member-pass-123"):
+        counter["n"] += 1
+        username = username or f"{getattr(role, 'value', role) or 'nobody'}{counter['n']}"
+        user = models.User(username=username, password_hash=fast_hash(password))
+        db_session.add(user)
+        db_session.flush()
+        if role is not None:
+            db_session.add(models.TeamMember(user_id=user.id, team_id=team_id, role=role))
+        db_session.commit()
+        resp = login(username, password)
+        assert resp.status_code == 200, resp.text
+        return user.id, resp.json()["access_token"]
+    return _make
 
 
 @pytest.fixture

@@ -263,13 +263,33 @@ app.add_middleware(
 from app.middleware.metrics import MetricsMiddleware
 app.add_middleware(MetricsMiddleware)
 
+# 审计中间件（V3 P1）：分配 request_id；写接口成功但未显式记审计时兜底补记；鉴权拒绝记 denied
+from app.core.audit import AuditMiddleware
+app.add_middleware(AuditMiddleware)
+
+
+# 带错误码的异常：{"detail": 说明, "code": 错误码}（如 password_change_required、account_locked）
+from fastapi import Request as _Request
+from fastapi.responses import JSONResponse as _JSONResponse
+from app.core.dependencies import ApiError
+
+
+@app.exception_handler(ApiError)
+async def _api_error_handler(request: _Request, exc: ApiError):
+    return _JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=exc.headers,
+    )
+
 # ====== 路由注册 ======
 
 # 认证与用户/团队管理
-from app.api.v1 import auth, users, teams
+from app.api.v1 import auth, users, teams, tokens
 app.include_router(auth.router, prefix=settings.API_PREFIX)
 app.include_router(users.router, prefix=settings.API_PREFIX)
 app.include_router(teams.router, prefix=settings.API_PREFIX)
+app.include_router(tokens.router, prefix=settings.API_PREFIX)
 
 # 项目管理
 from app.api.v1 import projects
@@ -318,18 +338,40 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
 
 
+def _metrics_auth_status(authorization: str, ip: str) -> int:
+    """/metrics 鉴权：与 REST 同一个 authenticate_token（JWT 或 API Token），需要 metrics:read。
+    返回 HTTP 状态码（200 表示放行）。在线程里执行（同步数据库访问）。"""
+    from app.core.auth import AuthError, authenticate_token
+    from app.core.database import SessionLocal
+    from app.core.permissions import Perm
+
+    token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+    db = SessionLocal()
+    try:
+        try:
+            principal = authenticate_token(db, token, ip=ip)
+        except AuthError:
+            return 401
+        if principal.user.must_change_password:
+            return 403
+        return 200 if principal.has(Perm.METRICS_READ) else 403
+    finally:
+        db.close()
+
+
 class MetricsAuthMiddleware(BaseHTTPMiddleware):
-    """/metrics 鉴权：校验 Authorization: Bearer <JWT>，未授权返回 401"""
+    """/metrics 鉴权：Authorization: Bearer <JWT 或 cpt_ API Token>，需要 metrics:read"""
 
     async def dispatch(self, request, call_next):
         path = request.url.path
         if path == "/metrics" or path.startswith("/metrics/"):
-            auth = request.headers.get("Authorization", "")
-            from app.core.security import decode_access_token
-            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            payload = decode_access_token(token) if token else None
-            if not payload or not payload.get("sub"):
+            from app.core.auth import client_ip
+            code = await asyncio.to_thread(
+                _metrics_auth_status, request.headers.get("Authorization", ""), client_ip(request))
+            if code == 401:
                 return PlainTextResponse("Unauthorized", status_code=401)
+            if code != 200:
+                return PlainTextResponse("Forbidden: metrics:read required", status_code=403)
         return await call_next(request)
 
 

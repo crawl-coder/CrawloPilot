@@ -9,7 +9,9 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_admin
+from app.core.dependencies import require
+from app.core.audit import audit_action
+from app.core.permissions import Perm
 from app.models import User
 from app.services.server_service import ServerService
 
@@ -55,10 +57,11 @@ class AgentBatchDeployRequest(BaseModel):
 # ==================== API ====================
 
 @router.post("/batch-deploy-agent")
+@audit_action("server.agent.deploy", "server")
 async def batch_deploy_agent(
     data: AgentBatchDeployRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """批量一键部署 Agent（复用各服务器 SSH 通道，逐台报告结果）"""
     from app.services.agent_deploy_service import batch_deploy_agents
@@ -71,10 +74,11 @@ async def batch_deploy_agent(
 
 
 @router.post("")
+@audit_action("server.create", "server")
 async def create_server(
     data: ServerCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """创建服务器（创建后自动探测）"""
     try:
@@ -99,7 +103,7 @@ async def list_servers(
     skip: int = 0,
     limit: int = 20,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.NODE_READ)),
 ):
     """服务器列表（分页 + 关键字 + 状态筛选）"""
     from app.core.pagination import clamp_pagination
@@ -123,7 +127,7 @@ async def list_servers(
 async def get_server(
     server_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.NODE_READ)),
 ):
     """服务器详情"""
     service = ServerService(db)
@@ -134,11 +138,12 @@ async def get_server(
 
 
 @router.put("/{server_id}")
+@audit_action("server.update", "server")
 async def update_server(
     server_id: int,
     data: ServerUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """更新服务器基本信息"""
     try:
@@ -158,10 +163,11 @@ async def update_server(
 
 
 @router.delete("/{server_id}")
+@audit_action("server.delete", "server")
 async def delete_server(
     server_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """删除服务器（无在线通道时）"""
     try:
@@ -174,10 +180,11 @@ async def delete_server(
 
 
 @router.post("/{server_id}/probe")
+@audit_action("server.probe", "server")
 async def probe_server(
     server_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """重新探测服务器"""
     try:
@@ -188,10 +195,11 @@ async def probe_server(
 
 
 @router.post("/{server_id}/maintenance")
+@audit_action("server.maintenance", "server")
 async def enter_maintenance(
     server_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """服务器进入维护（先排空 Docker 通道）"""
     service = ServerService(db)
@@ -201,10 +209,11 @@ async def enter_maintenance(
 
 
 @router.post("/{server_id}/recover")
+@audit_action("server.recover", "server")
 async def exit_maintenance(
     server_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """服务器退出维护（重新探测通道并聚合状态）"""
     service = ServerService(db)
@@ -217,7 +226,7 @@ async def exit_maintenance(
 async def list_server_nodes(
     server_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require(Perm.NODE_READ)),
 ):
     """服务器下的执行通道列表"""
     service = ServerService(db)
@@ -246,11 +255,12 @@ async def list_server_nodes(
 
 
 @router.post("/{server_id}/nodes")
+@audit_action("server.node.create", "server")
 async def create_server_node(
     server_id: int,
     data: ServerChannelCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
 ):
     """在服务器下创建执行通道"""
     service = ServerService(db)
