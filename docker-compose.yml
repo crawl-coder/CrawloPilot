@@ -5,8 +5,14 @@
 #   docker compose up -d --build
 #   # 需要 Crawlo 分布式模式时，再启用 Redis（并在 .env 中设置 REDIS_PASSWORD 与 REDIS_URL）：
 #   docker compose --profile distributed up -d
+#   # 需要在本机运行爬虫（取代旧的本地执行器）时，启用本机 Agent：
+#   docker compose --profile local-agent up -d
 #
-# 启动顺序：mysql（健康）→ migrate（一次性，成功退出）→ api-server（健康）→ frontend
+# 服务（V3 P2 进程拆分，docs/designs/production-deployment.md）：
+#   mysql → migrate（一次性）→ api-server（PROCESS_ROLE=api，健康 = /readyz）→ frontend
+#                            → scheduler（PROCESS_ROLE=scheduler，单副本，健康 = 心跳文件）
+#                            → [local-agent profile] setup-local-agent（一次性）→ local-agent
+#   [distributed profile] redis
 # 要求 Docker Compose v2.20+（depends_on 的 required: false）。
 #
 # 说明：
@@ -80,14 +86,17 @@ services:
     networks:
       - crawlopilot-network
     restart: "no"
+    healthcheck:
+      disable: true
 
-  # FastAPI 后端
+  # FastAPI 后端（只提供 HTTP API；调度器与周期任务在 scheduler 服务里）
   api-server:
     build: *backend-build
     image: crawlopilot-backend:local
     env_file: .env
     environment:
       <<: *backend-env
+      PROCESS_ROLE: api
     volumes:
       - uploads:/data/uploads
     depends_on:
@@ -102,12 +111,102 @@ services:
       - crawlopilot-network
     restart: unless-stopped
     healthcheck:
-      # 镜像里没有 curl，用 python 标准库探测
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/health', timeout=5)"]
+      # 就绪：数据库可用 + 迁移版本等于代码的 head（镜像里没有 curl，用 python 标准库探测）
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/readyz', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 20s
+
+  # 调度进程（同一镜像，不提供 HTTP）：APScheduler + MySQL 选主锁 + 每 15 秒从 DB 增量同步调度定义；
+  # 运行回收（reaper）、代码包回收、节点健康检查、任务日志清理、数据治理。只运行一个副本。
+  # 需要 uploads 卷：调度触发时打包爬虫代码、回收代码包 / 日志 / 工作目录。
+  scheduler:
+    build: *backend-build
+    image: crawlopilot-backend:local
+    command: ["python", "-m", "app.worker"]
+    env_file: .env
+    environment:
+      <<: *backend-env
+      PROCESS_ROLE: scheduler
+      SCHEDULER_HEARTBEAT_FILE: /tmp/crawlopilot-scheduler.heartbeat
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      mysql:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+        required: false
+    networks:
+      - crawlopilot-network
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      # 进程存活 + 心跳文件（每轮同步写入，含是否为选主的主实例）不超过 60 秒
+      test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # 本机 Agent 的注册令牌（一次性，profile local-agent）：确保库里有一台本机服务器（server.is_local），
+  # 未注册时生成注册令牌写入共享卷 local-agent-state；已注册时什么都不写。幂等，每次 up 都会跑一遍。
+  # Agent 状态卷丢失后：docker compose run --rm setup-local-agent python scripts/setup_local_agent.py \
+  #   --token-file /var/lib/crawlo-agent/enroll_token --reenroll
+  setup-local-agent:
+    build: *backend-build
+    image: crawlopilot-backend:local
+    profiles: ["local-agent"]
+    command: ["python", "scripts/setup_local_agent.py", "--token-file", "/var/lib/crawlo-agent/enroll_token"]
+    env_file: .env
+    environment:
+      <<: *backend-env
+      BACKGROUND_TASKS_ENABLED: "false"
+    volumes:
+      - local-agent-state:/var/lib/crawlo-agent
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - crawlopilot-network
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  # 本机 Agent（可选，profile local-agent）：取代旧的本地执行器。"本地"运行（不选服务器）在它在线时
+  # 变为它的 Agent v1 运行（仍需 LOCAL_EXECUTOR_ENABLED=true 且仅管理员；LOCAL_EXECUTION_MODE=legacy 可强制旧执行器）。
+  # 独立镜像（agent/Dockerfile），非 root；只通过 HTTP 访问 api-server：
+  # 不挂载控制面的 .env、不挂 docker.sock、不接触 MySQL。
+  #   docker compose --profile local-agent up -d
+  local-agent:
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+    image: crawlopilot-agent:local
+    profiles: ["local-agent"]
+    environment:
+      CRAWLO_AGENT_SLOTS: ${LOCAL_AGENT_SLOTS:-2}
+    volumes:
+      - local-agent-state:/var/lib/crawlo-agent
+    depends_on:
+      setup-local-agent:
+        condition: service_completed_successfully
+      api-server:
+        condition: service_healthy
+    networks:
+      - crawlopilot-network
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      # Agent 每次心跳被控制面接受后更新 <state-dir>/heartbeat（Unix 秒）
+      test: ["CMD", "python", "-c", "import sys,time; sys.exit(0 if time.time()-float(open('/var/lib/crawlo-agent/heartbeat').read())<90 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
 
   # Redis（可选）：只在 Crawlo 分布式模式（single/multi_node_distributed）与任务心跳存储中使用；
   # 未配置 REDIS_URL 时平台退化为 standalone，不影响单机任务。
@@ -157,6 +256,8 @@ volumes:
   mysql-data:
   redis-data:
   uploads:
+  # 本机 Agent 状态目录（节点令牌、代码包缓存、venv、运行目录、心跳文件）；setup-local-agent 在这里写注册令牌
+  local-agent-state:
 
 networks:
   crawlopilot-network:

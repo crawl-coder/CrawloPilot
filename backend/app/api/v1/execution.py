@@ -119,7 +119,8 @@ async def create_and_execute_task(
         target=task.target,
         created_at=task.created_at,
         started_at=task.started_at,
-        finished_at=task.finished_at
+        finished_at=task.finished_at,
+        hint=result.get("hint"),
     )
 
 

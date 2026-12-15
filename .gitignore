@@ -67,3 +67,6 @@ backend/note.txt
 
 # 备份产物（scripts/backup_database.sh）
 backups/
+
+# 本机 Agent 状态目录（start-dev.sh --with-local-agent）
+.local-agent/

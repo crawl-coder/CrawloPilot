@@ -619,12 +619,18 @@ def _spider_has_room(db, run: TaskInstance) -> bool:
 
 
 def candidate_filter(server: Server):
-    """可被该服务器领取的 QUEUED 运行（协议文档 6.1）"""
-    target = or_(
-        TaskInstance.server_id == server.id,
-        and_(TaskInstance.server_id.is_(None), TaskInstance.node_id.is_(None),
-             TaskInstance.deploy_mode == DeployMode.AGENT),
-    )
+    """可被该服务器领取的 QUEUED 运行（协议文档 6.1）。
+
+    本机服务器（is_local，跑在控制面所在机器上）只领取明确指定给它的运行，不参与标签 / 任意目标的匹配
+    （它等同于本地执行器，仅管理员可用，见 run_service）。"""
+    if server.is_local:
+        target = TaskInstance.server_id == server.id
+    else:
+        target = or_(
+            TaskInstance.server_id == server.id,
+            and_(TaskInstance.server_id.is_(None), TaskInstance.node_id.is_(None),
+                 TaskInstance.deploy_mode == DeployMode.AGENT),
+        )
     conds = [TaskInstance.status == S.PENDING, TaskInstance.claimed_at.is_(None), target]
     if server.team_id is not None:
         conds.append(TaskInstance.team_id == server.team_id)

@@ -6,8 +6,9 @@
 > 管理服务器部署在云服务器 A（公网 IP），节点服务器 B-G 通过 SSH / Docker / Agent
 > 三种通道接入。本文描述平台部署（docker compose）、架构、通信机制、凭证体系与安全规范。
 >
-> 当前为 V3 P0 止血版，仍不适合让不可信用户登录；已知问题与重构计划见
-> [V3 重构计划](../v3-refactor-plan.md)。
+> 当前为 V3 P2：控制面拆分为 api-server / scheduler 进程，可选本机 Agent 取代本地执行器（第 0 节）。
+> 仍不适合让不可信用户登录；已知问题与重构计划见 [V3 重构计划](../v3-refactor-plan.md)，
+> 升级步骤见 [upgrade-v3-p2](../releases/upgrade-v3-p2.md)。
 
 ---
 
@@ -17,16 +18,26 @@
 
 ### 0.1 服务
 
-| 服务 | 说明 | 对外端口 |
-|------|------|----------|
-| `mysql` | MySQL 8，数据在命名卷 `mysql-data` | 无（只在内部网络） |
-| `migrate` | 一次性：迁移 + 初始化，成功后退出 | 无 |
-| `api-server` | FastAPI 后端，非 root 运行；代码与日志在命名卷 `uploads`（`/data/uploads`） | 无（经 nginx 访问） |
-| `frontend` | nginx：静态文件 + 反向代理 `/api/`、`/ws/` | `${FRONTEND_PORT:-8080}` |
-| `redis` | 可选（`distributed` profile），带 `requirepass` | 无 |
+V3 P2 起控制面按进程角色拆分（`PROCESS_ROLE`，见 0.7）：HTTP API 与调度 / 周期任务分别运行；
+在控制面所在机器上运行爬虫改由可选的**本机 Agent**（Agent v1）完成，取代旧的本地执行器（见 0.8）。
 
-启动顺序：`mysql`（健康）→ `migrate`（成功完成）→ `api-server`（健康）→ `frontend`。
+| 服务 | 镜像 | 说明 | 对外端口 | 健康检查 |
+|------|------|------|----------|----------|
+| `mysql` | `mysql:8.0` | 数据在命名卷 `mysql-data` | 无（只在内部网络） | `mysqladmin ping` |
+| `migrate` | 后端 | 一次性：迁移 + 初始化，成功后退出 | 无 | 无 |
+| `api-server` | 后端 | FastAPI，`PROCESS_ROLE=api`：只提供 HTTP API；非 root；代码与日志在命名卷 `uploads`（`/data/uploads`） | 无（经 nginx 访问） | `GET /readyz` |
+| `scheduler` | 后端 | `python -m app.worker`，`PROCESS_ROLE=scheduler`：调度器 + 周期任务，不提供 HTTP；**单副本**；挂 `uploads` | 无 | `python -m app.worker --healthcheck`（心跳文件） |
+| `frontend` | nginx | 静态文件 + 反向代理 `/api/`、`/ws/` | `${FRONTEND_PORT:-8080}` | `wget /` |
+| `redis` | `redis:7-alpine` | 可选（`distributed` profile），带 `requirepass` | 无 | `redis-cli ping` |
+| `setup-local-agent` | 后端 | 可选（`local-agent` profile）一次性：确保本机服务器存在、未注册时把注册令牌写入卷 `local-agent-state` | 无 | 无 |
+| `local-agent` | `agent/Dockerfile` | 可选（`local-agent` profile）：本机 Agent v1，非 root（`crawlo-agent`），状态目录为命名卷 `local-agent-state` | 无 | `<state-dir>/heartbeat` 不超过 90 秒 |
+
+启动顺序：`mysql`（健康）→ `migrate`（成功完成）→ `api-server`（健康）与 `scheduler` → `frontend`；
+启用 `local-agent` profile 时另有 `migrate` → `setup-local-agent`（成功完成）→ `local-agent`（并等待 `api-server` 健康）。
 健康检查都不依赖 curl（后端用 python 标准库，nginx 用 busybox wget）。
+
+`local-agent` 与控制面隔离：**不挂载控制面的 `.env`、不挂 `docker.sock`、不连接 MySQL**，只通过内部网络的
+`http://api-server:18000` 访问 Agent 协议接口；它拿到的只有自己的节点令牌（状态卷里）。
 
 ### 0.2 步骤
 
@@ -38,6 +49,8 @@ cp .env.example .env
 #   MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、INITIAL_ADMIN_PASSWORD
 docker compose up -d --build
 docker compose ps            # migrate 应为 exited (0)，其余 healthy
+# 可选：本机 Agent（见 0.8）
+docker compose --profile local-agent up -d --build
 ```
 
 用 `admin` 与 `INITIAL_ADMIN_PASSWORD` 登录 `http://A:8080`。升级：`git pull && docker compose up -d --build`
@@ -54,8 +67,8 @@ docker compose ps            # migrate 应为 exited (0)，其余 healthy
    （先用 `python scripts/migrate.py --check` 查看）；
 3. 幂等运行 `init_db.py`（默认团队、角色、管理员）。
 
-任何一步失败都以非 0 退出，`api-server` 不会启动；用 `docker compose logs migrate` 查看原因。
-`api-server` 启动时不再 `create_all`，迁移版本不是当前 head 时只打 WARNING。
+任何一步失败都以非 0 退出，`api-server` / `scheduler` 不会启动；用 `docker compose logs migrate` 查看原因。
+`api-server` 启动时不再 `create_all`，迁移版本不是当前 head 时打 WARNING，且 `/readyz` 返回 503（compose 健康检查不通过）。
 详见 [docs/guides/migrations.md](../guides/migrations.md)。
 
 ### 0.4 nginx
@@ -90,6 +103,66 @@ BACKUP_MODE=compose ./scripts/backup_database.sh
 > **密钥丢失 = 凭据不可恢复。** 库中 SSH 密码 / 私钥与 Git 凭据都用 `CREDENTIAL_ENCRYPTION_KEY` 加密。
 > 备份脚本不会备份密钥本身（也不再复制 `.env`），只记录 SHA-256 前 8 位指纹；
 > 请把密钥与备份分开保存，恢复时核对指纹。
+
+### 0.7 进程角色与健康接口（V3 P2）
+
+`PROCESS_ROLE`（默认 `all`，保持单进程部署兼容）：
+
+| 角色 | HTTP API | 调度器（APScheduler + 选主锁 + DB 同步） | reaper / 代码包回收 / 节点健康检查 / 日志清理 / 数据治理 | 告警引擎（事件订阅） |
+|---|---|---|---|---|
+| `all` | 是 | 是 | 是 | 是 |
+| `api` | 是 | 否 | 否 | 是 |
+| `scheduler` | 否 | 是 | 是 | 是 |
+
+- 调度定义（创建 / 修改 / 启停 / 删除）由 api 进程**只写库**（并按触发器算好 `next_run_time`）；调度进程每
+  `SCHEDULER_SYNC_INTERVAL_SECONDS`（默认 15）秒按 `updated_at` 增量同步，并比对启用中的调度 ID 感知删除 / 停用，
+  所以修改最多延迟一个同步周期生效。"立即执行"在 api 进程直接创建运行，不经调度器。
+- 选主：MySQL `GET_LOCK('crawlopilot_scheduler_leader')`。备实例每个同步周期重试，主实例退出（锁连接断开）后接管；
+  但周期任务（reaper 等）没有选主，**scheduler 只运行一个副本**。
+- 告警引擎是进程内事件订阅，所有角色都注册（Agent 上报的终态在 api 进程、reaper 判定的 LOST 在调度进程）。
+- 调度进程里没有本机 Agent 时，"本地"目标的调度触发会失败（旧本地执行器的停止 / 日志依赖 api 进程），
+  请部署本机 Agent 或给调度选择服务器。
+
+健康接口：
+
+| 接口 | 含义 |
+|---|---|
+| `GET /livez` | 进程存活（不访问依赖） |
+| `GET /readyz` | 数据库可用 + `alembic_version` 等于代码期望的 head；本进程运行调度器（`all`）时另检查同步循环没有停摆（返回 `leader`）。不就绪 503 |
+| `GET /health` | 兼容保留（数据库 / Redis 连接状态） |
+
+调度进程不提供 HTTP：`python -m app.worker --healthcheck` 检查心跳文件（`SCHEDULER_HEARTBEAT_FILE`，
+每个同步周期写入，含是否为主实例）不超过 `max(30, 3 × 同步周期)` 秒。
+
+### 0.8 本机 Agent（可选，取代本地执行器）
+
+```bash
+# .env：允许"本地"运行（仍然仅管理员）；LOCAL_EXECUTION_MODE 默认 agent
+LOCAL_EXECUTOR_ENABLED=true
+docker compose --profile local-agent up -d --build
+docker compose ps            # setup-local-agent 应为 exited (0)，local-agent healthy
+```
+
+- `setup-local-agent` 运行 `backend/scripts/setup_local_agent.py`：库里没有本机服务器（`server.is_local=true`）就创建
+  （名称 `LOCAL_AGENT_SERVER_NAME`，默认 `local`，全平台共享）；还没注册时生成注册令牌写到
+  `local-agent-state` 卷的 `enroll_token`（0600）；已注册时什么都不写。幂等，每次 `up` 都会执行。
+- `local-agent` 首次启动用注册令牌换节点令牌（之后删除令牌文件），然后像远程服务器一样心跳、领取运行。
+- 运行目标为"本地"（不选服务器 / 节点）时：`LOCAL_EXECUTOR_ENABLED=true` 且操作者是平台管理员（P0 限制不变），
+  `LOCAL_EXECUTION_MODE=agent`（默认）且本机服务器在线（`agent_state=online`、心跳未超过
+  `AGENT_OFFLINE_AFTER_SECONDS`、`admin_state=active`）→ 创建目标为本机服务器的 v1 运行；否则回退旧本地执行器，
+  响应带 `hint` 建议部署本机 Agent。`LOCAL_EXECUTION_MODE=legacy` 强制旧执行器。
+- 本机服务器只有平台管理员能作为目标（显式 `server_id` 也一样），且**不参与标签 / 任意目标的匹配**——它跑在控制面
+  所在机器上，等同于本地执行器。
+- `local-agent-state` 卷丢失（Agent 没有节点令牌）而库里已注册时，重新签发：
+
+  ```bash
+  docker compose run --rm setup-local-agent python scripts/setup_local_agent.py \
+    --token-file /var/lib/crawlo-agent/enroll_token --reenroll
+  docker compose --profile local-agent up -d
+  ```
+
+本地开发：`./start-dev.sh --with-scheduler`（调度进程以子进程运行，后端 `PROCESS_ROLE=api`）、
+`./start-dev.sh --with-local-agent`（本机 Agent 子进程，状态目录 `.local-agent/`）。不带选项时行为不变。
 
 ---
 

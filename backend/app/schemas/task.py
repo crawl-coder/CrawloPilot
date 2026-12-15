@@ -46,7 +46,8 @@ class TaskResponse(BaseModel):
     finished_at: Optional[datetime] = None
     duration: Optional[float] = None
     error_message: Optional[str] = None
-    
+    hint: Optional[str] = None  # 创建时的提示（如"本地运行使用旧执行器，建议部署本机 Agent"）
+
     class Config:
         from_attributes = True
 

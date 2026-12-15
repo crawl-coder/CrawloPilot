@@ -1,9 +1,6 @@
 from contextlib import asynccontextmanager
 import logging
 import asyncio
-import os
-import time
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,120 +19,10 @@ logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-def _run_node_health_check():
-    """节点健康检查（在后台线程执行，避免同步探测阻塞事件循环）"""
-    from app.core.database import SessionLocal
-    from app.services.node_service import NodeService
-    from app.services.server_service import ServerService
-    db = SessionLocal()
-    try:
-        NodeService(db).check_all_nodes_health_light()
-        ServerService(db).aggregate_all_servers()
-    finally:
-        db.close()
-
-
-async def _run_reaper_loop():
-    """V3 P1 运行回收（app/services/run_reaper.py）：心跳超期 → LOST、排队 / 准备超时 → FAILED、
-    STOPPING 宽限期收敛。首轮即启动对账（取代原 task_reconciler 只在启动时跑一次的逻辑）。"""
-    from app.services.run_reaper import RunReaper
-    reaper = RunReaper()
-    while True:
-        try:
-            await asyncio.to_thread(reaper.tick)
-        except Exception as e:
-            logger.warning(f"运行回收（reaper）失败: {e}")
-        await asyncio.sleep(max(5, settings.RUN_REAPER_INTERVAL_SECONDS))
-
-
-async def _artifact_gc_loop():
-    """代码包（code_revision）按引用计数 + 保留天数回收；顺带清理终态任务工作目录与过期 event_outbox"""
-    while True:
-        try:
-            from app.services.run_reaper import gc_tick
-            await asyncio.to_thread(gc_tick)
-        except Exception as e:
-            logger.warning(f"代码包回收失败: {e}")
-        await asyncio.sleep(max(60, settings.ARTIFACT_GC_INTERVAL_SECONDS))
-
-
-async def _node_health_monitor_loop():
-    """后台节点健康检查：每 60 秒轻量探活一次"""
-    while True:
-        try:
-            await asyncio.to_thread(_run_node_health_check)
-        except Exception as e:
-            logger.warning(f"节点健康检查失败: {e}")
-        await asyncio.sleep(60)
-
-
-async def _task_log_cleanup_loop():
-    """任务日志保留清理：默认保留 30 天，可用 TASK_LOG_RETENTION_DAYS 配置（0 关闭）"""
-    while True:
-        try:
-            retention_days = int(os.environ.get("TASK_LOG_RETENTION_DAYS", "30"))
-            if retention_days > 0:
-                logs_dir = Path(settings.UPLOAD_DIR) / "_task_logs"
-                if logs_dir.is_dir():
-                    cutoff = time.time() - retention_days * 86400
-                    removed = 0
-                    for f in logs_dir.glob("task_*.log"):
-                        try:
-                            if f.stat().st_mtime < cutoff:
-                                f.unlink()
-                                removed += 1
-                        except OSError:
-                            continue
-                    if removed:
-                        logger.info(f"任务日志清理: 删除 {removed} 个超过 {retention_days} 天的日志")
-        except Exception as e:
-            logger.warning(f"任务日志清理失败: {e}")
-        await asyncio.sleep(86400)
-
-
-def _run_maintenance():
-    """日常维护：任务记录保留清理 + Docker 任务镜像 GC"""
-    from app.services.maintenance_service import (
-        cleanup_task_records,
-        cleanup_docker_images,
-    )
-    cleanup_task_records()
-    cleanup_docker_images()
-
-
 def _warn_if_schema_outdated():
     """库的 alembic_version 不是当前代码的 head 时告警（未运行 scripts/migrate.py）。"""
-    try:
-        from alembic.config import Config
-        from alembic.script import ScriptDirectory
-        from sqlalchemy import inspect, text
-        from app.core.database import engine
-
-        backend_dir = Path(__file__).resolve().parents[1]
-        cfg = Config(str(backend_dir / "alembic.ini"))
-        cfg.set_main_option("script_location", str(backend_dir / "alembic"))
-        head = ScriptDirectory.from_config(cfg).get_current_head()
-        with engine.connect() as conn:
-            current = []
-            if inspect(conn).has_table("alembic_version"):
-                current = [r[0] for r in conn.execute(text("SELECT version_num FROM alembic_version"))]
-        if current != [head]:
-            logger.warning(
-                f"数据库迁移版本 {current or '（无）'} 不是当前代码的 {head}，"
-                f"请先运行 `python scripts/migrate.py`（docs/guides/migrations.md）"
-            )
-    except Exception as e:
-        logger.warning(f"数据库迁移版本检查失败: {e}")
-
-
-async def _maintenance_loop():
-    """数据治理：每天执行一次（任务记录保留、镜像 GC）"""
-    while True:
-        try:
-            await asyncio.to_thread(_run_maintenance)
-        except Exception as e:
-            logger.warning(f"日常维护失败: {e}")
-        await asyncio.sleep(86400)
+    from app.core.health import warn_if_schema_outdated
+    warn_if_schema_outdated()
 
 
 @asynccontextmanager
@@ -143,7 +30,7 @@ async def lifespan(app: FastAPI):
     """应用启动和关闭时的生命周期管理"""
     # V3 P1：启动时不再 create_all（它会掩盖模型与迁移之间的漂移）。
     # 建表与升级只由 scripts/migrate.py（compose 的 migrate 服务 / start-dev.sh）负责；
-    # 这里只检查库是否已迁移到当前代码的 head，没有就告警（不阻断启动）。
+    # 这里只检查库是否已迁移到当前代码的 head，没有就告警（不阻断启动；/readyz 会返回 503）。
     _warn_if_schema_outdated()
 
     # 密钥配置体检（A4）：开发模式 WARNING，生产模式硬拒绝
@@ -153,55 +40,38 @@ async def lifespan(app: FastAPI):
         logger.error(f"安全密钥校验失败: {e}")
         raise SystemExit(1)
 
+    from app.worker import init_process_services, process_role, runs_background_tasks, start_background_tasks
+    try:
+        role = process_role()
+    except RuntimeError as e:
+        logger.error(str(e))
+        raise SystemExit(1)
+
     # 测试开关：BACKGROUND_TASKS_ENABLED=false 时不做任务对账、不起任何后台循环、
-    # 不启动调度器 / Redis / 告警引擎，只保留建表与密钥校验。
+    # 不启动调度器 / Redis / 告警引擎，只保留密钥校验。
     # 供进程内测试（backend/tests）使用，生产不要关闭。
     if not settings.BACKGROUND_TASKS_ENABLED:
         logger.warning("BACKGROUND_TASKS_ENABLED=false：后台任务全部关闭（仅用于测试）")
         yield
         return
 
-    # 启动告警引擎（Wave C）：必须在 reaper 之前注册，否则首轮收敛僵尸任务发布的事件无人处理
-    try:
-        from app.services.alert_engine import init_alert_engine
-        init_alert_engine()
-    except Exception as e:
-        logger.warning(f"告警引擎启动失败（不影响正常运行）: {e}")
+    # 所有角色：告警引擎（进程内事件订阅）+ Redis
+    init_process_services()
 
-    # 运行回收（reaper）：首轮即启动对账（原 task_reconciler），之后周期执行
-    reaper_task = asyncio.create_task(_run_reaper_loop())
-    artifact_gc_task = asyncio.create_task(_artifact_gc_loop())
-
-    # 启动节点健康检查后台任务
-    health_task = asyncio.create_task(_node_health_monitor_loop())
-    logger.info("Node health monitor started")
-
-    # 启动任务日志保留清理（每天执行一次）
-    log_cleanup_task = asyncio.create_task(_task_log_cleanup_loop())
-
-    # 启动数据治理（任务记录保留 + Docker 镜像 GC，每天一次）
-    maintenance_task = asyncio.create_task(_maintenance_loop())
-
-    # 启动定时调度器（进程内 APScheduler）
-    from app.services.scheduler_service import get_scheduler_service
-    scheduler_service = get_scheduler_service()
-    scheduler_service.start()
-
-    # 初始化 Redis（Wave D：分布式模式基础设施，连接失败不阻断启动）
-    from app.core.redis import init_redis
-    init_redis()
+    # V3 P2：PROCESS_ROLE=api 时调度器与周期任务由独立的 scheduler 进程运行（app/worker.py）
+    background = None
+    if runs_background_tasks(role):
+        background = start_background_tasks()
+    else:
+        logger.info("PROCESS_ROLE=api：本进程不运行调度器与周期任务（由 scheduler 进程负责）")
 
     yield
 
-    # 关闭时清理执行器
-    try:
-        health_task.cancel()
-        log_cleanup_task.cancel()
-        reaper_task.cancel()
-        artifact_gc_task.cancel()
-        scheduler_service.shutdown()
-    except Exception as e:
-        logger.warning(f"cleanup was interrupted: {e}")
+    if background is not None:
+        try:
+            await background.stop()
+        except Exception as e:
+            logger.warning(f"cleanup was interrupted: {e}")
 
 
 app = FastAPI(
@@ -400,6 +270,23 @@ app.add_middleware(MetricsAuthMiddleware)
 app.mount("/metrics", metrics_app)
 
 
+@app.get("/livez")
+async def livez():
+    """存活检查：进程能响应即可（不访问数据库等依赖）"""
+    return {"status": "alive"}
+
+
+@app.get("/readyz")
+async def readyz():
+    """就绪检查：数据库可用、迁移版本等于代码期望的 head；本进程运行调度器时另检查选主循环。
+
+    不就绪返回 503（compose / 负载均衡据此摘流量）。不返回异常文本。"""
+    from app.core.health import readiness
+    result = await asyncio.to_thread(readiness)
+    return _JSONResponse(status_code=200 if result["ready"] else 503,
+                         content={"status": "ready" if result["ready"] else "not_ready", **result})
+
+
 @app.get("/health")
 async def health_check():
     """公开的健康检查（供负载均衡 / compose 探活）。
@@ -442,5 +329,7 @@ async def root():
         "name": settings.APP_NAME,
         "version": settings.APP_VERSION,
         "docs": "/docs",
-        "health": "/health"
+        "health": "/health",
+        "livez": "/livez",
+        "readyz": "/readyz",
     }

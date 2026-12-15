@@ -161,6 +161,30 @@ class Settings(BaseSettings):
     # 日志清理、数据治理、Redis、心跳 reaper、告警引擎。仅供进程内测试使用。
     BACKGROUND_TASKS_ENABLED: bool = True
 
+    # V3 P2 进程角色（app/worker.py）：
+    #   all（默认）  ：单进程部署，HTTP API + 调度器 + 周期任务（reaper、代码包回收、健康检查、日志清理、维护）
+    #   api          ：只提供 HTTP API；调度定义修改只写库，由 scheduler 进程同步
+    #   scheduler    ：不提供 HTTP（python -m app.worker / scripts/run_scheduler.py），运行调度器与周期任务；单副本
+    PROCESS_ROLE: str = "all"
+    # 调度进程从 DB 同步调度定义（按 updated_at 增量）与选主重试的周期
+    SCHEDULER_SYNC_INTERVAL_SECONDS: int = 15
+    # 调度进程心跳文件（compose 健康检查 `python -m app.worker --healthcheck` 读取）；空 = 系统临时目录下的默认文件
+    SCHEDULER_HEARTBEAT_FILE: str = ""
+
+    # V3 P2 本机执行（"本地"目标 = 不选服务器 / 节点；仍需 LOCAL_EXECUTOR_ENABLED=true 且仅管理员）：
+    #   agent（默认）：有在线的本机服务器（server.is_local）时创建该服务器的 Agent v1 运行；没有时回退旧本地执行器
+    #   legacy       ：强制使用旧本地执行器（services/local_executor.py）
+    LOCAL_EXECUTION_MODE: str = "agent"
+    # scripts/setup_local_agent.py 创建的本机服务器名称
+    LOCAL_AGENT_SERVER_NAME: str = "local"
+
+    @property
+    def scheduler_heartbeat_path(self) -> str:
+        if self.SCHEDULER_HEARTBEAT_FILE:
+            return self.SCHEDULER_HEARTBEAT_FILE
+        import tempfile
+        return os.path.join(tempfile.gettempdir(), "crawlopilot-scheduler.heartbeat")
+
     # V3 P1 运行回收（reaper，app/services/run_reaper.py）
     RUN_REAPER_INTERVAL_SECONDS: int = 30      # reaper 周期
     RUN_HEARTBEAT_INTERVAL_SECONDS: int = 15   # 执行器写心跳的间隔

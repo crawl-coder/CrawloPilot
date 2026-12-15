@@ -1,0 +1,304 @@
+"""
+后台任务与调度进程（V3 P2，计划 3.2 / 5.5 第一步）
+
+进程角色（``settings.PROCESS_ROLE``）：
+
+| 角色 | HTTP API | 调度器（APScheduler + 选主锁 + DB 增量同步） | reaper / 代码包回收 / 节点健康检查 / 日志清理 / 维护 |
+|---|---|---|---|
+| ``all``（默认） | 是 | 是 | 是 |
+| ``api`` | 是 | 否（调度修改只写库） | 否 |
+| ``scheduler`` | 否（``python -m app.worker`` / ``scripts/run_scheduler.py``） | 是 | 是 |
+
+告警引擎是进程内事件订阅（不是周期任务），所有角色都注册：api 进程里 Agent 上报的终态、scheduler 进程里
+reaper 判定的 LOST 都要能触发告警（P3 改为消费 event_outbox 后再收敛到一个进程）。
+
+调度定义的传播：api 进程只写库；调度进程每 ``SCHEDULER_SYNC_INTERVAL_SECONDS`` 秒按 ``updated_at``
+增量同步（见 ``SchedulerService.sync_from_db``），并全量比对启用中的调度 ID 以感知删除 / 停用。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import time
+from pathlib import Path
+from typing import List, Optional
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+PROCESS_ROLES = ("all", "api", "scheduler")
+
+
+def process_role() -> str:
+    role = (settings.PROCESS_ROLE or "all").strip().lower()
+    if role not in PROCESS_ROLES:
+        raise RuntimeError(f"PROCESS_ROLE 只能是 {' / '.join(PROCESS_ROLES)}，当前为 {settings.PROCESS_ROLE!r}")
+    return role
+
+
+def runs_background_tasks(role: Optional[str] = None) -> bool:
+    """该角色的进程是否运行调度器与周期任务（api 角色不运行）"""
+    role = role or process_role()
+    return settings.BACKGROUND_TASKS_ENABLED and role in ("all", "scheduler")
+
+
+# ==================== 周期任务 ====================
+
+def _run_node_health_check():
+    """节点健康检查（在后台线程执行，避免同步探测阻塞事件循环）"""
+    from app.core.database import SessionLocal
+    from app.services.node_service import NodeService
+    from app.services.server_service import ServerService
+    db = SessionLocal()
+    try:
+        NodeService(db).check_all_nodes_health_light()
+        ServerService(db).aggregate_all_servers()
+    finally:
+        db.close()
+
+
+async def _run_reaper_loop():
+    """V3 P1 运行回收（app/services/run_reaper.py）：心跳超期 → LOST、排队 / 准备超时 → FAILED、
+    STOPPING 宽限期收敛。首轮即启动对账（取代原 task_reconciler 只在启动时跑一次的逻辑）。"""
+    from app.services.run_reaper import RunReaper
+    reaper = RunReaper()
+    while True:
+        try:
+            await asyncio.to_thread(reaper.tick)
+        except Exception as e:
+            logger.warning(f"运行回收（reaper）失败: {e}")
+        await asyncio.sleep(max(5, settings.RUN_REAPER_INTERVAL_SECONDS))
+
+
+async def _artifact_gc_loop():
+    """代码包（code_revision）按引用计数 + 保留天数回收；顺带清理终态任务工作目录与过期 event_outbox"""
+    while True:
+        try:
+            from app.services.run_reaper import gc_tick
+            await asyncio.to_thread(gc_tick)
+        except Exception as e:
+            logger.warning(f"代码包回收失败: {e}")
+        await asyncio.sleep(max(60, settings.ARTIFACT_GC_INTERVAL_SECONDS))
+
+
+async def _node_health_monitor_loop():
+    """后台节点健康检查：每 60 秒轻量探活一次"""
+    while True:
+        try:
+            await asyncio.to_thread(_run_node_health_check)
+        except Exception as e:
+            logger.warning(f"节点健康检查失败: {e}")
+        await asyncio.sleep(60)
+
+
+async def _task_log_cleanup_loop():
+    """任务日志保留清理：默认保留 30 天，可用 TASK_LOG_RETENTION_DAYS 配置（0 关闭）"""
+    while True:
+        try:
+            retention_days = int(os.environ.get("TASK_LOG_RETENTION_DAYS", "30"))
+            if retention_days > 0:
+                logs_dir = Path(settings.UPLOAD_DIR) / "_task_logs"
+                if logs_dir.is_dir():
+                    cutoff = time.time() - retention_days * 86400
+                    removed = 0
+                    for f in logs_dir.glob("task_*.log"):
+                        try:
+                            if f.stat().st_mtime < cutoff:
+                                f.unlink()
+                                removed += 1
+                        except OSError:
+                            continue
+                    if removed:
+                        logger.info(f"任务日志清理: 删除 {removed} 个超过 {retention_days} 天的日志")
+        except Exception as e:
+            logger.warning(f"任务日志清理失败: {e}")
+        await asyncio.sleep(86400)
+
+
+def _run_maintenance():
+    """日常维护：任务记录保留清理 + Docker 任务镜像 GC"""
+    from app.services.maintenance_service import (
+        cleanup_task_records,
+        cleanup_docker_images,
+    )
+    cleanup_task_records()
+    cleanup_docker_images()
+
+
+async def _maintenance_loop():
+    """数据治理：每天执行一次（任务记录保留、镜像 GC）"""
+    while True:
+        try:
+            await asyncio.to_thread(_run_maintenance)
+        except Exception as e:
+            logger.warning(f"日常维护失败: {e}")
+        await asyncio.sleep(86400)
+
+
+def write_heartbeat_file(path: Optional[str], state: dict) -> None:
+    """调度进程心跳文件（compose 健康检查读取）：原子替换写入 JSON。"""
+    if not path:
+        return
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError as e:
+        logger.warning(f"写调度心跳文件失败 {path}: {e}")
+
+
+async def _scheduler_sync_loop(scheduler_service):
+    """选主 + 调度定义增量同步：每 SCHEDULER_SYNC_INTERVAL_SECONDS 秒一次。
+
+    - 未持有选主锁：尝试获取（备实例在主实例退出后接管）；
+    - 持有锁：确认锁连接仍然有效（连接断开时 MySQL 自动释放锁，此时停止本地调度器重新竞选），
+      再从 DB 增量同步调度定义；
+    - 每轮写心跳文件（SCHEDULER_HEARTBEAT_FILE）。"""
+    interval = max(1, int(settings.SCHEDULER_SYNC_INTERVAL_SECONDS))
+    while True:
+        try:
+            await asyncio.to_thread(scheduler_service.tick)
+        except Exception as e:
+            logger.warning(f"调度定义同步失败: {e}")
+        write_heartbeat_file(settings.scheduler_heartbeat_path, scheduler_service.state())
+        await asyncio.sleep(interval)
+
+
+# ==================== 启停 ====================
+
+class BackgroundTasks:
+    """一组已启动的后台任务（lifespan 与调度进程共用）"""
+
+    def __init__(self):
+        self.tasks: List[asyncio.Task] = []
+        self.scheduler_service = None
+
+    async def stop(self):
+        for t in self.tasks:
+            t.cancel()
+        for t in self.tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self.tasks.clear()
+        if self.scheduler_service is not None:
+            try:
+                await asyncio.to_thread(self.scheduler_service.shutdown)
+            except Exception as e:
+                logger.warning(f"停止调度器失败: {e}")
+
+
+def init_process_services():
+    """所有角色都需要的进程内服务：告警引擎（事件订阅）与 Redis 连接。"""
+    # 告警引擎：必须在 reaper 之前注册，否则首轮收敛僵尸任务发布的事件无人处理
+    try:
+        from app.services.alert_engine import init_alert_engine
+        init_alert_engine()
+    except Exception as e:
+        logger.warning(f"告警引擎启动失败（不影响正常运行）: {e}")
+    # 初始化 Redis（Wave D：分布式模式基础设施，连接失败不阻断启动）
+    try:
+        from app.core.redis import init_redis
+        init_redis()
+    except Exception as e:
+        logger.warning(f"Redis 初始化失败（不影响正常运行）: {e}")
+
+
+def start_background_tasks() -> BackgroundTasks:
+    """在当前事件循环里启动调度器与全部周期任务（all / scheduler 角色）。调用前先 init_process_services()。"""
+    bg = BackgroundTasks()
+    # 运行回收（reaper）：首轮即启动对账（原 task_reconciler），之后周期执行
+    bg.tasks.append(asyncio.create_task(_run_reaper_loop()))
+    bg.tasks.append(asyncio.create_task(_artifact_gc_loop()))
+    bg.tasks.append(asyncio.create_task(_node_health_monitor_loop()))
+    bg.tasks.append(asyncio.create_task(_task_log_cleanup_loop()))
+    bg.tasks.append(asyncio.create_task(_maintenance_loop()))
+
+    # 定时调度器（进程内 APScheduler + MySQL 选主锁）；定义变化由同步循环从 DB 增量拉取
+    from app.services.scheduler_service import get_scheduler_service
+    scheduler_service = get_scheduler_service()
+    scheduler_service.start()
+    bg.scheduler_service = scheduler_service
+    bg.tasks.append(asyncio.create_task(_scheduler_sync_loop(scheduler_service)))
+    logger.info("后台任务已启动：调度器、reaper、代码包回收、节点健康检查、日志清理、数据治理")
+    return bg
+
+
+# ==================== 调度进程入口 ====================
+
+async def run_worker(stop_event: Optional[asyncio.Event] = None) -> None:
+    """调度进程主循环：密钥校验 → 迁移版本检查 → 启动后台任务 → 等待信号退出。"""
+    from app.core.health import warn_if_schema_outdated
+
+    settings.validate_secrets()
+    warn_if_schema_outdated()
+    if not settings.BACKGROUND_TASKS_ENABLED:
+        raise SystemExit("BACKGROUND_TASKS_ENABLED=false：调度进程没有可运行的任务")
+
+    stop_event = stop_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):  # Windows / 非主线程
+            pass
+
+    init_process_services()
+    bg = start_background_tasks()
+    logger.info("调度进程已启动（PROCESS_ROLE=scheduler）")
+    try:
+        await stop_event.wait()
+    finally:
+        await bg.stop()
+        logger.info("调度进程已退出")
+
+
+def check_heartbeat_file(path: Optional[str] = None, max_age: Optional[float] = None) -> tuple:
+    """健康检查：心跳文件存在且足够新。返回 (ok, 说明)。"""
+    path = path or settings.scheduler_heartbeat_path
+    if not path:
+        return False, "未配置 SCHEDULER_HEARTBEAT_FILE"
+    if max_age is None:
+        max_age = max(30, 3 * int(settings.SCHEDULER_SYNC_INTERVAL_SECONDS))
+    try:
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return False, f"读取心跳文件失败: {e}"
+    age = time.time() - float(state.get("ts") or 0)
+    if age > max_age:
+        return False, f"心跳已 {int(age)} 秒未更新（上限 {int(max_age)} 秒）"
+    return True, f"leader={bool(state.get('leader'))}, age={int(age)}s"
+
+
+def main(argv: Optional[list] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="CrawloPilot 调度进程（PROCESS_ROLE=scheduler）")
+    parser.add_argument("--healthcheck", action="store_true",
+                        help="只检查心跳文件是否新鲜（compose 健康检查用），0 = 健康")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+
+    if args.healthcheck:
+        ok, msg = check_heartbeat_file()
+        print(msg)
+        return 0 if ok else 1
+
+    role = process_role()
+    if role == "api":
+        logger.error("PROCESS_ROLE=api 的配置不能启动调度进程（请设为 scheduler 或 all）")
+        return 2
+    asyncio.run(run_worker())
+    return 0
+
+
+if __name__ == "__main__":  # python -m app.worker
+    raise SystemExit(main())

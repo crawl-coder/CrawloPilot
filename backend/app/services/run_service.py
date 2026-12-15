@@ -14,13 +14,17 @@
 | ``{"labels": {"k": "v"}}`` | ``server_id`` 留空，``target`` 存 JSON；标签全部匹配的 v1 服务器可领取（agent_v1.target_matches） |
 | ``{"any": true}`` | ``server_id`` 留空；任意团队可见、在线、有空槽的 v1 服务器可领取 |
 | ``{"node_id": n}`` / 旧字段 ``node_id`` | 旧执行器（SSH / Docker / 旧 Agent 节点），走 ``task_service.create_and_run_task``；``LEGACY_EXECUTORS=false`` 时拒绝 |
-| 都不给（只有旧入口） | 本地执行（``LOCAL_EXECUTOR_ENABLED`` 且管理员），行为与 P1 相同 |
+| 都不给（只有旧入口） | "本地"：``LOCAL_EXECUTOR_ENABLED`` 且管理员；``LOCAL_EXECUTION_MODE=agent``（默认）且有在线的本机服务器（``server.is_local``）时改为该服务器的 v1 运行，否则旧本地执行器（响应带 ``hint`` 建议部署本机 Agent） |
+
+本机服务器（``is_local``）只有平台管理员能作为目标（显式 ``server_id`` 也一样），且不参与标签 / 任意目标的匹配
+（agent_v1.candidate_filter）：它跑在控制面所在机器上，等同于本地执行器。
 
 权限：调用方先做 ``task:run``（get_spider_for_user）；这里校验目标服务器的团队可见性：
 ``server.team_id`` 为空（全平台共享）或等于爬虫所属团队，否则按"服务器不存在"处理（404，不泄露存在性）。
 """
 from __future__ import annotations
 
+import logging
 import re
 import shlex
 from typing import Any, Optional
@@ -33,8 +37,14 @@ from app.models import (
 from app.services.crawlo_command import setting_value
 
 S = TaskStatus
+logger = logging.getLogger(__name__)
 
 LEGACY_DISABLED_MESSAGE = "旧执行器（节点）已关闭（LEGACY_EXECUTORS=false），请改用服务器 / 标签 / 任意目标"
+LOCAL_AGENT_HINT = ("本地运行使用旧的本地执行器（在平台进程内运行爬虫），建议部署本机 Agent："
+                    "docker compose --profile local-agent up -d，或 ./start-dev.sh --with-local-agent")
+LOCAL_SERVER_ADMIN_ONLY_MESSAGE = "本机服务器仅平台管理员可用，请选择其他服务器"
+LOCAL_SPLIT_LEGACY_MESSAGE = ("调度进程（PROCESS_ROLE=scheduler）不能使用旧本地执行器运行（停止 / 日志依赖 api 进程），"
+                              "请部署本机 Agent 或为调度选择服务器")
 _SETTING_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _ARG_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,127}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -54,6 +64,24 @@ class RunCreateError(ValueError):
 
 def legacy_executors_enabled() -> bool:
     return bool(app_settings.LEGACY_EXECUTORS)
+
+
+def local_execution_mode() -> str:
+    mode = (app_settings.LOCAL_EXECUTION_MODE or "agent").strip().lower()
+    return mode if mode in ("agent", "legacy") else "agent"
+
+
+def find_local_agent_server(db) -> Optional[Server]:
+    """在线、可接单的本机服务器（server.is_local）。心跳超过 AGENT_OFFLINE_AFTER_SECONDS 的视为离线
+    （不等 reaper 把 agent_state 改成 offline）。"""
+    from datetime import timedelta
+
+    q = db.query(Server).filter(Server.is_local.is_(True), Server.agent_state == "online",
+                                Server.admin_state == "active", Server.token_hash.isnot(None))
+    offline_after = app_settings.AGENT_OFFLINE_AFTER_SECONDS
+    if offline_after and offline_after > 0:
+        q = q.filter(Server.last_heartbeat_at >= cn_now() - timedelta(seconds=offline_after))
+    return q.order_by(Server.id).first()
 
 
 # ==================== 校验 ====================
@@ -236,10 +264,24 @@ def create_run(
     if revision_id is None and not use_latest_code:
         revision_id = _latest_revision_id(db, spider_id)
 
+    # ---- "本地"（不选目标）：有在线的本机 Agent 时改为该服务器的 v1 运行（V3 P2） ----
+    hint = None
+    if tgt is None:
+        if not allow_local:
+            raise RunCreateError("请指定运行目标 target（{\"server_id\": n} / {\"labels\": {...}} / {\"any\": true}）", 422)
+        task_service.check_local_execution_allowed(actor)  # 开关 + 仅管理员（P0 限制不变）
+        local_server = find_local_agent_server(db) if local_execution_mode() == "agent" else None
+        if local_server is not None:
+            tgt = {"server_id": local_server.id}
+        else:
+            if (app_settings.PROCESS_ROLE or "all").strip().lower() == "scheduler":
+                raise RunCreateError(LOCAL_SPLIT_LEGACY_MESSAGE, 409)
+            hint = LOCAL_AGENT_HINT
+            logger.info(f"爬虫 {spider_id} 的本地运行使用旧本地执行器（LOCAL_EXECUTION_MODE="
+                        f"{local_execution_mode()}，无在线本机 Agent）。{LOCAL_AGENT_HINT}")
+
     # ---- 旧执行器 / 本地：转调原服务（兼容） ----
     if tgt is None or "node_id" in tgt:
-        if tgt is None and not allow_local:
-            raise RunCreateError("请指定运行目标 target（{\"server_id\": n} / {\"labels\": {...}} / {\"any\": true}）", 422)
         if tgt is not None and not legacy_executors_enabled():
             raise RunCreateError(LEGACY_DISABLED_MESSAGE, 400)
         result = task_service.create_and_run_task(
@@ -261,6 +303,8 @@ def create_run(
             revision_id=revision_id,
         )
         result.setdefault("run_id", result.get("task_id"))
+        if hint:
+            result["hint"] = hint
         return result
 
     return _create_v1_run(
@@ -300,6 +344,8 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
     server = None
     if "server_id" in target:
         server = _resolve_server(db, target["server_id"], team_id)
+        if server.is_local and not task_service._is_admin(actor):
+            raise RunCreateError(LOCAL_SERVER_ADMIN_ONLY_MESSAGE, 403)
 
     if revision_id is not None:
         rev = revisions.get_revision(db, revision_id)
@@ -356,7 +402,8 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
     db.refresh(run)
     task_service._update_spider_run_stats(db, spider)
     return {
-        "message": (f"任务已排队，等待服务器 {server.name} 的 Agent 领取" if server
+        "message": ((f"任务已排队，由本机 Agent（{server.name}）执行" if server.is_local
+                     else f"任务已排队，等待服务器 {server.name} 的 Agent 领取") if server
                     else "任务已排队，等待匹配的服务器 Agent 领取"),
         "task_id": run.id,
         "run_id": run.id,

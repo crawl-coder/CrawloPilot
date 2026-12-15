@@ -167,7 +167,10 @@ def test_consecutive_failures_rule_evaluated_on_task_failed(alert_engine, db_ses
 
 
 def test_lifespan_registers_alert_engine_before_reaper():
+    """V3 P2：后台任务挪到 app/worker.py；告警引擎（init_process_services）先于 reaper（start_background_tasks）"""
     import inspect
-    from app import main
+    from app import main, worker
+    assert "init_alert_engine()" in inspect.getsource(worker.init_process_services)
+    assert "_run_reaper_loop()" in inspect.getsource(worker.start_background_tasks)
     src = inspect.getsource(main.lifespan)
-    assert src.index("init_alert_engine()") < src.index("_run_reaper_loop()")
+    assert src.index("init_process_services()") < src.index("start_background_tasks()")

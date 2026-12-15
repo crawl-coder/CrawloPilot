@@ -67,6 +67,7 @@ AGENT_VERSION = "1.0.0"
 PROTOCOL_VERSION = 1
 API_PREFIX = "/api/agent/v1"
 DEFAULT_DATA_DIR = "/var/lib/crawlo-agent"
+HEARTBEAT_FILE = "heartbeat"  # 心跳成功后更新的本地时间戳文件（容器健康检查用）
 MIN_PYTHON = (3, 10)
 
 REQUEST_TIMEOUT = 30            # 普通请求读超时（协议 3.5）
@@ -1247,6 +1248,16 @@ class Agent:
             self.pending_acks = [a for a in self.pending_acks if a not in acks]
         self.apply_control(resp)
 
+    def touch_heartbeat_file(self) -> None:
+        """控制面接受心跳后写本地心跳时间戳（<data-dir>/heartbeat，内容为 Unix 秒），供容器健康检查读取"""
+        path = self.data_dir / HEARTBEAT_FILE
+        tmp = path.with_name(f".{path.name}.tmp")
+        try:
+            tmp.write_text(f"{time.time():.3f}\n")
+            os.replace(tmp, path)
+        except OSError as e:
+            log(f"写心跳文件失败（{e}）", "WARN")
+
     def heartbeat_loop(self) -> None:
         while not self.stopping.is_set():
             wait = self.heartbeat_interval
@@ -1255,6 +1266,7 @@ class Agent:
                     self.hello()
                 else:
                     self.heartbeat_once()
+                self.touch_heartbeat_file()
             except ApiError as e:
                 if e.status == 401:
                     if not self.auth_failed:

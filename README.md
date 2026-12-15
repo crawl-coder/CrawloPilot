@@ -80,12 +80,14 @@ cd CrawloPilot
 ./start-dev.sh              # 首次运行从 .env.example 生成 .env（自动填入随机密钥），迁移并启动前后端
 ./start-dev.sh --local      # 同上，但首次生成的 .env 使用本机 SQLite，无需 MySQL
 ./start-dev.sh --restart    # 重启
-./start-dev.sh --stop       # 停止
+./start-dev.sh --stop       # 停止（含下面两个可选子进程）
+./start-dev.sh --with-scheduler     # 可选：调度器与周期任务以独立子进程运行（后端 PROCESS_ROLE=api）
+./start-dev.sh --with-local-agent   # 可选：起本机 Agent 子进程（状态目录 .local-agent/），"本地"运行交给它
 ```
 
 - 前端：http://localhost:3000（账号 `admin`，口令见 `.env` 中的 `INITIAL_ADMIN_PASSWORD`）
 - API 文档：http://localhost:18000/docs
-- 健康检查：http://localhost:18000/health
+- 健康检查：http://localhost:18000/readyz（就绪）、`/livez`（存活）、`/health`（兼容）
 
 脚本只停止自己启动（记录在 `logs/*.pid`）的进程；18000 / 3000 端口被其他进程占用时直接报错退出，
 不会按端口强杀。迁移或初始化失败也会直接退出并显示错误。
@@ -97,6 +99,7 @@ cd backend
 pip install -r requirements.txt
 python scripts/migrate.py                  # 迁移 + 初始化（幂等，可重复运行）
 uvicorn app.main:app --host 0.0.0.0 --port 18000 --reload --reload-dir app
+# 可选拆分：PROCESS_ROLE=api uvicorn ...  +  PROCESS_ROLE=scheduler python -m app.worker
 
 cd ../frontend
 npm ci
@@ -114,9 +117,24 @@ cp .env.example .env
 #     python -c "import secrets; print(secrets.token_urlsafe(48))"
 #   MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD、INITIAL_ADMIN_PASSWORD
 docker compose up -d --build
+# 可选：本机 Agent（在控制面主机上运行爬虫，取代旧的本地执行器；需 .env 中 LOCAL_EXECUTOR_ENABLED=true）
+docker compose --profile local-agent up -d --build
 ```
 
-启动顺序：`mysql`（健康）→ `migrate`（一次性迁移与初始化，成功后退出）→ `api-server`（健康）→ `frontend`。
+服务（V3 P2 进程拆分）：
+
+| 服务 | 说明 |
+|------|------|
+| `mysql` | MySQL 8（命名卷 `mysql-data`） |
+| `migrate` | 一次性迁移与初始化，成功后退出 |
+| `api-server` | HTTP API（`PROCESS_ROLE=api`），健康检查 `/readyz`（数据库可用 + 迁移版本等于代码的 head） |
+| `scheduler` | 同一镜像 `python -m app.worker`（`PROCESS_ROLE=scheduler`）：调度器、运行回收、代码包回收、健康检查、日志清理、数据治理；**单副本**，健康检查读心跳文件 |
+| `frontend` | nginx 静态文件 + 反向代理 |
+| `redis` | 可选（`distributed` profile） |
+| `setup-local-agent` / `local-agent` | 可选（`local-agent` profile）：一次性写注册令牌 / 本机 Agent v1（独立镜像 `agent/Dockerfile`，非 root，不挂 `.env`、不挂 `docker.sock`、不连 MySQL） |
+
+启动顺序：`mysql`（健康）→ `migrate`（一次性迁移与初始化，成功后退出）→ `api-server`（健康）与 `scheduler` → `frontend`；
+`local-agent` profile：`migrate` → `setup-local-agent` → `local-agent`（等待 `api-server` 健康）。
 浏览器打开 http://<主机>:8080（端口可用 `FRONTEND_PORT` 修改），用 `admin` 与 `INITIAL_ADMIN_PASSWORD` 登录。
 
 要点：
@@ -129,7 +147,11 @@ docker compose up -d --build
   HTTPS 配置示例见 `frontend/nginx.conf` 文末；
 - **Redis 可选**：只有 Crawlo 分布式模式需要。在 `.env` 设置 `REDIS_PASSWORD` 与
   `REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/0` 后执行 `docker compose --profile distributed up -d`；
-- **本地执行器默认关闭**（`LOCAL_EXECUTOR_ENABLED=false`）：它在控制面主机上直接运行用户代码，只建议单机自用时开启。
+- **"本地"运行默认关闭**（`LOCAL_EXECUTOR_ENABLED=false`），开启后仅管理员可用。V3 P2 起有在线的本机 Agent 时
+  "本地"运行交给它（Agent v1 运行，`LOCAL_EXECUTION_MODE=agent`，默认）；没有时回退旧本地执行器（在平台进程内运行用户代码）
+  并提示部署本机 Agent；`LOCAL_EXECUTION_MODE=legacy` 强制旧执行器；
+- **单进程部署仍可用**：不设置 `PROCESS_ROLE`（默认 `all`）时一个进程同时提供 API 与调度。升级说明见
+  [docs/releases/upgrade-v3-p2.md](docs/releases/upgrade-v3-p2.md)。
 
 > **迁移说明（V3 P1）**：迁移链已重建为单一 head（基线 `v3_baseline`，旧链归档在 `backend/alembic/versions_legacy/`）。
 > `backend/scripts/migrate.py`：空库与新链 `alembic upgrade head`；停在旧链上的存量库先对比结构、补齐可安全补齐的差异，
@@ -149,7 +171,11 @@ docker compose up -d --build
 | `MYSQL_DATABASE` | 库名，默认 `crawlopilot` |
 | `DEBUG` | 生产必须为 `false`；`true` 会让密钥等启动校验退化为只打 WARNING |
 | `ALLOW_OPEN_REGISTER` | 开放注册，默认 `false`（只有管理员能建账号）；登录页按此显示注册入口 |
-| `LOCAL_EXECUTOR_ENABLED` | 本地执行器开关，默认 `false` |
+| `LOCAL_EXECUTOR_ENABLED` | "本地"运行开关，默认 `false`（开启后仅管理员） |
+| `LOCAL_EXECUTION_MODE` | "本地"运行的去向：`agent`（默认，有在线本机 Agent 时交给它）/ `legacy`（强制旧本地执行器） |
+| `PROCESS_ROLE` | 进程角色 `all`（默认）/ `api` / `scheduler`；compose 中由 `docker-compose.yml` 固定 |
+| `SCHEDULER_SYNC_INTERVAL_SECONDS` | 调度进程从数据库同步调度定义的周期，默认 15 秒 |
+| `AGENT_PUBLIC_URL` | Agent v1 安装时写入的控制面地址（远程服务器可访问的地址） |
 | `DEFAULT_TASK_TIMEOUT_SECONDS` | 任务默认超时（秒） |
 | `UPLOAD_DIR` | 代码 / 日志根目录；compose 中固定为 `/data/uploads` |
 | `TASK_LOG_RETENTION_DAYS` / `TASK_RETENTION_DAYS` | 任务日志 / 任务记录保留天数 |

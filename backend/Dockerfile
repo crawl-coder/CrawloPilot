@@ -16,9 +16,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # 非 root 用户；上传目录归它所有（命名卷首次挂载时继承此属主）
+# /var/lib/crawlo-agent：compose 的 setup-local-agent 在这里写本机 Agent 的注册令牌（命名卷 local-agent-state，
+# 与 agent/Dockerfile 的 crawlo-agent 同为 uid 10001，无论哪个容器先挂载，卷的属主都是 10001）
 RUN useradd --create-home --uid 10001 appuser \
-    && mkdir -p /data/uploads \
-    && chown appuser:appuser /data/uploads
+    && mkdir -p /data/uploads /var/lib/crawlo-agent \
+    && chown appuser:appuser /data/uploads /var/lib/crawlo-agent \
+    && chmod 0750 /var/lib/crawlo-agent
 
 WORKDIR /app
 
@@ -29,13 +32,17 @@ RUN pip install -r requirements.txt
 COPY backend/ /app/
 # agent_deploy_service 按 <仓库根>/agent/crawlo_agent.py 定位脚本；/app/app/services 上溯三级即 /
 COPY agent/crawlo_agent.py /agent/crawlo_agent.py
+# Agent v1 客户端：一行安装 / 一键安装下发（agent_deploy_service.AGENT_V1_SCRIPT、/api/agent/v1/releases）
+COPY agent/crawlo_agent_v1.py /agent/crawlo_agent_v1.py
 
 USER appuser
 
 EXPOSE 18000
 
-# 镜像里没有 curl，用 python 标准库探测
+# 镜像里没有 curl，用 python 标准库探测 /readyz（数据库可用 + 迁移版本等于代码的 head）。
+# 同一镜像的 scheduler / migrate / setup-local-agent 服务在 docker-compose.yml 里覆盖或关闭健康检查。
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/health', timeout=5)" || exit 1
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/readyz', timeout=5)" || exit 1
 
+# 默认：HTTP API（PROCESS_ROLE 默认 all；compose 里 api-server 设为 api，调度进程用 python -m app.worker）
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "18000"]
