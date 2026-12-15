@@ -318,9 +318,23 @@ def _drop_fk_by_name_if_exists(batch_op, bind, table, name):
         batch_op.drop_constraint(name, type_='foreignkey')
 
 
+def _keep_fk_index(bind, table: str, column: str, dropping: str) -> None:
+    """MySQL：外键列必须有以它开头的索引。upgrade 新建的复合索引会让 MySQL 静默删掉外键的隐式索引，
+    downgrade 删除该复合索引前先补回一个同名于列的普通索引（与 MySQL 隐式索引同名），否则 errno 1553。"""
+    if bind.dialect.name != 'mysql':
+        return
+    insp = sa.inspect(bind)
+    candidates = [ix for ix in insp.get_indexes(table) if ix['name'] != dropping]
+    candidates += [uq for uq in insp.get_unique_constraints(table) if uq['name'] != dropping]
+    if any((ix.get('column_names') or [None])[0] == column for ix in candidates):
+        return
+    op.create_index(column, table, [column], unique=False)
+
+
 def downgrade() -> None:
     bind = op.get_bind()
 
+    _keep_fk_index(bind, 'team_member', 'team_id', 'uq_team_member_team_user')
     with op.batch_alter_table('team_member', schema=None) as batch_op:
         batch_op.drop_constraint('uq_team_member_team_user', type_='unique')
         batch_op.alter_column('role', existing_type=sa.Enum(*TEAM_ROLES, name='teamrole'),
@@ -336,11 +350,14 @@ def downgrade() -> None:
         batch_op.drop_column('slug')
 
     for table in ('schedule', 'spider'):
-        op.drop_index(f'ix_{table}_team_id', table_name=table)
+        # 先删外键再删其依赖的索引（MySQL errno 1553）
         with op.batch_alter_table(table, schema=None) as batch_op:
             _drop_fk_by_name_if_exists(batch_op, bind, table, f'fk_{table}_team_id')
+        op.drop_index(f'ix_{table}_team_id', table_name=table)
+        with op.batch_alter_table(table, schema=None) as batch_op:
             batch_op.drop_column('team_id')
 
+    _keep_fk_index(bind, 'login_log', 'user_id', 'ix_login_log_user_id_login_at')
     op.drop_index('ix_login_log_user_id_login_at', table_name='login_log')
     with op.batch_alter_table('login_log', schema=None) as batch_op:
         batch_op.drop_column('token_id')
@@ -349,6 +366,9 @@ def downgrade() -> None:
 
     for name in ('ix_audit_log_resource', 'ix_audit_log_team_id_created_at',
                  'ix_audit_log_user_id_created_at', 'ix_audit_log_created_at'):
+        for col in ('team_id', 'user_id'):
+            if name.startswith(f'ix_audit_log_{col}_'):
+                _keep_fk_index(bind, 'audit_log', col, name)
         op.drop_index(name, table_name='audit_log')
     with op.batch_alter_table('audit_log', schema=None) as batch_op:
         batch_op.alter_column('action', existing_type=sa.String(length=64), type_=sa.String(length=32),
@@ -356,8 +376,6 @@ def downgrade() -> None:
         for col in ('request_id', 'changes', 'result', 'team_id', 'token_id', 'actor_type'):
             batch_op.drop_column(col)
 
-    op.drop_index('ix_api_token_user_id', table_name='api_token')
-    op.drop_index('ix_api_token_prefix', table_name='api_token')
     op.drop_table('api_token')
 
     # is_active 由 status 同步，downgrade 前再同步一次

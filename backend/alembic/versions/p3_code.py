@@ -216,9 +216,7 @@ def downgrade() -> None:
             batch_op.drop_constraint('uq_code_revision_project_seq', type_='unique')
         batch_op.alter_column('project_id', existing_type=sa.BigInteger(), nullable=True)
 
-    op.drop_index('ix_project_job_project_created', table_name='project_job')
     op.drop_table('project_job')
-    op.drop_index('ix_revision_event_project_created', table_name='revision_event')
     op.drop_table('revision_event')
 
     with op.batch_alter_table('code_revision', schema=None) as batch_op:

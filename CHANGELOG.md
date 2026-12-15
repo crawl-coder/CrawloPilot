@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 修复：MySQL 上的迁移回滚与存量库 ENUM 扩充
+
+- 迁移在 MySQL 上回滚失败（errno 1553，外键依赖的索引不能先删）：`p4_distributed` 先建新唯一键再删旧的（回滚反之）；`p1_runs` / `p1_accounts` / `p2_merge` / `p3_code` / `p4_alerts` 回滚时不再在 `drop_table` 前单独删索引，先删外键再删索引，复合索引删除前为外键列补回普通索引。
+- `scripts/migrate.py` 对比存量库结构时比较 ENUM 取值（alembic 1.13 在 MySQL 上不比较 ENUM 取值，旧链缺值的 `task_instance.status` 等不会被扩充）。
+- 以上问题此前在 CI 的 `migration-check-mysql` 中失败；本地 MySQL 8.0 上 `tests/test_migrations.py` 24 例与后端全量测试通过。
+
 ### 前端：代码质量与可维护性（无功能 / 接口变更）
 
 - 引入 ESLint 9（flat config，`@eslint/js` + `eslint-plugin-vue` 推荐规则），新增 `npm run lint` / `lint:fix`；清理未使用的导入与变量、模板解析问题；代码预览在高亮失败时转义源码，避免经 `v-html` 注入。

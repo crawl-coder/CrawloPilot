@@ -131,12 +131,14 @@ def upgrade() -> None:
             if need_worker_col:
                 batch_op.add_column(sa.Column('worker_id', sa.String(length=64), nullable=False,
                                               server_default='w0'))
-            if need_drop_old:
-                batch_op.drop_constraint('uq_run_event_run_attempt_seq', type_='unique')
+            # 先建新唯一键再删旧的：MySQL 的 run_event.run_id 外键依赖以 run_id 开头的索引，
+            # 旧唯一键是唯一候选时不能先删（errno 1553）
             if need_new_unique:
                 batch_op.create_unique_constraint(
                     'uq_run_event_run_attempt_worker_seq',
                     ['run_id', 'attempt', 'worker_id', 'seq'])
+            if need_drop_old:
+                batch_op.drop_constraint('uq_run_event_run_attempt_seq', type_='unique')
 
     backfill(bind)
 
@@ -175,11 +177,12 @@ def downgrade() -> None:
     if 'worker_id' in event_cols or 'uq_run_event_run_attempt_worker_seq' in event_unique \
             or 'uq_run_event_run_attempt_seq' not in event_unique:
         with op.batch_alter_table('run_event', schema=None) as batch_op:
-            if 'uq_run_event_run_attempt_worker_seq' in event_unique:
-                batch_op.drop_constraint('uq_run_event_run_attempt_worker_seq', type_='unique')
+            # 与 upgrade 相反的顺序同理：先恢复旧唯一键，再删新的（外键始终有可用索引）
             if 'uq_run_event_run_attempt_seq' not in event_unique:
                 batch_op.create_unique_constraint('uq_run_event_run_attempt_seq',
                                                   ['run_id', 'attempt', 'seq'])
+            if 'uq_run_event_run_attempt_worker_seq' in event_unique:
+                batch_op.drop_constraint('uq_run_event_run_attempt_worker_seq', type_='unique')
             if 'worker_id' in event_cols:
                 batch_op.drop_column('worker_id')
 

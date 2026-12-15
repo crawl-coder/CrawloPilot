@@ -254,6 +254,5 @@ def downgrade() -> None:
         batch_op.drop_column('server_id')
         batch_op.drop_column('target')
 
-    with op.batch_alter_table('server_job', schema=None) as batch_op:
-        batch_op.drop_index('ix_server_job_server_created')
+    # drop_table 会连同索引一起删除；MySQL 不允许先单独删外键依赖的索引（errno 1553）
     op.drop_table('server_job')

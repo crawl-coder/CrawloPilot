@@ -455,7 +455,6 @@ def downgrade() -> None:
         "ELSE 'CUSTOM' END"))
     bind.execute(sa.text("UPDATE alert_channel SET webhook_url = '' WHERE webhook_url IS NULL"))
 
-    op.drop_index('ix_alert_outbox_status_next', table_name='alert_outbox')
     op.drop_table('alert_cursor')
     op.drop_table('alert_outbox')
     op.drop_table('alert_rule_channel')

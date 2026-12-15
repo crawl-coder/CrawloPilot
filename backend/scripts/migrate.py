@@ -175,8 +175,17 @@ class Plan:
         return not self.actions and not self.unresolved
 
 
+def _compare_type(context, inspected_column, metadata_column, inspected_type, metadata_type):
+    """列类型比较：ENUM 额外比较取值集合（alembic 默认比较在 MySQL 上不检查 ENUM 取值，
+    旧链缺值的 ENUM 会被当成一致而漏掉扩充）；其余交给 alembic 默认逻辑（返回 None）。"""
+    old_enums, new_enums = getattr(inspected_type, "enums", None), getattr(metadata_type, "enums", None)
+    if old_enums is not None and new_enums is not None:
+        return list(old_enums) != list(new_enums) and set(old_enums) != set(new_enums)
+    return None
+
+
 def _compare(conn, metadata: sa.MetaData) -> list:
-    mc = MigrationContext.configure(conn, opts={"compare_type": True})
+    mc = MigrationContext.configure(conn, opts={"compare_type": _compare_type})
     diffs = []
     for d in compare_metadata(mc, metadata):
         if isinstance(d, list):

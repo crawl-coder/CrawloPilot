@@ -329,7 +329,6 @@ def _restore_stats(bind):
 
 def downgrade() -> None:
     bind = op.get_bind()
-    op.drop_index('ix_run_worker_run_id', table_name='run_worker')
     op.drop_table('run_worker')
 
     if not op.get_context().as_sql:
@@ -359,11 +358,6 @@ def downgrade() -> None:
         for name, _make in reversed(_NEW_COLUMNS):
             batch_op.drop_column(name)
 
-    op.drop_index('ix_schedule_fire_schedule_created', table_name='schedule_fire')
     op.drop_table('schedule_fire')
-    op.drop_index('ix_event_outbox_processed_at', table_name='event_outbox')
-    op.drop_index('ix_event_outbox_created_at', table_name='event_outbox')
     op.drop_table('event_outbox')
-    op.drop_index('ix_code_revision_project_id', table_name='code_revision')
-    op.drop_index('ix_code_revision_digest', table_name='code_revision')
     op.drop_table('code_revision')
