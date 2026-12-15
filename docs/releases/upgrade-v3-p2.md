@@ -1,6 +1,5 @@
 # 升级须知：V3 P2
 
-> 草稿：本文件目前只包含进程拆分 / 本机 Agent / compose 拆分部分（P2-5），其余变更由其他部分补充。
 > 变更明细见 [CHANGELOG](../../CHANGELOG.md)。
 
 适用于从 V3 P1 升级到 P2。P2 改动了数据库结构（运行入口 "目标"、服务器合并等迁移，单一 head 仍为 `p2_merge`），
@@ -98,3 +97,51 @@ docker compose --profile local-agent up -d
 | `AGENT_PUBLIC_URL` | 空 | Agent v1 安装时写入的控制面地址（远程服务器可访问的地址） |
 
 `.env.example` 已补充以上项。
+
+## 5. Agent 协议 v1、服务器合并与统一运行入口
+
+### 5.1 迁移
+
+P2 有两个迁移，接在 `p1_accounts` 之后：`p2_servers`（服务器 Agent 字段、管理通道表、事件表、运行的表字段）与
+`p2_merge`（节点按主机归并为服务器、SSH 凭据迁为管理通道、调度与终态运行回填 `server_id`、新表 `server_job`）。
+`docker compose up -d` 时由 `migrate` 服务自动执行。**迁移前请备份**。旧 `node` 表与旧 Agent 令牌保留，旧 Agent 继续走旧接口。
+
+### 5.2 服务器与 Agent v1
+
+- 界面上"节点管理"改为"服务器"：一行一台服务器，显示 Agent 状态与版本、能力、槽位、资源、最近心跳。
+  原有 SSH / Docker / Agent 通道归入服务器的"旧通道（弃用）"页签，旧执行器受 `LEGACY_EXECUTORS`（默认开）控制。
+- **每台服务器需要安装 Agent v1**：在服务器详情页"一键安装"（走 SSH 管理通道，后台作业）或复制"一行安装命令"在目标机上执行；
+  安装后在服务器详情页停用旧的 `crawlo-agent` 服务。旧 Agent 在升级完成前仍按旧协议可用。
+- 需要配置 `AGENT_PUBLIC_URL`（Agent 连接控制面的地址，例如 `http://192.168.1.10:8080`）。默认只允许 https 或回环地址，
+  内网明文 http 需在安装命令中带 `--insecure`（一键安装脚本会按该地址自动判断）。
+- 注册令牌 `cpe_...` 一次性、默认 1 小时有效；节点令牌 `cpn_...` 只存哈希，可在服务器详情轮换。管理员在详情页生成注册令牌或一行安装命令。
+- 服务器的人工状态 `admin_state`：`active` / `draining`（排空：不再领新任务）/ `maintenance` / `disabled`（停用并吊销令牌）。
+  停用期间不能再安装或生成注册令牌。
+
+### 5.3 创建与运行
+
+- 新增统一入口 `POST /api/v1/runs`，目标可以是指定服务器、按标签、任意一台或旧节点；`settings`（`-s` 覆盖）与
+  `spider_args`（`-a` 参数）为键值对；`GET /api/v1/runs` 为统一列表（分页与筛选），`GET /api/v1/runs/{id}` 含指标、对比与时间线。
+  原 `/spiders/{id}/run`、`/execution/tasks`、调度与重试都经同一服务。前端运行对话框改用新的目标选择与键值表格。
+- 只有配置为 v1 的服务器（安装了 Agent v1）才能领取任务；旧通道节点仍走旧执行器，受 `LEGACY_EXECUTORS` 控制。
+- 目标服务器的 `admin_state` 不是 `active` 时创建返回 409；排队超过 10 分钟无人领取会判失败（P1 起）。
+- 调度现在可以指定目标（接口已支持，调度页的界面在后续版本补充）。
+
+### 5.4 日志、实时推送与指标
+
+- **WebSocket 实时日志下线**（`/ws/tasks/{id}` 与 `/ws/` 返回 404），改用 SSE：`GET /api/v1/runs/{id}/events`。
+  使用内嵌 nginx 的需要按新的 `frontend/nginx.conf` 更新（`/ws/` 段替换为 SSE 不缓冲配置）；自建反向代理同样需要关闭该路径的缓冲。
+- 运行日志改存 `logs/{yyyymm}/run_{id}/{worker}.log`（`RUN_LOG_DIR` 可覆盖），旧路径只读兼容；
+  `GET /api/v1/runs/{id}/logs` 支持翻页、级别与关键词过滤、多 worker 合并视图，`/logs/download` 流式下载。
+  日志默认保留 30 天（`RUN_LOG_RETENTION_DAYS`），终态压缩默认关闭（`RUN_LOG_GZIP`）。
+- `GET /api/v1/runs/{id}` 新增 `metrics`（按结果、请求、状态码、下载异常、去重过滤、队列、爬虫异常、健康度、入库分组）、
+  `compare`（与上次成功运行的条目数、时长、错误率对比）、`timeline`；新增 `GET /api/v1/spiders/{id}/runs/trend`（最近 30 次趋势）。
+  指标来自 Crawlo 1.8 结束时写出的统计记录（`STATS_RECORD_DIR`）；旧执行器的运行仍来自日志解析。
+- 任务列表与详情页改造：显示服务器、尝试次数、结束原因；指标分组与对比；日志翻页、过滤、下载、实时跟随；按钮按权限隐藏。
+
+### 5.5 未验证的部分
+
+- MySQL 上的 P2 迁移、存量库切换后的 `p2_servers` / `p2_merge`；
+- `docker compose` 服务拆分（`scheduler`、`local-agent`）的实际启动与 `docker compose up` 全流程；
+- 远程服务器经 SSH 一键安装 Agent v1、以及服务器之间通过真实网络（非回环）通信；
+- 远程服务器的 Docker 运行时、Agent 双用户隔离、Agent 自升级（这些尚未实现）。

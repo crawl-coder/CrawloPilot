@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+### V3 P2 执行面（2026-12-15）
+
+升级须知见 [docs/releases/upgrade-v3-p2.md](docs/releases/upgrade-v3-p2.md)。P2 含数据库迁移（head `p2_merge`）。
+
+#### Added
+- **Agent 协议 v1**（`docs/designs/agent-protocol-v1.md`，`/api/agent/v1`）：注册令牌换节点令牌（`cpe_` / `cpn_`，只存哈希，可轮换）、hello / 心跳（能力、资源、槽位、本机运行对账、指令下发与确认、排空）、长轮询领取（等待不占数据库连接，原子领取，响应丢失重发同一尝试）、按内容摘要下载代码包（Range / ETag）、事件去重、日志按字节 offset 幂等追加、发布包下载、版本门槛（版本过低时心跳不拒绝，只标不兼容与提示升级）。
+- **新版 Agent v1**（`agent/crawlo_agent_v1.py`，单文件纯标准库，Python ≥ 3.10）：令牌存 0600 文件、代码包校验解压后 tar 流摘要与安全解包、按环境键缓存的共享只读 venv（约束文件钉住 crawlo 版本）、进程组运行与文件日志、本地超时、停止 / 暂停指令、事件落盘重发、日志按 offset 续传、守护进程重启接管、缓存回收；`agent/crawlo-agent.service` 示例。
+- **统一运行入口** `POST /api/v1/runs`（目标：服务器 / 标签 / 任意 / 旧节点；结构化 `settings`、`spider_args`、`env`、超时、资源），`GET /api/v1/runs`（分页与筛选）与 `GET /api/v1/runs/{id}`（指标、对比、时间线）；原入口、调度与重试统一经同一服务。
+- **服务器管理**：`admin_state`（active / draining / maintenance / disabled，停用吊销令牌）、槽位、标签、团队；SSH 管理通道（不回显密文）；Agent v1 一键安装 / 升级 / 诊断改为后台作业，另提供一行安装命令；`POST /servers/{id}/enroll-token`。
+- **日志与实时推送**：`LogStore`（新路径 `logs/{yyyymm}/run_{id}/{worker}.log`，单运行上限，终态 gzip 透明读取，保留期）；日志分页、级别与关键词过滤、多 worker 合并视图、流式下载；实时推送由 WebSocket 改为 SSE（`GET /api/v1/runs/{id}/events`）。
+- **指标**：运行详情 `metrics` 分组（Crawlo 1.8 统计记录：结果、请求、状态码、下载异常、去重过滤、队列、爬虫异常、健康度分位值、入库）、与上次成功运行的对比、时间线；`GET /api/v1/spiders/{id}/runs/trend`。
+- **进程拆分**：`PROCESS_ROLE`（`all` 默认 / `api` / `scheduler`），调度进程入口 `python -m app.worker`；调度定义每 15 秒从数据库增量同步；`GET /livez`、`GET /readyz`。
+- **本机 Agent**：`scripts/setup_local_agent.py`、`agent/Dockerfile`、compose `scheduler` 与 `local-agent`（profile）服务；`LOCAL_EXECUTION_MODE`（默认 `agent`，有在线本机服务器时本地运行交由本机 Agent，否则回退旧执行器并提示）。
+- 前端：服务器列表与详情、运行对话框（目标、键值表格、超时）、任务列表与详情改造（指标、对比、日志实时跟随、按权限隐藏按钮）、爬虫趋势小图。
+
+#### Changed
+- 迁移 `p2_servers`、`p2_merge`：服务器 Agent 字段、管理通道表、事件表；节点按主机归并为服务器，SSH 凭据迁为管理通道，旧 Agent 与 Docker 节点只做标记（旧令牌不迁移，旧 Agent 继续走旧接口直至升级）；只回填终态运行的 `server_id`。
+- 运行回收：v1 运行按服务器心跳判定——服务器 60 秒无心跳标离线并写告警事件，离线超过 30 分钟才判其上任务失联；Agent 连续两次心跳未上报判失联，Agent 上报而控制面不认的下发清理。
+- 成败判定：退出码为 0 且 Crawlo 结束原因属于正常结束（finished、closespider_*）才算成功。
+- 修复：健康检查与心跳不再覆盖维护 / 排空（N3）；删除服务器 / 节点检查活跃运行并保留名称快照（N6）；批量部署不再阻塞事件循环（N7）；重新部署会重启服务（N8）；后端镜像补上 Agent v1 文件。
+- 删除 WebSocket 通道（`websocket.py`、`log_broadcaster.py`、前端 `websocket.js`）。
+
 ### V3 P1 基座（2026-12-15）
 
 升级须知见 [docs/releases/upgrade-v3-p1.md](docs/releases/upgrade-v3-p1.md)。**所有用户需重新登录；数据库需经 `migrate` 服务切换到新迁移基线。**
