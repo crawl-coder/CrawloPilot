@@ -19,7 +19,8 @@
 # - MySQL / Redis 不映射到宿主机端口，只在内部网络可达；备份见 scripts/backup_database.sh。
 # - 源码不挂载进容器，改代码后需要重新 build。
 # - 上传的爬虫代码与任务日志放在命名卷 uploads（容器内 /data/uploads），不在代码目录下。
-# - CREDENTIAL_ENCRYPTION_KEY 一旦丢失，库里保存的 Git / SSH 凭据将无法解密，务必与数据库一起备份。
+# - CREDENTIAL_ENCRYPTION_KEY 一旦丢失，库里保存的 Git / SSH 凭据将无法解密，务必另行保管（备份只记指纹）。
+#   备份 / 恢复见 docs/guides/backup-restore.md（scripts/backup_database.sh、scripts/restore_database.sh）。
 
 x-backend-env: &backend-env
   # 必须设置的密钥与口令（缺失时 compose 报错退出，不会用默认值启动）
@@ -35,6 +36,8 @@ x-backend-env: &backend-env
   MYSQL_USER: ${MYSQL_USER:-crawlopilot}
   MYSQL_DATABASE: ${MYSQL_DATABASE:-crawlopilot}
   UPLOAD_DIR: /data/uploads
+  # 旧执行器（SSH / Docker / 旧 Agent 节点）：3.0 默认关闭、3.1 删除；升级过渡期可在 .env 设 LEGACY_EXECUTORS=true
+  LEGACY_EXECUTORS: ${LEGACY_EXECUTORS:-false}
 
 x-backend-build: &backend-build
   # 构建上下文是仓库根目录：镜像里需要 agent/crawlo_agent.py（一键部署 Agent 用）

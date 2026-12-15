@@ -72,9 +72,19 @@ def local_executor_enabled() -> bool:
     return os.environ.get("LOCAL_EXECUTOR_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
+def has_platform_perm(user, perm: str) -> bool:
+    """平台级权限码（V3 P5：不再直接判 is_superuser）。Principal 与 User 都适用；
+    限定团队的 API Token 不带平台权限，作用域不含该码的 token 也没有。"""
+    if not user:
+        return False
+    from app.core.permissions import as_principal
+    return as_principal(user).has(perm)
+
+
 def _is_admin(user) -> bool:
-    """平台管理员（V3 P1：读 is_superuser；Principal 与 User 都适用，限定团队的 API Token 不算）"""
-    return bool(user) and bool(getattr(user, "is_superuser", False))
+    """本地执行 / 本机服务器的使用权：platform:system（平台管理员默认拥有）"""
+    from app.core.permissions import Perm
+    return has_platform_perm(user, Perm.PLATFORM_SYSTEM)
 
 
 def check_local_execution_allowed(actor) -> None:

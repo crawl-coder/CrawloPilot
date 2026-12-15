@@ -451,6 +451,10 @@ class Schedule(Base):
     settings = Column(JSON, nullable=True)
     env = Column(JSON, nullable=True)
     enabled = Column(Boolean, default=True)
+    # V3 P5：调度进程自动暂停的原因（目标指向旧节点 / 没有 Agent v1 的服务器，且 LEGACY_EXECUTORS 关闭）。
+    # 非空表示"因无 Agent 被暂停"，列入 GET /governance/todos；重新启用（或改目标后启用）时清空
+    paused_reason = Column(String(255), nullable=True)
+    paused_at = Column(DateTime, nullable=True)
     next_run_time = Column(DateTime)
     last_run_at = Column(DateTime)
     last_run_status = Column(String(32))
@@ -518,6 +522,7 @@ class TaskInstance(Base):
         Index("ix_task_instance_team_created", "team_id", "created_at"),
         Index("ix_task_instance_status", "status"),
         Index("ix_task_instance_spider_created", "spider_id", "created_at"),
+        Index("ix_task_instance_created_at", "created_at"),  # V3 P5：仪表盘跨团队按时间窗口统计
     )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
@@ -665,7 +670,8 @@ class RunEvent(Base):
 class ScheduleFire(Base):
     """调度触发记录（计划 4.3 / 5.5）。
 
-    outcome：created / retry / skipped_overlap / skipped_misfire / skipped_retry / failed。
+    outcome：created / retry / skipped_overlap / skipped_misfire / skipped_retry / failed /
+    paused_no_agent（V3 P5：目标没有 Agent v1，调度被自动暂停）。
     """
     __tablename__ = "schedule_fire"
     __table_args__ = (

@@ -2,6 +2,12 @@
 
 # 执行模式使用指南：本地 / SSH / Docker / Agent
 
+> **3.0 起旧执行器默认关闭**（`LEGACY_EXECUTORS=false`，3.1 删除）：SSH / Docker / 旧 Agent 节点不能再作为运行目标
+> （创建运行返回 400："旧执行器已关闭，请为该服务器安装 Agent v1，或设 LEGACY_EXECUTORS=true（3.1 移除）"），
+> 仍指向它们或没有 Agent v1 的服务器的调度会被调度进程自动暂停并列入"升级待办"页
+> （`GET /api/v1/governance/todos`）。推荐通道是服务器 + Agent v1；下文 SSH / Docker / 旧 Agent 章节只适用于
+> 升级过渡期临时打开 `LEGACY_EXECUTORS=true` 的部署。"本地"运行只受 `LOCAL_EXECUTOR_ENABLED` 控制，与该开关无关。
+
 > 本文回答一个问题：**怎么把一个爬虫跑到目标机器上**。每种模式给出前置条件、操作步骤与排错入口；
 > 四种模式的运行体验完全一致（同一运行对话框、同一任务详情页），差异只在"节点准备"这一步。
 

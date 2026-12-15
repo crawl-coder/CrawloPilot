@@ -238,9 +238,15 @@ class Settings(BaseSettings):
     RUN_EVENTS_MAX_SECONDS: int = 6 * 3600         # 单条 SSE 连接最长时长（之后客户端带游标重连）
 
     # V3 P2 服务器合并（docs/v3-refactor-plan.md 4.4、第 8 节"旧执行器"）
-    # 旧执行器（SSH / Docker / 旧 Agent 节点）：3.0 beta 期间默认保留；关闭后创建运行时拒绝 node 目标
-    # （POST /runs、/spiders/{id}/run、/execution/tasks、调度触发都经同一服务）。3.0 默认关闭，3.1 删除。
-    LEGACY_EXECUTORS: bool = True
+    # 旧执行器（SSH / Docker / 旧 Agent 节点）：3.0 起默认关闭（P5），3.1 删除。关闭时：
+    # - 创建运行（POST /runs、/spiders/{id}/run、/execution/tasks、重试、调度触发）拒绝 node 目标（400）；
+    # - 新建旧节点 / 旧执行通道、调度改用 node 目标都拒绝；
+    # - 调度进程定期把仍指向旧节点 / 没有 Agent v1 的服务器的启用调度自动暂停（paused_reason），
+    #   列入 GET /api/v1/governance/todos。
+    # 本地执行（不选目标，LOCAL_EXECUTOR_ENABLED）不受本开关影响。
+    LEGACY_EXECUTORS: bool = False
+    # 调度自动暂停检查周期（秒；调度进程启动时先检查一次）。0 = 只在启动时检查
+    SCHEDULE_AGENT_CHECK_INTERVAL_SECONDS: int = 600
     # Agent v1 安装时写入 Agent 配置的控制面地址（如 https://pilot.example.com）。
     # 空 = 用安装请求里的 server_url，再退回请求的 base_url
     AGENT_PUBLIC_URL: str = ""

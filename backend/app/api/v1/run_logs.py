@@ -25,7 +25,7 @@ from app.core.access import get_task_for_user
 from app.core.config import settings
 from app.core.database import SessionLocal, get_db
 from app.core.dependencies import get_current_user
-from app.core.permissions import Perm
+from app.core.permissions import Perm, requires
 from app.models import RunWorker, TaskInstance, TaskStatus
 from app.services.log_query import WorkerReader, download_stream, encode_cursor, query_logs
 from app.services.log_store import get_log_store, valid_worker
@@ -36,6 +36,7 @@ spider_router = APIRouter(prefix="/spiders", tags=["运行"])
 
 
 @spider_router.get("/{spider_id}/runs/trend")
+@requires(Perm.SPIDER_READ)
 async def spider_runs_trend(
     spider_id: int,
     limit: int = 30,
@@ -60,6 +61,7 @@ def _iso(dt):
 
 
 @router.get("/{run_id}/logs")
+@requires(Perm.TASK_READ)
 async def get_run_logs(
     run_id: int,
     worker: Optional[str] = Query(None, description="worker 名，或 all = 合并视图；不传 = 唯一 worker 或合并视图"),
@@ -87,6 +89,7 @@ async def get_run_logs(
 
 
 @router.get("/{run_id}/logs/download")
+@requires(Perm.TASK_READ)
 async def download_run_logs(
     run_id: int,
     worker: Optional[str] = Query(None, description="worker 名；不传 / all = 全部合并"),
@@ -272,6 +275,7 @@ async def _event_stream(request: Request, run_id: int, worker: Optional[str], of
 
 
 @router.get("/{run_id}/events")
+@requires(Perm.TASK_READ)
 async def run_events(
     run_id: int,
     request: Request,

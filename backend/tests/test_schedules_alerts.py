@@ -12,6 +12,10 @@ from app.models import (
 )
 from app.services.scheduler_service import SchedulerService, DEFAULT_TZ
 
+# 本模块测旧执行器 / 旧节点路径：3.0 起 LEGACY_EXECUTORS 默认关闭，这里显式开启
+pytestmark = pytest.mark.usefixtures("legacy_executors")
+
+
 
 @pytest.fixture
 def schedule_factory(db_session, make_spider, seed):

@@ -3,7 +3,7 @@ from fastapi.routing import APIRoute
 
 from app.core.audit import mask_changes
 from app.core.permissions import TeamRole
-from conftest import API, auth, fastapi_app
+from conftest import API, auth, fastapi_app, iter_api_routes
 
 
 def _rows(db_session, **filters):
@@ -20,7 +20,10 @@ def _rows(db_session, **filters):
 def test_every_write_route_declares_audit_action():
     """枚举全部非 GET 路由：每个都必须 @audit_action(...) 或 @no_audit(原因)"""
     missing = []
-    for route in fastapi_app.routes:
+    routes = iter_api_routes(fastapi_app)
+    # 防空转：FastAPI 新版本 app.routes 不再含 include_router 的子路由，必须展开后再检查
+    assert len(routes) > 100, f"只枚举到 {len(routes)} 个路由，展开逻辑失效？"
+    for path, route in routes:
         if not isinstance(route, APIRoute):
             continue
         if not (set(route.methods) - {"GET", "HEAD", "OPTIONS"}):
@@ -28,11 +31,11 @@ def test_every_write_route_declares_audit_action():
         endpoint = route.endpoint
         declared = getattr(endpoint, "__audit__", None)
         if declared:
-            assert "." in declared["action"], f"{route.path}: 动作应为点分枚举值，实际 {declared['action']}"
+            assert "." in declared["action"], f"{path}: 动作应为点分枚举值，实际 {declared['action']}"
             continue
         if getattr(endpoint, "__no_audit__", None):
             continue
-        missing.append(f"{sorted(route.methods)} {route.path} ({endpoint.__module__}.{endpoint.__name__})")
+        missing.append(f"{sorted(route.methods)} {path} ({endpoint.__module__}.{endpoint.__name__})")
     assert not missing, "以下写接口没有声明审计动作（@audit_action 或 @no_audit）：\n" + "\n".join(missing)
 
 

@@ -51,6 +51,7 @@ CrawloPilot 是爬虫管理平台：在**管理服务器**上管理爬虫项目�
 3. [开发调试环境方案](designs/dev-hybrid-deployment.md) —— Mac + 云服务器调试
 4. [Agent 使用说明](../agent/README.md) —— 节点 Agent 部署手册
 5. [版本发布管理](releases/README.md) —— 发版流程与版本索引
+6. [备份与恢复](guides/backup-restore.md) —— 备份内容、密钥保管、恢复步骤与演练
 
 ---
 

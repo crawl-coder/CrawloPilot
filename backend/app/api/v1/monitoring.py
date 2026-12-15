@@ -10,7 +10,7 @@ from app.core.time_utils import cn_now
 from app.core.audit import no_audit
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, get_principal, require
-from app.core.permissions import Perm, Principal, authorize, mark_denied
+from app.core.permissions import Perm, Principal, authorize, mark_denied, requires, AUTHENTICATED
 from app.models import User
 import logging
 
@@ -20,6 +20,7 @@ router = APIRouter(prefix="/monitoring", tags=["监控"])
 
 
 @router.get("/health")
+@requires(AUTHENTICATED)
 async def get_health_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -47,6 +48,7 @@ async def get_health_status(
 
 
 @router.get("/health/detail")
+@requires(Perm.PLATFORM_SYSTEM)
 async def get_health_detail(
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_SYSTEM))
@@ -71,6 +73,7 @@ async def get_health_detail(
 
 
 @router.get("/dashboard")
+@requires(Perm.TASK_READ, note="各板块再按 node:read / schedule:read / alert:read 取团队范围")
 @no_audit("只读：仪表盘汇总")
 async def get_dashboard_data(
     team_id: Optional[int] = Query(None, description="只统计该团队；不传 = 调用者可见的全部团队"),

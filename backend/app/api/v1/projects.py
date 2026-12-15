@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import AuditContext, audit_action, diff_changes, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_principal
-from app.core.permissions import Perm, Principal
+from app.core.permissions import Perm, Principal, requires
 from app.models import Project, ProjectStatus
 from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectInDB
 from app.core.access import ensure_team_permission, get_project_for_user, scope_projects
@@ -131,6 +131,7 @@ def _validate_project_params(data: dict) -> None:
 
 
 @router.get("")
+@requires(Perm.PROJECT_READ)
 def list_projects(
     skip: int = 0,
     limit: int = 20,
@@ -162,6 +163,7 @@ def list_projects(
 
 @router.post("", response_model=ProjectInDB, status_code=status.HTTP_201_CREATED)
 @audit_action("project.create", "project")
+@requires(Perm.PROJECT_WRITE)
 def create_project(
     project_data: ProjectCreate,
     db: Session = Depends(get_db),
@@ -184,6 +186,7 @@ def create_project(
 
 
 @router.get("/{project_id}", response_model=ProjectInDB)
+@requires(Perm.PROJECT_READ)
 def get_project(
     project_id: int,
     db: Session = Depends(get_db),
@@ -196,6 +199,7 @@ def get_project(
 @router.put("/{project_id}", response_model=ProjectInDB)
 @router.patch("/{project_id}", response_model=ProjectInDB)
 @audit_action("project.update", "project")
+@requires(Perm.PROJECT_WRITE, Perm.PROJECT_DELETE)
 def update_project(
     project_id: int,
     project_data: ProjectUpdate,
@@ -224,6 +228,7 @@ def update_project(
 
 @router.delete("/{project_id}")
 @audit_action("project.delete", "project")
+@requires(Perm.PROJECT_DELETE)
 def delete_project(
     project_id: int,
     db: Session = Depends(get_db),

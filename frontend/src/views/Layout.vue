@@ -72,6 +72,12 @@
           <span>操作审计</span>
         </el-menu-item>
 
+        <el-menu-item v-if="userStore.canAny('platform:system') || userStore.canAny('audit:read')"
+                      index="/governance/todos">
+          <el-icon><Warning /></el-icon>
+          <span>升级待办</span>
+        </el-menu-item>
+
         <el-sub-menu v-if="userStore.isAdmin" index="system">
           <template #title>
             <el-icon><Setting /></el-icon>

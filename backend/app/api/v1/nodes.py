@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from app.core.database import get_db
 from app.core.dependencies import require
 from app.core.audit import audit_action
-from app.core.permissions import Perm
+from app.core.permissions import Perm, requires
 from app.models import User, Node, NodeStatus
 from app.services.node_service import NodeService
 import logging
@@ -114,6 +114,7 @@ class NodeTestResult(BaseModel):
 
 @router.post("", response_model=NodeCreatedResponse)
 @audit_action("node.create", "node")
+@requires(Perm.PLATFORM_NODES)
 async def create_node(
     node_data: NodeCreate,
     db: Session = Depends(get_db),
@@ -127,7 +128,12 @@ async def create_node(
     - **port**: Docker API 端口（默认 2375）
     - **docker_host**: Docker socket 路径
     - **labels**: 节点标签
+
+    旧执行器关闭（LEGACY_EXECUTORS=false，3.0 默认）时拒绝新建（400）。
     """
+    from app.services.run_service import LEGACY_DISABLED_MESSAGE, legacy_executors_enabled
+    if not legacy_executors_enabled():
+        raise HTTPException(status_code=400, detail=LEGACY_DISABLED_MESSAGE)
     try:
         node_service = NodeService(db)
         node = node_service.create_node(
@@ -157,6 +163,7 @@ async def create_node(
 
 @router.put("/{node_id}", response_model=NodeResponse)
 @audit_action("node.update", "node")
+@requires(Perm.PLATFORM_NODES)
 async def update_node(
     node_id: int,
     node_data: NodeUpdate,
@@ -199,6 +206,7 @@ async def update_node(
 
 
 @router.get("", response_model=List[NodeResponse])
+@requires(Perm.NODE_READ)
 async def list_nodes(
     status: Optional[NodeStatus] = None,
     limit: int = 100,
@@ -227,6 +235,7 @@ async def list_nodes(
 
 
 @router.get("/{node_id}", response_model=NodeResponse)
+@requires(Perm.NODE_READ)
 async def get_node(
     node_id: int,
     db: Session = Depends(get_db),
@@ -251,6 +260,7 @@ async def get_node(
 
 @router.post("/{node_id}/agent-token/rotate", response_model=AgentTokenResponse)
 @audit_action("node.agent_token.rotate", "node")
+@requires(Perm.PLATFORM_NODES)
 async def rotate_agent_token(
     node_id: int,
     db: Session = Depends(get_db),
@@ -269,6 +279,7 @@ async def rotate_agent_token(
 
 @router.post("/{node_id}/test", response_model=NodeTestResult)
 @audit_action("node.test", "node")
+@requires(Perm.PLATFORM_NODES)
 async def test_node_connection(
     node_id: int,
     db: Session = Depends(get_db),
@@ -291,6 +302,7 @@ async def test_node_connection(
 
 @router.post("/health-check")
 @audit_action("node.health_check", "node")
+@requires(Perm.PLATFORM_NODES)
 async def check_all_nodes_health(
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
@@ -306,6 +318,7 @@ async def check_all_nodes_health(
 
 @router.post("/{node_id}/drain")
 @audit_action("node.drain", "node")
+@requires(Perm.PLATFORM_NODES)
 async def drain_node(
     node_id: int,
     db: Session = Depends(get_db),
@@ -332,6 +345,7 @@ async def drain_node(
 
 @router.post("/{node_id}/activate")
 @audit_action("node.activate", "node")
+@requires(Perm.PLATFORM_NODES)
 async def activate_node(
     node_id: int,
     db: Session = Depends(get_db),
@@ -359,6 +373,7 @@ async def activate_node(
 
 @router.delete("/{node_id}")
 @audit_action("node.delete", "node")
+@requires(Perm.PLATFORM_NODES)
 async def delete_node(
     node_id: int,
     db: Session = Depends(get_db),
@@ -386,6 +401,7 @@ async def delete_node(
 
 
 @router.get("/{node_id}/containers")
+@requires(Perm.NODE_READ)
 async def get_node_containers(
     node_id: int,
     db: Session = Depends(get_db),

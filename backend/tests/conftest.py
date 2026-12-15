@@ -298,3 +298,34 @@ def make_spider(client, admin_token, make_project):
         assert resp.status_code == 201, resp.text
         return resp.json()
     return _make
+
+
+@pytest.fixture
+def legacy_executors(monkeypatch):
+    """开启旧执行器（3.0 默认关闭，LEGACY_EXECUTORS=false）。测旧节点 / 旧执行器路径的用例显式使用。"""
+    monkeypatch.setattr(settings, "LEGACY_EXECUTORS", True)
+    return True
+
+
+def iter_api_routes(app=None):
+    """展开应用的全部 APIRoute，返回 [(完整路径, route)]。
+
+    FastAPI 0.16x 起 include_router 不再把子路由复制到 app.routes，而是挂一个惰性的
+    _IncludedRouter；直接遍历 app.routes 只能看到 app 上直接声明的几个路由（/health 等）。
+    权限 / 审计覆盖测试必须用这个函数枚举，否则会"空转通过"。"""
+    from fastapi.routing import APIRoute
+
+    try:
+        from fastapi.routing import _IncludedRouter
+    except ImportError:  # 旧版本 FastAPI：子路由已复制到 app.routes
+        _IncludedRouter = None
+
+    def _walk(routes, ctx):
+        for r in routes:
+            if _IncludedRouter is not None and isinstance(r, _IncludedRouter):
+                child = r.include_context if ctx is None else ctx.combine(r.include_context)
+                yield from _walk(r.original_router.routes, child)
+            elif isinstance(r, APIRoute):
+                yield (ctx.path_for(r) if ctx is not None else r.path), r
+
+    return list(_walk((app or fastapi_app).routes, None))

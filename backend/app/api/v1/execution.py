@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
-from app.core.permissions import Perm
+from app.core.permissions import Perm, requires
 from app.models import TaskInstance, TaskStatus, Spider, User, DeployMode
 from app.schemas.task import TaskCreate, TaskResponse, TaskStatusResponse, TaskLogResponse
 from app.core.access import get_spider_for_user, get_task_for_user, get_schedule_for_user, scope_tasks
@@ -73,6 +73,7 @@ def _has_store_logs(task) -> bool:
 
 @router.post("/tasks", response_model=TaskResponse)
 @audit_action("task.run", "task")
+@requires(Perm.TASK_RUN)
 async def create_and_execute_task(
     task_data: TaskCreate,
     background_tasks: BackgroundTasks,
@@ -142,6 +143,7 @@ async def create_and_execute_task(
 
 @router.post("/tasks/distributed")
 @audit_action("task.run_distributed", "task")
+@requires(Perm.TASK_RUN)
 async def create_distributed_tasks(
     spider_id: Optional[int] = None,
     node_ids: Optional[List[int]] = Body(None, embed=True),
@@ -159,6 +161,7 @@ async def create_distributed_tasks(
 
 @router.post("/tasks/{task_id}/pause")
 @audit_action("task.pause", "task")
+@requires(Perm.TASK_RUN)
 async def pause_task(
     task_id: str,
     db: Session = Depends(get_db),
@@ -199,6 +202,7 @@ async def pause_task(
 
 @router.post("/tasks/{task_id}/resume")
 @audit_action("task.resume", "task")
+@requires(Perm.TASK_RUN)
 async def resume_task(
     task_id: str,
     db: Session = Depends(get_db),
@@ -239,6 +243,7 @@ async def resume_task(
 
 @router.post("/tasks/{task_id}/stop")
 @audit_action("task.stop", "task")
+@requires(Perm.TASK_RUN)
 async def stop_task(
     task_id: str,
     keep_checkpoint: bool = Query(False, description="停止并保留断点（Agent v1）"),
@@ -266,6 +271,7 @@ async def stop_task(
 
 
 @router.get("/tasks/{task_id}/status", response_model=TaskStatusResponse)
+@requires(Perm.TASK_READ)
 async def get_task_status(
     task_id: str,
     db: Session = Depends(get_db),
@@ -324,6 +330,7 @@ async def get_task_status(
 
 
 @router.get("/tasks/{task_id}/logs", response_model=TaskLogResponse)
+@requires(Perm.TASK_READ)
 async def get_task_logs(
     task_id: str,
     tail: int = 100,
@@ -377,6 +384,7 @@ async def get_task_logs(
 
 
 @router.get("/tasks")
+@requires(Perm.TASK_READ)
 async def list_tasks(
     spider_id: Optional[str] = None,
     schedule_id: Optional[int] = None,
@@ -441,6 +449,7 @@ async def list_tasks(
 # ==================== 静态子路径（必须注册在 /tasks/{task_id} 之前） ====================
 
 @router.get("/tasks/running")
+@requires(Perm.TASK_READ)
 async def get_running_tasks(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -453,6 +462,7 @@ async def get_running_tasks(
 
 
 @router.get("/tasks/stats/summary")
+@requires(Perm.TASK_READ)
 async def get_task_stats(
     schedule_id: Optional[int] = None,
     db: Session = Depends(get_db),
@@ -482,6 +492,7 @@ async def get_task_stats(
 
 
 @router.get("/tasks/recent")
+@requires(Perm.TASK_READ)
 async def get_recent_tasks(
     limit: int = 100,
     db: Session = Depends(get_db),
@@ -497,6 +508,7 @@ async def get_recent_tasks(
 
 
 @router.get("/tasks/schedule/{schedule_id}")
+@requires(Perm.SCHEDULE_READ, Perm.TASK_READ)
 async def get_tasks_by_schedule(
     schedule_id: int,
     limit: int = 50,
@@ -514,6 +526,7 @@ async def get_tasks_by_schedule(
 
 
 @router.get("/tasks/status/{status}")
+@requires(Perm.TASK_READ)
 async def get_tasks_by_status(
     status: str,
     limit: int = 50,
@@ -610,6 +623,7 @@ def _serialize_task(task: TaskInstance, spider: Optional[Spider] = None) -> dict
 
 
 @router.get("/tasks/{task_id}")
+@requires(Perm.TASK_READ)
 async def get_task_detail(
     task_id: str,
     db: Session = Depends(get_db),
@@ -639,6 +653,7 @@ async def get_task_detail(
 
 @router.post("/tasks/{task_id}/retry")
 @audit_action("task.retry", "task")
+@requires(Perm.TASK_RUN)
 async def retry_task(
     task_id: str,
     background_tasks: BackgroundTasks,
@@ -670,6 +685,7 @@ async def retry_task(
 
 @router.delete("/tasks/{task_id}")
 @audit_action("task.delete", "task")
+@requires(Perm.TASK_DELETE)
 async def delete_task(
     task_id: str,
     db: Session = Depends(get_db),

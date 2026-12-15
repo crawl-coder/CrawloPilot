@@ -22,7 +22,7 @@ from app.core.audit import audit_action
 from app.core.database import get_db
 from app.core.dependencies import get_principal
 from app.core.pagination import clamp_pagination
-from app.core.permissions import Perm, Principal, authorize, mark_denied
+from app.core.permissions import Perm, Principal, authorize, mark_denied, requires
 from app.core.time_utils import cn_now
 from app.models import (
     AlertChannel, AlertOutbox, AlertRecord, AlertRule, AlertRuleChannel,
@@ -374,6 +374,7 @@ def _apply_channel_links(db: Session, p: Principal, rule: AlertRule, channel_ids
 # ==================== 规则接口 ====================
 
 @router.get("/rules")
+@requires(Perm.ALERT_READ)
 async def list_rules(
     team_id: Optional[int] = None,
     scope_type: Optional[str] = None,
@@ -417,6 +418,7 @@ async def list_rules(
 
 @router.post("/rules", status_code=201)
 @audit_action("alert.rule.create", "alert_rule")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def create_rule(
     data: AlertRuleCreate,
     db: Session = Depends(get_db),
@@ -470,6 +472,7 @@ async def create_rule(
 @router.put("/rules/{rule_id}")
 @router.patch("/rules/{rule_id}")
 @audit_action("alert.rule.update", "alert_rule")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def update_rule(
     rule_id: int,
     data: AlertRuleUpdate,
@@ -549,6 +552,7 @@ async def update_rule(
 
 @router.delete("/rules/{rule_id}")
 @audit_action("alert.rule.delete", "alert_rule")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def delete_rule(
     rule_id: int,
     db: Session = Depends(get_db),
@@ -568,6 +572,7 @@ async def delete_rule(
 
 @router.post("/rules/{rule_id}/silence")
 @audit_action("alert.rule.silence", "alert_rule")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def silence_rule(
     rule_id: int,
     data: SilencePayload,
@@ -597,6 +602,7 @@ async def silence_rule(
 @router.post("/rules/{rule_id}/unsilence")
 @router.delete("/rules/{rule_id}/silence")
 @audit_action("alert.rule.unsilence", "alert_rule")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def unsilence_rule(
     rule_id: int,
     db: Session = Depends(get_db),
@@ -641,6 +647,7 @@ def _incoming_channel_config(channel_type: str, config: Optional[Dict[str, Any]]
 
 
 @router.get("/channels")
+@requires(Perm.ALERT_READ)
 async def list_channels(
     team_id: Optional[int] = None,
     db: Session = Depends(get_db),
@@ -663,6 +670,7 @@ async def list_channels(
 
 @router.post("/channels", status_code=201)
 @audit_action("alert.channel.create", "alert_channel")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def create_channel(
     data: AlertChannelCreate,
     db: Session = Depends(get_db),
@@ -703,6 +711,7 @@ async def create_channel(
 @router.patch("/channels/{channel_id}")
 @router.put("/channels/{channel_id}")
 @audit_action("alert.channel.update", "alert_channel")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def update_channel(
     channel_id: int,
     data: AlertChannelUpdate,
@@ -758,6 +767,7 @@ async def update_channel(
 
 @router.delete("/channels/{channel_id}")
 @audit_action("alert.channel.delete", "alert_channel")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def delete_channel(
     channel_id: int,
     db: Session = Depends(get_db),
@@ -773,6 +783,7 @@ async def delete_channel(
 
 @router.post("/channels/{channel_id}/test")
 @audit_action("alert.channel.test", "alert_channel")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def test_channel(
     channel_id: int,
     db: Session = Depends(get_db),
@@ -826,6 +837,7 @@ def _parse_dt_param(value: Optional[datetime], end_of_day: bool = False) -> Opti
 
 
 @router.get("/records")
+@requires(Perm.ALERT_READ)
 async def list_records(
     status_value: Optional[str] = Query(None, alias="status"),
     rule_id: Optional[int] = None,
@@ -886,6 +898,7 @@ async def list_records(
 @router.post("/records/batch_ack")
 @router.post("/records/ack-batch")
 @audit_action("alert.record.batch_ack", "alert_record")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def batch_acknowledge_records(
     data: BatchAckPayload,
     db: Session = Depends(get_db),
@@ -919,6 +932,7 @@ async def batch_acknowledge_records(
 @router.post("/records/{record_id}/ack")
 @router.post("/records/{record_id}/acknowledge")
 @audit_action("alert.record.ack", "alert_record")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def acknowledge_record(
     record_id: int,
     db: Session = Depends(get_db),
@@ -937,6 +951,7 @@ async def acknowledge_record(
 
 @router.post("/records/{record_id}/resolve")
 @audit_action("alert.record.resolve", "alert_record")
+@requires(Perm.ALERT_WRITE, Perm.PLATFORM_ALERTS)
 async def resolve_alert_record(
     record_id: int,
     data: Optional[ResolvePayload] = None,

@@ -8,6 +8,10 @@ from conftest import API, auth
 from app.core.database import SessionLocal
 from app.models import TaskInstance, TaskStatus, DeployMode, Node, NodeStatus
 
+# 本模块测旧执行器 / 旧节点路径：3.0 起 LEGACY_EXECUTORS 默认关闭，这里显式开启
+pytestmark = pytest.mark.usefixtures("legacy_executors")
+
+
 FIXTURES = Path(__file__).parent / "fixtures"
 TERMINAL = {"success", "failed", "cancelled", "timeout"}
 

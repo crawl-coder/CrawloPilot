@@ -108,7 +108,8 @@ def require(perm: str):
 
 
 def require_admin(principal: Principal = Depends(get_principal)) -> Principal:
-    """平台管理员（is_superuser）。新代码请用 require(Perm.PLATFORM_xxx) 表达具体权限。"""
+    """平台管理员（is_superuser）。已弃用：V3 P5 起接口一律用 require(Perm.PLATFORM_xxx) 表达具体的平台权限码
+    （平台管理员默认拥有全部 platform:*；API Token 的作用域会进一步收窄），本函数不再被任何接口使用。"""
     if not principal.is_superuser:
         from app.core.permissions import mark_denied
         mark_denied(principal, "platform:*")

@@ -19,7 +19,7 @@ from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import require
-from app.core.permissions import Perm, Principal, as_principal
+from app.core.permissions import Perm, Principal, as_principal, requires
 from app.models import Server, ServerJob
 from app.services.server_service import ServerService
 
@@ -101,7 +101,8 @@ class EnrollTokenIn(BaseModel):
 
 def _visible_team_ids(db, principal) -> Optional[set]:
     p = as_principal(principal, db)
-    return None if p.is_superuser else (p.team_ids_with(Perm.NODE_READ) or set())
+    # platform:nodes 看全部团队的服务器；其余只看共享服务器与自己团队（node:read）的服务器
+    return None if p.has(Perm.PLATFORM_NODES) else (p.team_ids_with(Perm.NODE_READ) or set())
 
 
 def _get_visible(db, principal, server_id: int) -> Server:
@@ -164,6 +165,7 @@ def _start_after_commit(job_id: int) -> None:
 
 @router.post("/batch-deploy-agent")
 @audit_action("server.agent.install", "server")
+@requires(Perm.PLATFORM_NODES)
 async def batch_deploy_agent(
     data: AgentBatchDeployRequest,
     request: Request,
@@ -197,6 +199,7 @@ async def batch_deploy_agent(
 
 @router.post("")
 @audit_action("server.create", "server")
+@requires(Perm.PLATFORM_NODES)
 async def create_server(
     data: ServerCreate,
     db: Session = Depends(get_db),
@@ -220,6 +223,7 @@ async def create_server(
 
 
 @router.get("")
+@requires(Perm.NODE_READ, Perm.PLATFORM_NODES)
 async def list_servers(
     status: Optional[str] = None,
     keyword: Optional[str] = None,
@@ -259,6 +263,7 @@ async def list_servers(
 
 
 @router.get("/{server_id}")
+@requires(Perm.NODE_READ, Perm.PLATFORM_NODES)
 async def get_server(
     server_id: int,
     db: Session = Depends(get_db),
@@ -271,6 +276,7 @@ async def get_server(
 
 @router.put("/{server_id}")
 @audit_action("server.update", "server")
+@requires(Perm.PLATFORM_NODES)
 async def update_server(
     server_id: int,
     data: ServerUpdate,
@@ -297,6 +303,7 @@ async def update_server(
 
 @router.patch("/{server_id}/admin")
 @audit_action("server.admin", "server")
+@requires(Perm.PLATFORM_NODES)
 async def update_server_admin(
     server_id: int,
     data: ServerAdminUpdate,
@@ -322,6 +329,7 @@ async def update_server_admin(
 
 @router.delete("/{server_id}")
 @audit_action("server.delete", "server")
+@requires(Perm.PLATFORM_NODES)
 async def delete_server(
     server_id: int,
     db: Session = Depends(get_db),
@@ -340,6 +348,7 @@ async def delete_server(
 
 @router.post("/{server_id}/probe")
 @audit_action("server.probe", "server")
+@requires(Perm.PLATFORM_NODES)
 async def probe_server(
     server_id: int,
     db: Session = Depends(get_db),
@@ -355,6 +364,7 @@ async def probe_server(
 
 @router.post("/{server_id}/maintenance")
 @audit_action("server.maintenance", "server")
+@requires(Perm.PLATFORM_NODES)
 async def enter_maintenance(
     server_id: int,
     db: Session = Depends(get_db),
@@ -369,6 +379,7 @@ async def enter_maintenance(
 
 @router.post("/{server_id}/recover")
 @audit_action("server.recover", "server")
+@requires(Perm.PLATFORM_NODES)
 async def exit_maintenance(
     server_id: int,
     db: Session = Depends(get_db),
@@ -383,6 +394,7 @@ async def exit_maintenance(
 
 @router.post("/{server_id}/enroll-token")
 @audit_action("server.agent.enroll_token", "server")
+@requires(Perm.PLATFORM_NODES)
 async def create_enroll_token(
     server_id: int,
     data: Optional[EnrollTokenIn] = None,
@@ -415,6 +427,7 @@ async def create_enroll_token(
 # ==================== 管理通道（server_access） ====================
 
 @router.get("/{server_id}/access")
+@requires(Perm.PLATFORM_NODES)
 async def get_access(
     server_id: int,
     db: Session = Depends(get_db),
@@ -428,6 +441,7 @@ async def get_access(
 
 @router.put("/{server_id}/access")
 @audit_action("server.access.update", "server")
+@requires(Perm.PLATFORM_NODES)
 async def put_access(
     server_id: int,
     data: AccessIn,
@@ -451,6 +465,7 @@ async def put_access(
 
 @router.delete("/{server_id}/access")
 @audit_action("server.access.delete", "server")
+@requires(Perm.PLATFORM_NODES)
 async def delete_access(
     server_id: int,
     db: Session = Depends(get_db),
@@ -485,6 +500,7 @@ async def _agent_job(job_type: str, server_id: int, data: Optional[AgentJobIn], 
 
 @router.post("/{server_id}/agent/install", status_code=202)
 @audit_action("server.agent.install", "server")
+@requires(Perm.PLATFORM_NODES)
 async def install_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
                         db: Session = Depends(get_db),
                         current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
@@ -494,6 +510,7 @@ async def install_agent(server_id: int, request: Request, data: Optional[AgentJo
 
 @router.post("/{server_id}/agent/upgrade", status_code=202)
 @audit_action("server.agent.upgrade", "server")
+@requires(Perm.PLATFORM_NODES)
 async def upgrade_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
                         db: Session = Depends(get_db),
                         current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
@@ -503,6 +520,7 @@ async def upgrade_agent(server_id: int, request: Request, data: Optional[AgentJo
 
 @router.post("/{server_id}/agent/diagnose", status_code=202)
 @audit_action("server.agent.diagnose", "server")
+@requires(Perm.PLATFORM_NODES)
 async def diagnose_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
                          db: Session = Depends(get_db),
                          current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
@@ -512,6 +530,7 @@ async def diagnose_agent(server_id: int, request: Request, data: Optional[AgentJ
 
 @router.post("/{server_id}/agent/install-command")
 @audit_action("server.agent.install_command", "server")
+@requires(Perm.PLATFORM_NODES)
 async def agent_install_command(
     server_id: int,
     request: Request,
@@ -545,6 +564,7 @@ async def agent_install_command(
 
 
 @router.get("/{server_id}/jobs")
+@requires(Perm.PLATFORM_NODES)
 async def list_jobs(
     server_id: int,
     limit: int = 20,
@@ -560,6 +580,7 @@ async def list_jobs(
 
 
 @router.get("/{server_id}/jobs/{job_id}")
+@requires(Perm.PLATFORM_NODES)
 async def get_job(
     server_id: int,
     job_id: int,
@@ -575,6 +596,7 @@ async def get_job(
 # ==================== 旧通道（弃用） ====================
 
 @router.get("/{server_id}/nodes")
+@requires(Perm.NODE_READ, Perm.PLATFORM_NODES)
 async def list_server_nodes(
     server_id: int,
     db: Session = Depends(get_db),
@@ -607,6 +629,7 @@ async def list_server_nodes(
 
 @router.post("/{server_id}/nodes")
 @audit_action("server.node.create", "server")
+@requires(Perm.PLATFORM_NODES)
 async def create_server_node(
     server_id: int,
     data: ServerChannelCreate,

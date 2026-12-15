@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.access import ensure_team_permission
@@ -19,7 +20,7 @@ from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.crypto import decrypt_text, encrypt_text
 from app.core.database import get_db
 from app.core.dependencies import get_principal
-from app.core.permissions import Perm, Principal, authorize, mark_denied
+from app.core.permissions import Perm, Principal, authorize, mark_denied, requires
 from app.models import ClusterConnection, TaskInstance
 from app.services.cluster_service import parse_redis_endpoint, validate_redis_url
 
@@ -127,6 +128,7 @@ def _find_by_name(db: Session, team_id: Optional[int], name: str, exclude_id: Op
 
 
 @router.get("", response_model=List[ClusterConnectionOut])
+@requires(Perm.CREDENTIAL_READ, Perm.PLATFORM_CREDENTIALS)
 async def list_connections(
     team_id: Optional[int] = None,
     include_inactive: bool = False,
@@ -138,13 +140,14 @@ async def list_connections(
     if team_id is not None:
         _check_scope(db, principal, team_id, write=False)
         query = query.filter(ClusterConnection.team_id == team_id)
-    elif principal.is_superuser:
-        pass  # 管理员可看全部（含平台级）
     else:
+        # 平台级连接：platform:credentials；团队级：有 credential:read 的团队（平台管理员为全部团队）
         team_ids = principal.team_ids_with(Perm.CREDENTIAL_READ)
-        if not team_ids:
-            return []
-        query = query.filter(ClusterConnection.team_id.in_(team_ids))
+        with_platform = principal.has(Perm.PLATFORM_CREDENTIALS)
+        team_clause = ClusterConnection.team_id.isnot(None) if team_ids is None else \
+            ClusterConnection.team_id.in_(sorted(team_ids) or [0])
+        query = query.filter(or_(team_clause, ClusterConnection.team_id.is_(None)) if with_platform
+                             else team_clause)
     if not include_inactive:
         query = query.filter(ClusterConnection.is_active == True)  # noqa: E712
     rows = query.order_by(ClusterConnection.team_id, ClusterConnection.name, ClusterConnection.id).all()
@@ -152,6 +155,7 @@ async def list_connections(
 
 
 @router.get("/{conn_id}", response_model=ClusterConnectionOut)
+@requires(Perm.CREDENTIAL_READ, Perm.PLATFORM_CREDENTIALS)
 async def get_connection(
     conn_id: int,
     db: Session = Depends(get_db),
@@ -163,6 +167,7 @@ async def get_connection(
 
 @router.post("", response_model=ClusterConnectionOut, status_code=status.HTTP_201_CREATED)
 @audit_action("cluster_connection.create", "cluster_connection")
+@requires(Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
 async def create_connection(
     payload: ClusterConnectionCreate,
     db: Session = Depends(get_db),
@@ -205,6 +210,7 @@ async def create_connection(
 
 @router.patch("/{conn_id}", response_model=ClusterConnectionOut)
 @audit_action("cluster_connection.update", "cluster_connection")
+@requires(Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
 async def update_connection(
     conn_id: int,
     payload: ClusterConnectionUpdate,
@@ -246,6 +252,7 @@ async def update_connection(
 
 @router.delete("/{conn_id}")
 @audit_action("cluster_connection.delete", "cluster_connection")
+@requires(Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
 async def delete_connection(
     conn_id: int,
     db: Session = Depends(get_db),

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import revoke_user_sessions
 from app.core.permissions import (
-    PERMISSION_LABELS, PLATFORM_PERMISSIONS, ROLE_PERMISSIONS, ROLE_RANK, Principal, TeamRole,
+    PERMISSION_LABELS, PLATFORM_PERMISSIONS, ROLE_PERMISSIONS, ROLE_RANK, Perm, Principal, TeamRole,
 )
 from app.core.security import get_password_hash, password_policy_error
 from app.core.time_utils import cn_now
@@ -115,7 +115,7 @@ def role_at_least(role, minimum: TeamRole) -> bool:
 def me_payload(db: Session, principal: Principal) -> dict:
     user = principal.user
     memberships = principal.memberships
-    if principal.is_superuser:
+    if principal.has(Perm.PLATFORM_TEAMS):  # 团队切换器：platform:teams 列出全部团队
         teams = db.query(Team).filter(Team.archived_at.is_(None)).order_by(Team.created_at, Team.id).all()
     else:
         ids = list(memberships)

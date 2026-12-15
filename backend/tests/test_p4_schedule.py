@@ -17,6 +17,10 @@ from app.models import (
 from app.services import schedule_engine
 from app.services.schedule_engine import compute_next_fire, normalize_retry_policy
 
+# 本模块测旧执行器 / 旧节点路径：3.0 起 LEGACY_EXECUTORS 默认关闭，这里显式开启
+pytestmark = pytest.mark.usefixtures("legacy_executors")
+
+
 S = TaskStatus
 _SLOT_SEQ = itertools.count(1)
 

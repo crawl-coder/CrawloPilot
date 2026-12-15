@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_principal
-from app.core.permissions import Perm, Principal, authorize, mark_denied
+from app.core.permissions import Perm, Principal, authorize, mark_denied, requires
 from app.models import ClusterConnection
 from app.services import cluster_service, dead_letter_service as svc
 
@@ -123,6 +123,7 @@ def _close(client) -> None:
 
 
 @router.get("/streams")
+@requires(Perm.TASK_READ, Perm.PLATFORM_CREDENTIALS)
 async def list_streams(
     cluster_connection_id: Optional[int] = Query(None, description="集群连接 ID；省略时必须给 team_id"),
     team_id: Optional[int] = Query(None, description="团队 ID（取该团队启用的团队级连接）"),
@@ -140,6 +141,7 @@ async def list_streams(
 
 
 @router.get("/messages")
+@requires(Perm.TASK_READ, Perm.PLATFORM_CREDENTIALS)
 async def list_messages(
     cluster_connection_id: Optional[int] = Query(None, description="集群连接 ID；省略时必须给 team_id"),
     team_id: Optional[int] = Query(None, description="团队 ID"),
@@ -160,6 +162,7 @@ async def list_messages(
 
 @router.post("/retry")
 @audit_action("dead_letter.retry", "cluster_connection")
+@requires(Perm.TASK_RUN, Perm.PLATFORM_CREDENTIALS)
 async def retry_messages(
     payload: RetryIn,
     db: Session = Depends(get_db),
@@ -186,6 +189,7 @@ async def retry_messages(
 
 @router.delete("/messages")
 @audit_action("dead_letter.discard", "cluster_connection")
+@requires(Perm.TASK_DELETE, Perm.PLATFORM_CREDENTIALS)
 async def discard_messages(
     payload: DiscardIn,
     db: Session = Depends(get_db),

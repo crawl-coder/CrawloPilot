@@ -162,7 +162,7 @@ def legacy_agent_node(db_session):
     return node.id
 
 
-def test_node_target_goes_to_legacy_executor(client, admin_token, coded_spider, legacy_agent_node):
+def test_node_target_goes_to_legacy_executor(client, admin_token, coded_spider, legacy_agent_node, legacy_executors):
     spider = coded_spider()
     resp = _post(client, admin_token, spider_id=spider["id"], node_id=legacy_agent_node,
                  settings={"LOG_LEVEL": "INFO"}, spider_args={"k": "v w"})

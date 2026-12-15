@@ -19,7 +19,7 @@ from app.core.dependencies import get_current_user
 from app.models import CodeRevision, Node, Schedule, ScheduleFire, ScheduleType, Spider, TaskInstance, User
 from app.core.access import get_schedule_for_user, get_spider_for_user, scope_schedules
 from app.core.audit import AuditContext, audit_action, diff_changes, get_audit, no_audit
-from app.core.permissions import Perm
+from app.core.permissions import Perm, requires, AUTHENTICATED
 from app.services import schedule_engine
 
 router = APIRouter(prefix="/schedules", tags=["定时任务"])
@@ -109,6 +109,8 @@ class ScheduleOut(BaseModel):
     revision_policy: str = "follow_current"
     pinned_revision_id: Optional[int] = None
     enabled: bool
+    paused_reason: Optional[str] = None   # V3 P5：因目标没有 Agent v1 被自动暂停的原因
+    paused_at: Optional[datetime] = None
     next_run_time: Optional[datetime] = None
     last_run_at: Optional[datetime] = None
     last_run_status: Optional[str] = None
@@ -340,6 +342,8 @@ def _serialize(sched: Schedule) -> ScheduleOut:
         revision_policy=sched.revision_policy or "follow_current",
         pinned_revision_id=sched.pinned_revision_id,
         enabled=sched.enabled,
+        paused_reason=getattr(sched, "paused_reason", None),
+        paused_at=getattr(sched, "paused_at", None),
         next_run_time=sched.next_run_time,
         last_run_at=sched.last_run_at,
         last_run_status=sched.last_run_status,
@@ -362,6 +366,17 @@ def _node_server_id(db, node_id) -> Optional[int]:
     return node.server_id if node else None
 
 
+def _ensure_runnable_target(db, sched: Schedule) -> None:
+    """启用前检查（V3 P5）：旧执行器关闭时，目标没有 Agent v1 的调度不允许启用（409，带原因）。"""
+    from app.services.governance import schedule_agent_problem
+    from app.services.run_service import legacy_executors_enabled
+    if legacy_executors_enabled():
+        return
+    reason = schedule_agent_problem(db, sched)
+    if reason:
+        raise HTTPException(status_code=409, detail=f"无法启用：{reason}")
+
+
 def _resolve_target(db, target, team_id, node_id):
     """调度目标：target 优先（服务器 / 标签 / 任意），否则旧 node_id。返回 (target, server_id, node_id)"""
     from app.services.run_service import RunCreateError, resolve_schedule_target
@@ -376,6 +391,9 @@ def _resolve_target(db, target, team_id, node_id):
         node = db.query(Node).get(node_id)
         if not node:
             raise HTTPException(status_code=404, detail="节点不存在")
+        from app.services.run_service import legacy_disabled_message, legacy_executors_enabled
+        if not legacy_executors_enabled():
+            raise HTTPException(status_code=400, detail=legacy_disabled_message(db, node.id))
         return None, node.server_id, node.id
     return None, None, None
 
@@ -428,6 +446,7 @@ def _get_schedule_or_404(db, schedule_id) -> Schedule:
 # ==================== API ====================
 
 @router.get("", response_model=List[ScheduleOut])
+@requires(Perm.SCHEDULE_READ)
 async def list_schedules(
     project_id: Optional[int] = None,
     team_id: Optional[int] = None,
@@ -482,6 +501,7 @@ def _preview_next_fires(sched_like: Schedule, count: int, now_utc: Optional[date
 
 
 @router.get("/preview")
+@requires(AUTHENTICATED)
 async def preview_schedule(
     schedule_type: str,
     cron_expr: Optional[str] = None,
@@ -510,6 +530,7 @@ async def preview_schedule(
 
 @router.post("", response_model=ScheduleOut, status_code=201)
 @audit_action("schedule.create", "schedule")
+@requires(Perm.SCHEDULE_WRITE)
 async def create_schedule(
     data: ScheduleCreate,
     db: Session = Depends(get_db),
@@ -583,6 +604,7 @@ async def create_schedule(
 
 @router.post("/{schedule_id}/preview")
 @no_audit("只读预览，不修改调度")
+@requires(Perm.SCHEDULE_READ)
 async def preview_schedule_by_id(
     schedule_id: int,
     body: Optional[PreviewRequest] = None,
@@ -603,6 +625,7 @@ async def preview_schedule_by_id(
 
 
 @router.get("/{schedule_id}", response_model=ScheduleOut)
+@requires(Perm.SCHEDULE_READ)
 async def get_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
@@ -615,6 +638,7 @@ async def get_schedule(
 @router.put("/{schedule_id}", response_model=ScheduleOut)
 @router.patch("/{schedule_id}", response_model=ScheduleOut)
 @audit_action("schedule.update", "schedule")
+@requires(Perm.SCHEDULE_WRITE)
 async def update_schedule(
     schedule_id: int,
     data: ScheduleUpdate,
@@ -706,6 +730,14 @@ async def update_schedule(
         and sched.run_at <= cn_now()
     ):
         raise HTTPException(status_code=400, detail="once 类型的运行时间必须是将来的时间")
+    if sched.enabled:
+        if payload.get("enabled") is True:
+            _ensure_runnable_target(db, sched)
+        if sched.paused_reason:
+            # 重新启用 / 编辑启用中的调度：清掉自动暂停标记（目标仍跑不了时调度进程会再次暂停）
+            changes["paused_reason"] = {"from": sched.paused_reason, "to": None}
+            sched.paused_reason = None
+            sched.paused_at = None
     audit.log(resource=sched, changes=changes)
     db.commit()
     trigger_fields = ("schedule_type", "cron_expr", "interval_seconds", "run_at", "timezone",
@@ -718,6 +750,7 @@ async def update_schedule(
 
 @router.delete("/{schedule_id}")
 @audit_action("schedule.delete", "schedule")
+@requires(Perm.SCHEDULE_WRITE)
 async def delete_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
@@ -742,6 +775,7 @@ async def delete_schedule(
 
 @router.post("/{schedule_id}/enable", response_model=ScheduleOut)
 @audit_action("schedule.enable", "schedule")
+@requires(Perm.SCHEDULE_WRITE)
 async def enable_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
@@ -752,8 +786,14 @@ async def enable_schedule(
     sched = _get_schedule_or_404(db, schedule_id)
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可启停")
-    audit.log(resource=sched, changes={"enabled": {"from": bool(sched.enabled), "to": True}})
+    _ensure_runnable_target(db, sched)
+    changes = {"enabled": {"from": bool(sched.enabled), "to": True}}
+    if sched.paused_reason:
+        changes["paused_reason"] = {"from": sched.paused_reason, "to": None}
+    audit.log(resource=sched, changes=changes)
     sched.enabled = True
+    sched.paused_reason = None
+    sched.paused_at = None
     db.commit()
     from app.services.scheduler_service import get_scheduler_service
     get_scheduler_service().sync_schedule(sched.id, recompute=True)
@@ -762,6 +802,7 @@ async def enable_schedule(
 
 @router.post("/{schedule_id}/disable", response_model=ScheduleOut)
 @audit_action("schedule.disable", "schedule")
+@requires(Perm.SCHEDULE_WRITE)
 async def disable_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
@@ -784,6 +825,7 @@ async def disable_schedule(
 
 @router.post("/{schedule_id}/run-now")
 @audit_action("schedule.run_now", "schedule")
+@requires(Perm.SCHEDULE_WRITE)
 async def run_schedule_now(
     schedule_id: int,
     db: Session = Depends(get_db),
@@ -811,6 +853,7 @@ async def run_schedule_now(
 
 
 @router.get("/{schedule_id}/fires")
+@requires(Perm.SCHEDULE_READ)
 async def schedule_fires(
     schedule_id: int,
     outcome: Optional[str] = None,
@@ -850,6 +893,7 @@ async def schedule_fires(
 
 
 @router.get("/{schedule_id}/history")
+@requires(Perm.SCHEDULE_READ)
 async def schedule_history(
     schedule_id: int,
     limit: int = 20,

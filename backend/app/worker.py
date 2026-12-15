@@ -199,6 +199,21 @@ async def _schedule_engine_loop(scheduler_service):
         await asyncio.sleep(interval)
 
 
+async def _schedule_agent_check_loop():
+    """V3 P5：旧执行器关闭时，启动即检查一次、之后每 SCHEDULE_AGENT_CHECK_INTERVAL_SECONDS 秒检查一次，
+    自动暂停目标没有 Agent v1 的启用调度（services/governance.py）。间隔为 0 时只在启动时检查。"""
+    from app.services.governance import pause_schedules_without_agent
+    while True:
+        try:
+            await asyncio.to_thread(pause_schedules_without_agent)
+        except Exception as e:
+            logger.warning(f"调度自动暂停检查失败: {e}")
+        interval = int(settings.SCHEDULE_AGENT_CHECK_INTERVAL_SECONDS or 0)
+        if interval <= 0:
+            return
+        await asyncio.sleep(max(60, interval))
+
+
 # 旧名称兼容（外部脚本 / 测试可能引用；内部行为已改为 DB 驱动引擎）
 _scheduler_sync_loop = _schedule_engine_loop
 
@@ -263,6 +278,8 @@ def start_background_tasks() -> BackgroundTasks:
     scheduler_service.start()
     bg.scheduler_service = scheduler_service
     bg.tasks.append(asyncio.create_task(_schedule_engine_loop(scheduler_service)))
+    # V3 P5：旧执行器关闭时自动暂停目标没有 Agent v1 的调度
+    bg.tasks.append(asyncio.create_task(_schedule_agent_check_loop()))
     logger.info("后台任务已启动：调度引擎、reaper、代码包回收、节点健康检查、日志清理、数据治理、告警引擎")
     return bg
 

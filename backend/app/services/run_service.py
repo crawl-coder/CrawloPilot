@@ -42,7 +42,7 @@ from app.services.crawlo_command import setting_value
 S = TaskStatus
 logger = logging.getLogger(__name__)
 
-LEGACY_DISABLED_MESSAGE = "旧执行器（节点）已关闭（LEGACY_EXECUTORS=false），请改用服务器 / 标签 / 任意目标"
+LEGACY_DISABLED_MESSAGE = "旧执行器已关闭，请为该服务器安装 Agent v1，或设 LEGACY_EXECUTORS=true（3.1 移除）"
 LOCAL_AGENT_HINT = ("本地运行使用旧的本地执行器（在平台进程内运行爬虫），建议部署本机 Agent："
                     "docker compose --profile local-agent up -d，或 ./start-dev.sh --with-local-agent")
 LOCAL_SERVER_ADMIN_ONLY_MESSAGE = "本机服务器仅平台管理员可用，请选择其他服务器"
@@ -67,6 +67,21 @@ class RunCreateError(ValueError):
 
 def legacy_executors_enabled() -> bool:
     return bool(app_settings.LEGACY_EXECUTORS)
+
+
+def legacy_disabled_message(db=None, node_id: Any = None) -> str:
+    """旧执行器关闭时的提示：能找到旧节点所在服务器时点名该服务器"""
+    if db is not None and node_id:
+        from app.models import Node
+        try:
+            node = db.get(Node, int(node_id))
+        except (TypeError, ValueError):
+            node = None
+        server = db.get(Server, node.server_id) if node is not None and node.server_id else None
+        if server is not None:
+            return (f"旧执行器已关闭，请为服务器 {server.name} 安装 Agent v1 并改用服务器目标，"
+                    f"或设 LEGACY_EXECUTORS=true（3.1 移除）")
+    return LEGACY_DISABLED_MESSAGE
 
 
 def local_execution_mode() -> str:
@@ -320,7 +335,7 @@ def create_run(
     # ---- 旧执行器 / 本地：转调原服务（兼容） ----
     if tgt is None or "node_id" in tgt:
         if tgt is not None and not legacy_executors_enabled():
-            raise RunCreateError(LEGACY_DISABLED_MESSAGE, 400)
+            raise RunCreateError(legacy_disabled_message(db, tgt.get("node_id")), 400)
         result = task_service.create_and_run_task(
             db,
             spider_id=spider_id,
@@ -592,7 +607,8 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
 def _resolve_cluster_connection(db, cluster_connection_id, team_id, actor) -> ClusterConnection:
     """解析分布式运行的集群连接：显式给出时校验存在 / 启用 / 可见 / 平台级仅管理员；
     未给出时默认取该团队启用的团队级连接。"""
-    from app.services.task_service import _is_admin
+    from app.core.permissions import Perm
+    from app.services.task_service import has_platform_perm
 
     if cluster_connection_id is not None:
         try:
@@ -603,8 +619,8 @@ def _resolve_cluster_connection(db, cluster_connection_id, team_id, actor) -> Cl
         if conn is None:
             raise RunCreateError("集群连接不存在", 404)
         if conn.team_id is None:
-            if not _is_admin(actor):
-                raise RunCreateError("平台级集群连接仅平台管理员可选择", 403)
+            if not has_platform_perm(actor, Perm.PLATFORM_CREDENTIALS):
+                raise RunCreateError("平台级集群连接仅平台管理员可选择（需要 platform:credentials）", 403)
         elif team_id is None or int(conn.team_id) != int(team_id):
             raise RunCreateError("集群连接不存在", 404)
         if not conn.is_active:
@@ -674,6 +690,8 @@ def resolve_schedule_target(db, target: Any, team_id: Optional[int]) -> tuple:
     if tgt is None:
         return None, None, None
     if "node_id" in tgt:
+        if not legacy_executors_enabled():
+            raise RunCreateError(legacy_disabled_message(db, tgt["node_id"]), 400)
         return None, None, tgt["node_id"]
     if "server_id" in tgt:
         server = db.get(Server, tgt["server_id"])

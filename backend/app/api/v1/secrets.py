@@ -21,7 +21,7 @@ from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.crypto import encrypt_text
 from app.core.database import get_db
 from app.core.dependencies import get_principal
-from app.core.permissions import Perm, Principal, authorize, mark_denied
+from app.core.permissions import Perm, Principal, authorize, mark_denied, requires
 from app.models import Secret
 
 router = APIRouter(prefix="/secrets", tags=["运行参数密钥"])
@@ -121,6 +121,7 @@ def _get_secret_for_user(db: Session, principal: Principal, secret_id: int, perm
 
 
 @router.get("", response_model=List[SecretOut])
+@requires(Perm.CREDENTIAL_READ)
 async def list_secrets(
     team_id: Optional[int] = None,
     project_id: Optional[int] = None,
@@ -152,6 +153,7 @@ async def list_secrets(
 
 
 @router.get("/{secret_id}", response_model=SecretOut)
+@requires(Perm.CREDENTIAL_READ)
 async def get_secret(
     secret_id: int,
     db: Session = Depends(get_db),
@@ -163,6 +165,7 @@ async def get_secret(
 
 @router.post("", response_model=SecretOut, status_code=status.HTTP_201_CREATED)
 @audit_action("secret.create", "secret")
+@requires(Perm.CREDENTIAL_WRITE)
 async def create_secret(
     payload: SecretCreate,
     db: Session = Depends(get_db),
@@ -209,6 +212,7 @@ async def create_secret(
 
 @router.patch("/{secret_id}", response_model=SecretOut)
 @audit_action("secret.update", "secret")
+@requires(Perm.CREDENTIAL_WRITE)
 async def update_secret(
     secret_id: int,
     payload: SecretUpdate,
@@ -250,6 +254,7 @@ async def update_secret(
 
 @router.delete("/{secret_id}")
 @audit_action("secret.delete", "secret")
+@requires(Perm.CREDENTIAL_WRITE)
 async def delete_secret(
     secret_id: int,
     db: Session = Depends(get_db),

@@ -21,6 +21,7 @@ from app.core.database import SessionLocal, get_db
 from app.models import Server
 from app.services import agent_v1 as svc
 from app.services.agent_v1 import AgentError, AgentPrincipal
+from app.core.permissions import requires, AGENT_TOKEN
 
 PREFIX = "/api/agent/v1"
 router = APIRouter(prefix=PREFIX, tags=["Agent 协议 v1"])
@@ -152,6 +153,7 @@ def _server(db: Session, principal: AgentPrincipal) -> Server:
 
 @router.post("/enroll")
 @audit_action("server.agent.enroll", "server")
+@requires(AGENT_TOKEN)
 def enroll(data: EnrollIn, request: Request, db: Session = Depends(get_db),
            audit: AuditContext = Depends(get_audit)):
     """注册令牌（Authorization: Bearer cpe_...）换节点令牌"""
@@ -171,6 +173,7 @@ def enroll(data: EnrollIn, request: Request, db: Session = Depends(get_db),
 
 @router.post("/token/rotate")
 @audit_action("server.agent.token_rotate", "server")
+@requires(AGENT_TOKEN)
 def rotate_token(request: Request, principal: AgentPrincipal = Depends(agent_principal),
                  db: Session = Depends(get_db), audit: AuditContext = Depends(get_audit)):
     server = _server(db, principal)
@@ -189,6 +192,7 @@ def rotate_token(request: Request, principal: AgentPrincipal = Depends(agent_pri
 
 @router.post("/hello")
 @no_audit(_NO_AUDIT)
+@requires(AGENT_TOKEN)
 def hello(data: HelloIn, request: Request, principal: AgentPrincipal = Depends(agent_principal),
           db: Session = Depends(get_db)):
     server = _server(db, principal)
@@ -197,6 +201,7 @@ def hello(data: HelloIn, request: Request, principal: AgentPrincipal = Depends(a
 
 @router.post("/heartbeat")
 @no_audit(_NO_AUDIT)
+@requires(AGENT_TOKEN)
 def heartbeat(data: HeartbeatIn, request: Request, principal: AgentPrincipal = Depends(agent_principal),
               db: Session = Depends(get_db)):
     _check_protocol_header(request)
@@ -208,6 +213,7 @@ def heartbeat(data: HeartbeatIn, request: Request, principal: AgentPrincipal = D
 
 @router.post("/runs/claim")
 @no_audit(_NO_AUDIT)
+@requires(AGENT_TOKEN)
 async def claim(data: ClaimIn, request: Request, principal: AgentPrincipal = Depends(agent_principal)):
     """长轮询领取（≤ AGENT_CLAIM_MAX_WAIT_SECONDS）。等待期间不持有数据库连接：
     每次检查在线程池里单独开关会话，两次检查之间 asyncio.sleep。"""
@@ -233,6 +239,7 @@ async def claim(data: ClaimIn, request: Request, principal: AgentPrincipal = Dep
 # ==================== 代码包 ====================
 
 @router.get("/artifacts/{sha256}")
+@requires(AGENT_TOKEN)
 def download_artifact(sha256: str, request: Request, principal: AgentPrincipal = Depends(agent_principal),
                       db: Session = Depends(get_db)):
     """代码包（tar.gz）。支持 Range / If-Range；ETag 为代码包摘要（未压缩 tar 流的 sha256）。"""
@@ -248,6 +255,7 @@ def download_artifact(sha256: str, request: Request, principal: AgentPrincipal =
 
 @router.post("/runs/{run_id}/events")
 @no_audit(_NO_AUDIT)
+@requires(AGENT_TOKEN)
 def post_events(run_id: int, data: EventsIn, principal: AgentPrincipal = Depends(agent_principal),
                 db: Session = Depends(get_db)):
     events = [e.model_dump() for e in data.events]
@@ -264,6 +272,7 @@ def _append_logs(server_id, run_id, attempt, offset, body, worker_id=None):
 
 @router.put("/runs/{run_id}/logs")
 @no_audit(_NO_AUDIT)
+@requires(AGENT_TOKEN)
 async def put_logs(run_id: int, request: Request, attempt: int = Query(..., ge=1), offset: int = Query(..., ge=0),
                    worker_id: Optional[str] = Query(None, max_length=64),
                    principal: AgentPrincipal = Depends(agent_principal)):
@@ -280,6 +289,7 @@ async def put_logs(run_id: int, request: Request, attempt: int = Query(..., ge=1
 # ==================== 发布包 ====================
 
 @router.get("/releases/{version}")
+@requires(AGENT_TOKEN)
 def get_release(version: str, principal: AgentPrincipal = Depends(agent_principal)):
     """P2：返回仓库里 agent/crawlo_agent_v1.py 的当前文件（version 为 latest 或与其 AGENT_VERSION 相同）"""
     latest = svc.latest_agent_version()

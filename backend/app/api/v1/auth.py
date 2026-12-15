@@ -10,7 +10,7 @@ from app.core.auth import client_ip, generate_api_token, issue_access_token, rev
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import ApiError, get_current_user_optional, get_principal
-from app.core.permissions import Perm, Principal, normalize_scopes
+from app.core.permissions import Perm, Principal, normalize_scopes, requires, AUTHENTICATED, PUBLIC
 from app.core.security import get_password_hash, verify_password
 from app.core.time_utils import cn_now
 from app.models import ApiToken, GitCredential, LoginLog, Team, User, UserStatus
@@ -60,12 +60,14 @@ def _mask_unknown_username(username: str) -> str:
 
 
 @router.get("/config")
+@requires(PUBLIC)
 def auth_config():
     """公开的认证配置（登录页据此决定是否显示注册入口）"""
     return {"allow_register": bool(settings.ALLOW_OPEN_REGISTER)}
 
 
 @router.get("/permissions")
+@requires(AUTHENTICATED)
 def permissions_catalog(principal: Principal = Depends(get_principal)):
     """权限码与团队角色预设（前端展示用）"""
     return permission_catalog()
@@ -73,6 +75,7 @@ def permissions_catalog(principal: Principal = Depends(get_principal)):
 
 @router.post("/login", response_model=Token)
 @no_audit("登录另有 login_log（含失败原因、来源 IP）")
+@requires(PUBLIC)
 def login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
@@ -136,6 +139,7 @@ def login(
 
 @router.post("/logout")
 @audit_action("auth.logout", "user")
+@requires(AUTHENTICATED)
 def logout(
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -150,6 +154,7 @@ def logout(
 
 
 @router.get("/login-logs")
+@requires(AUTHENTICATED, Perm.PLATFORM_USERS)
 def list_login_logs(
     skip: int = 0,
     limit: int = 20,
@@ -194,6 +199,7 @@ def list_login_logs(
 
 @router.post("/register", response_model=UserOut)
 @audit_action("auth.register", "user")
+@requires(PUBLIC, Perm.PLATFORM_USERS)
 def register(
     user_data: RegisterRequest,
     db: Session = Depends(get_db),
@@ -241,6 +247,7 @@ def register(
 # ==================== 本人 ====================
 
 @router.get("/me")
+@requires(AUTHENTICATED)
 def get_current_user_info(
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -251,6 +258,7 @@ def get_current_user_info(
 
 @router.patch("/me")
 @audit_action("user.profile.update", "user")
+@requires(AUTHENTICATED)
 def update_my_profile(
     body: ProfileUpdate,
     db: Session = Depends(get_db),
@@ -273,6 +281,7 @@ def update_my_profile(
 
 @router.put("/me/password")
 @audit_action("auth.password.change", "user")
+@requires(AUTHENTICATED)
 def change_my_password(
     body: ChangePasswordRequest,
     db: Session = Depends(get_db),
@@ -300,6 +309,7 @@ def _token_query(db: Session, user_id: int):
 
 
 @router.get("/me/tokens", response_model=list[ApiTokenOut])
+@requires(AUTHENTICATED)
 def list_my_tokens(
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -310,6 +320,7 @@ def list_my_tokens(
 
 @router.post("/me/tokens", response_model=ApiTokenCreated, status_code=201)
 @audit_action("token.create", "api_token")
+@requires(AUTHENTICATED, Perm.PLATFORM_TEAMS)
 def create_my_token(
     body: ApiTokenCreate,
     db: Session = Depends(get_db),
@@ -328,7 +339,7 @@ def create_my_token(
         raise HTTPException(status_code=400, detail=str(e))
     if body.team_id is not None:
         team = db.query(Team).filter(Team.id == body.team_id, Team.archived_at.is_(None)).first()
-        if team is None or (body.team_id not in principal.memberships and not principal.is_superuser):
+        if team is None or (body.team_id not in principal.memberships and not principal.has(Perm.PLATFORM_TEAMS)):
             raise HTTPException(status_code=404, detail="团队不存在")
     token, prefix, token_hash = generate_api_token()
     row = ApiToken(
@@ -348,6 +359,7 @@ def create_my_token(
 
 @router.delete("/me/tokens/{token_id}")
 @audit_action("token.revoke", "api_token")
+@requires(AUTHENTICATED)
 def revoke_my_token(
     token_id: int,
     db: Session = Depends(get_db),
@@ -367,6 +379,7 @@ def revoke_my_token(
 # ==================== 个人 Git 凭据 ====================
 
 @router.get("/me/git-credentials", response_model=GitCredentialInfo)
+@requires(AUTHENTICATED)
 def get_my_git_credentials(
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_principal),
@@ -390,6 +403,7 @@ def get_my_git_credentials(
 
 @router.put("/me/git-credentials", response_model=GitCredentialInfo)
 @audit_action("user.git_credential.update", "user")
+@requires(AUTHENTICATED)
 def save_my_git_credentials(
     payload: GitCredentialPayload,
     db: Session = Depends(get_db),
@@ -495,6 +509,7 @@ def save_my_git_credentials(
 
 @router.delete("/me/git-credentials")
 @audit_action("user.git_credential.delete", "user")
+@requires(AUTHENTICATED)
 def delete_my_git_credentials(
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_principal),

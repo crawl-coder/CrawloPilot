@@ -20,7 +20,7 @@ from app.core.access import ensure_team_permission
 from app.core.audit import AuditContext, audit_action, diff_changes, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_principal, require
-from app.core.permissions import Perm, Principal, TeamRole, authorize
+from app.core.permissions import Perm, Principal, TeamRole, authorize, requires, AUTHENTICATED
 from app.core.time_utils import cn_now
 from app.models import Project, ProjectStatus, Team, TeamMember, User, UserStatus, slugify
 from app.services.account_service import ensure_owner_remains, owner_count, permission_catalog
@@ -108,28 +108,32 @@ def _member_out(m: TeamMember) -> dict:
 
 
 def _can_manage_owner(principal: Principal, team_id: int) -> bool:
-    return principal.is_superuser or principal.memberships.get(team_id) == TeamRole.OWNER
+    """任免 owner：团队 owner，或平台级团队管理（platform:teams）"""
+    return principal.has(Perm.PLATFORM_TEAMS) or principal.memberships.get(team_id) == TeamRole.OWNER
 
 
 # ==================== 团队 ====================
 
 @router.get("", response_model=List[TeamResponse])
+@requires(Perm.TEAM_READ, Perm.PLATFORM_TEAMS)
 async def list_teams(
     include_archived: bool = False,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
 ):
-    """我所在的团队（平台管理员：全部团队）"""
+    """我所在的团队（platform:teams：全部团队，include_archived=true 时含已归档）"""
     q = db.query(Team)
-    if not principal.is_superuser:
+    see_all = principal.has(Perm.PLATFORM_TEAMS)
+    if not see_all:
         ids = [tid for tid in principal.memberships if principal.has(Perm.TEAM_READ, tid)]
         q = q.filter(Team.id.in_(ids or [0]))
-    if not (include_archived and principal.is_superuser):
+    if not (include_archived and see_all):
         q = q.filter(Team.archived_at.is_(None))
     return [_team_out(db, principal, t) for t in q.order_by(Team.created_at.asc(), Team.id.asc()).all()]
 
 
 @router.get("/roles")
+@requires(AUTHENTICATED)
 async def list_team_roles(principal: Principal = Depends(get_principal)):
     """团队角色预设与权限码说明"""
     return permission_catalog()
@@ -137,6 +141,7 @@ async def list_team_roles(principal: Principal = Depends(get_principal)):
 
 @router.post("", response_model=TeamResponse, status_code=201)
 @audit_action("team.create", "team")
+@requires(Perm.PLATFORM_TEAMS)
 async def create_team(
     body: TeamCreate,
     db: Session = Depends(get_db),
@@ -167,6 +172,7 @@ def _get_team(db: Session, principal: Principal, team_id: int, perm: str) -> Tea
 
 
 @router.get("/{team_id}", response_model=TeamResponse)
+@requires(Perm.TEAM_READ)
 async def get_team(
     team_id: int,
     db: Session = Depends(get_db),
@@ -177,6 +183,7 @@ async def get_team(
 
 @router.patch("/{team_id}", response_model=TeamResponse)
 @audit_action("team.update", "team")
+@requires(Perm.TEAM_WRITE)
 async def update_team(
     team_id: int,
     body: TeamUpdate,
@@ -202,6 +209,7 @@ async def update_team(
 
 @router.delete("/{team_id}")
 @audit_action("team.archive", "team")
+@requires(Perm.TEAM_WRITE)
 async def archive_team(
     team_id: int,
     db: Session = Depends(get_db),
@@ -223,6 +231,7 @@ async def archive_team(
 # ==================== 成员 ====================
 
 @router.get("/{team_id}/members")
+@requires(Perm.TEAM_READ)
 async def list_members(
     team_id: int,
     db: Session = Depends(get_db),
@@ -238,6 +247,7 @@ async def list_members(
 
 @router.post("/{team_id}/members", status_code=201)
 @audit_action("team.member.add", "team_member")
+@requires(Perm.TEAM_MEMBERS, Perm.TEAM_WRITE, Perm.PLATFORM_TEAMS)
 async def add_member(
     team_id: int,
     body: MemberAdd,
@@ -272,6 +282,7 @@ def _get_member(db: Session, team_id: int, user_id: int) -> TeamMember:
 
 @router.patch("/{team_id}/members/{user_id}")
 @audit_action("team.member.update", "team_member")
+@requires(Perm.TEAM_MEMBERS, Perm.TEAM_WRITE, Perm.PLATFORM_TEAMS)
 async def update_member(
     team_id: int,
     user_id: int,
@@ -298,6 +309,7 @@ async def update_member(
 
 @router.delete("/{team_id}/members/{user_id}")
 @audit_action("team.member.remove", "team_member")
+@requires(Perm.TEAM_MEMBERS, Perm.TEAM_WRITE, Perm.PLATFORM_TEAMS)
 async def remove_member(
     team_id: int,
     user_id: int,

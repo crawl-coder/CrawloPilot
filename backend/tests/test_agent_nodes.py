@@ -3,6 +3,10 @@ import pytest
 
 from conftest import API, auth
 
+# 本模块测旧执行器 / 旧节点路径：3.0 起 LEGACY_EXECUTORS 默认关闭，这里显式开启
+pytestmark = pytest.mark.usefixtures("legacy_executors")
+
+
 
 def _create_agent_node(client, admin_token, name):
     resp = client.post(f"{API}/nodes", json={"name": name, "host": f"{name}.local", "connect_type": "agent"},

@@ -214,8 +214,7 @@ def validate_credential_reference(db: Session, actor, cred: GitCredential, *,
         if cred.team_id is None:
             raise CredentialError("团队 Git 凭据缺少 team_id", 400)
         team_id = int(cred.team_id)
-        is_member = team_id in getattr(p, "memberships", {})
-        if not p.is_superuser and not is_member:
+        if not p.permissions(team_id):  # 看不见该团队（非成员，平台管理员除外）
             mark_denied(p, Perm.CREDENTIAL_USE, team_id, resource=("git_credential", cred.id))
             raise CredentialError("Git 凭据不存在", 404)
         if not p.has(Perm.CREDENTIAL_USE, team_id):

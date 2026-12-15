@@ -62,11 +62,11 @@ class Perm:
     # ---- 平台级（只有平台管理员） ----
     PLATFORM_USERS = "platform:users"              # 用户管理、审批注册、登录日志全量
     PLATFORM_TEAMS = "platform:teams"              # 新建团队、查看全部团队
-    PLATFORM_NODES = "platform:nodes"              # 节点、服务器、Agent 部署（P5 前保持管理员）
-    PLATFORM_ALERTS = "platform:alerts"            # 告警规则与通知渠道（P5 前保持管理员）
-    PLATFORM_CREDENTIALS = "platform:credentials"  # 共享 Git 凭据维护与引用
+    PLATFORM_NODES = "platform:nodes"              # 节点、服务器、Agent 部署；看全部团队的服务器
+    PLATFORM_ALERTS = "platform:alerts"            # 平台级告警规则与通知渠道
+    PLATFORM_CREDENTIALS = "platform:credentials"  # 平台级 Git 凭据 / 集群连接的维护与引用
     PLATFORM_TOKENS = "platform:tokens"            # 查看 / 吊销全部 API Token
-    PLATFORM_SYSTEM = "platform:system"            # 健康详情、本地执行等
+    PLATFORM_SYSTEM = "platform:system"            # 健康详情、本地执行 / 本机服务器、升级待办（全平台）
     METRICS_READ = "metrics:read"                  # /metrics（Prometheus 抓取）
 
 
@@ -117,6 +117,43 @@ PERMISSION_LABELS = {
 
 def is_platform_perm(perm: str) -> bool:
     return perm in PLATFORM_PERMISSIONS
+
+
+# ==================== 接口权限声明（V3 P5，计划 6.1"权限码落到每个接口"） ====================
+
+PUBLIC = "public"                # 不需要登录（登录、注册、公开配置、Agent 安装脚本下载）
+AUTHENTICATED = "authenticated"  # 登录即可：本人资源 / 只读目录；或按资源归属在函数内再判团队权限
+AGENT_TOKEN = "agent"            # Agent 令牌鉴权（/api/agent/v1/*、旧 /nodes/agent/*），不走用户鉴权
+ROUTE_MARKERS: FrozenSet[str] = frozenset({PUBLIC, AUTHENTICATED, AGENT_TOKEN})
+ROUTE_PERM_ATTR = "__crawlopilot_perm__"
+
+
+def requires(*perms: str, note: Optional[str] = None):
+    """声明接口检查的权限码（与 @audit_action 风格一致，只在 endpoint 上留标记，不改变行为）。
+
+    - 实际校验仍由依赖（``Depends(require(Perm.X))``）或 core.access 的 get_*_for_user /
+      ensure_team_permission / authorize 完成；
+    - perms 列出该接口**可能检查**的全部权限码（如"团队凭据需要 credential:write，平台凭据需要
+      platform:credentials"两个都写）；只需登录的写 AUTHENTICATED，公开接口写 PUBLIC，
+      Agent 协议写 AGENT_TOKEN；
+    - tests/test_permission_coverage.py 枚举全部 /api 路由，要求每个都有声明，并核对声明与依赖 /
+      源码中引用的权限码一致。"""
+    if not perms:
+        raise ValueError("requires() 至少需要一个权限码或标记")
+    for p in perms:
+        if p not in ALL_PERMISSIONS and p not in ROUTE_MARKERS:
+            raise ValueError(f"未知的权限码：{p}")
+    if PUBLIC in perms and AGENT_TOKEN in perms:
+        raise ValueError("PUBLIC 与 AGENT_TOKEN 不能同时声明")
+
+    def deco(fn):
+        setattr(fn, ROUTE_PERM_ATTR, {"perms": tuple(perms), "note": note})
+        return fn
+    return deco
+
+
+def endpoint_perms(endpoint) -> Optional[dict]:
+    return getattr(endpoint, ROUTE_PERM_ATTR, None) if endpoint is not None else None
 
 
 def role_permissions(role) -> FrozenSet[str]:

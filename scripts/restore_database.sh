@@ -1,218 +1,294 @@
 #!/bin/bash
 #===============================================================================
-# CrawloPilot 数据库恢复脚本
-# Phase 7: 灾备方案
+# CrawloPilot 恢复：校验清单与密钥指纹 → 恢复数据库与 uploads → migrate.py --check
+#
+# 用法：
+#   ./scripts/restore_database.sh <备份目录> [选项]
+#   BACKUP_MODE=compose ./scripts/restore_database.sh backups/crawlopilot_20261215_030000
+#
+# 选项：
+#   --dry-run             只校验清单 / 文件摘要 / 密钥指纹并打印计划，不做任何修改
+#   --force               密钥指纹不一致（或备份未记录指纹）时仍继续（凭据将无法解密！）
+#   --yes                 不交互确认（脚本 / 演练用）
+#   --skip-uploads        只恢复数据库
+#   --skip-migrate-check  恢复后不运行 scripts/migrate.py --check
+#
+# 校验（任何一项不通过都拒绝恢复）：
+#   1. manifest.txt 存在且格式为 crawlopilot-backup/1；
+#   2. 清单列出的每个文件存在，大小与 SHA-256 一致；
+#   3. 当前 CREDENTIAL_ENCRYPTION_KEY（环境变量或 .env）的指纹与清单一致（不一致需 --force）。
+# 恢复：
+#   - db_type=mysql：database.sql.gz 导入 MySQL（host：DB_HOST/DB_USER/DB_PASS；compose：mysql 容器）；
+#     db_type=sqlite：database.sqlite3 复制到 SQLITE_PATH；
+#   - uploads：清空 UPLOAD_DIR（compose：api-server 容器的 /data/uploads）后解包；
+#   - 最后运行 scripts/migrate.py --check（迁移版本落后时提示运行 migrate）。
+# 恢复前请停止 api-server / scheduler（compose：docker compose stop api-server scheduler）。
+# 详见 docs/guides/backup-restore.md。
 #===============================================================================
 
-set -e  # 遇到错误立即退出
+set -euo pipefail
 
-# 配置
-BACKUP_DIR="${BACKUP_DIR:-./backups}"
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+BACKUP_MODE="${BACKUP_MODE:-host}"            # host | compose
+ENV_FILE="${ENV_FILE:-$PROJECT_ROOT/.env}"
 DB_NAME="${DB_NAME:-crawlopilot}"
-DB_USER="${DB_USER:-root}"
+DB_USER="${DB_USER:-crawlopilot}"
 DB_PASS="${DB_PASS:-}"
-DB_HOST="${DB_HOST:-localhost}"
+DB_HOST="${DB_HOST:-127.0.0.1}"
 DB_PORT="${DB_PORT:-3306}"
+UPLOAD_DIR="${UPLOAD_DIR:-$PROJECT_ROOT/backend/uploads}"
+COMPOSE_UPLOAD_DIR="${COMPOSE_UPLOAD_DIR:-/data/uploads}"
+SQLITE_PATH="${SQLITE_PATH:-$PROJECT_ROOT/backend/crawlopilot.db}"
+PYTHON="${PYTHON:-python3}"
 
-# 颜色输出
+DRY_RUN=0
+FORCE=0
+ASSUME_YES=0
+SKIP_UPLOADS=0
+SKIP_MIGRATE_CHECK=0
+BACKUP_PATH=""
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-log_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
+log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
+log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
+log_step()  { echo -e "${BLUE}[STEP]${NC} $1"; }
+
+usage() {
+    sed -n '3,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
-log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) DRY_RUN=1 ;;
+        --force) FORCE=1 ;;
+        --yes|-y) ASSUME_YES=1 ;;
+        --skip-uploads) SKIP_UPLOADS=1 ;;
+        --skip-migrate-check) SKIP_MIGRATE_CHECK=1 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) log_error "未知参数：$1"; usage; exit 2 ;;
+        *) [ -z "$BACKUP_PATH" ] || { log_error "只能指定一个备份目录"; exit 2; }; BACKUP_PATH="$1" ;;
+    esac
+    shift
+done
+
+if [ -z "$BACKUP_PATH" ]; then
+    usage
+    exit 2
+fi
+if [ ! -d "$BACKUP_PATH" ]; then
+    log_error "备份目录不存在: $BACKUP_PATH"
+    exit 2
+fi
+MANIFEST="$BACKUP_PATH/manifest.txt"
+
+compose() {
+    (cd "$PROJECT_ROOT" && docker compose "$@")
 }
 
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-log_step() {
-    echo -e "${BLUE}[STEP]${NC} $1"
-}
-
-# 显示用法
-show_usage() {
-    echo "用法: $0 <backup_file>"
-    echo ""
-    echo "示例:"
-    echo "  $0 backups/crawlopilot_20240101_120000.sql.gz"
-    echo ""
-    echo "或者不指定文件，从列表中选择:"
-    echo "  $0"
-}
-
-# 列出可用备份
-list_backups() {
-    log_info "可用备份文件:"
-    echo ""
-    
-    BACKUPS=$(find "$BACKUP_DIR" -name "*.sql.gz" -type f 2>/dev/null | sort -r)
-    
-    if [ -z "$BACKUPS" ]; then
-        log_error "没有找到备份文件"
-        exit 1
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
     fi
-    
-    INDEX=1
-    while IFS= read -r file; do
-        SIZE=$(du -h "$file" | cut -f1)
-        DATE=$(stat -f "%Sm" -t "%Y-%m-%d %H:%M:%S" "$file" 2>/dev/null || stat -c "%y" "$file" 2>/dev/null | cut -d' ' -f1,2 | head -c 16)
-        echo "  [$INDEX] $file (大小: $SIZE, 日期: $DATE)"
-        INDEX=$((INDEX+1))
-    done <<< "$BACKUPS"
-    
-    echo ""
 }
 
-# 选择备份文件
-select_backup() {
-    list_backups
-    
-    read -p "请选择要恢复的备份编号 (1-${INDEX}): " choice
-    
-    if [ -z "$choice" ] || [ "$choice" -lt 1 ] || [ "$choice" -ge "$INDEX" ]; then
-        log_error "无效的选择"
-        exit 1
+sha256_str() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$1" | sha256sum | cut -d' ' -f1
+    else
+        printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1
     fi
-    
-    BACKUP_FILE=$(find "$BACKUP_DIR" -name "*.sql.gz" -type f 2>/dev/null | sort -r | sed -n "${choice}p")
-    
-    if [ -z "$BACKUP_FILE" ]; then
-        log_error "备份文件不存在"
-        exit 1
-    fi
-    
-    log_info "已选择: $BACKUP_FILE"
 }
 
-# 确认恢复
+read_env_value() {
+    local key=$1
+    [ -f "$ENV_FILE" ] || return 0
+    grep -E "^${key}=" "$ENV_FILE" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+key_fingerprint() {
+    local key="${CREDENTIAL_ENCRYPTION_KEY:-}"
+    [ -n "$key" ] || key="$(read_env_value CREDENTIAL_ENCRYPTION_KEY)"
+    [ -n "$key" ] || key="${SECRET_KEY:-$(read_env_value SECRET_KEY)}"
+    [ -n "$key" ] || return 0
+    sha256_str "$key" | cut -c1-12
+}
+
+manifest_value() {
+    grep -E "^$1=" "$MANIFEST" | tail -1 | cut -d= -f2- || true
+}
+
+# ---------------------------------------------------------------- 校验 --------
+verify_manifest() {
+    log_step "校验备份清单与文件摘要..."
+    [ -f "$MANIFEST" ] || { log_error "缺少清单 ${MANIFEST}（旧格式备份请按 docs/guides/backup-restore.md 手工恢复）"; exit 3; }
+    local fmt
+    fmt="$(manifest_value format)"
+    [ "$fmt" = "crawlopilot-backup/1" ] || { log_error "不认识的清单格式：${fmt:-空}"; exit 3; }
+
+    local count=0 bad=0
+    while read -r tag name size digest; do
+        [ "$tag" = "file" ] || continue
+        count=$((count + 1))
+        case "$name" in
+            */*|.*) log_error "清单里的文件名不合法：$name"; bad=1; continue ;;
+        esac
+        local f="$BACKUP_PATH/$name"
+        if [ ! -f "$f" ]; then
+            log_error "缺少备份文件 $name"; bad=1; continue
+        fi
+        local actual_size actual_sum
+        actual_size=$(wc -c < "$f" | tr -d ' ')
+        actual_sum=$(sha256_of "$f")
+        if [ "$actual_size" != "$size" ] || [ "$actual_sum" != "$digest" ]; then
+            log_error "$name 的大小或 SHA-256 与清单不一致（文件损坏或被改动）"; bad=1
+        else
+            log_info "  $name  $size 字节  sha256 ${digest:0:16}…  ✓"
+        fi
+    done < "$MANIFEST"
+    [ "$count" -gt 0 ] || { log_error "清单里没有任何文件"; exit 3; }
+    [ "$bad" = 0 ] || exit 3
+
+    DB_TYPE="$(manifest_value db_type)"
+    BACKUP_VERSION="$(manifest_value alembic_version)"
+    log_info "  备份时间 $(manifest_value created_at)，库类型 ${DB_TYPE}，迁移版本 ${BACKUP_VERSION:-未知}"
+}
+
+verify_key() {
+    log_step "核对凭据加密密钥指纹..."
+    local expected actual
+    expected="$(manifest_value credential_key_fingerprint)"
+    actual="$(key_fingerprint)"
+    if [ -z "$expected" ]; then
+        if [ "$FORCE" = 1 ]; then
+            log_warn "备份未记录密钥指纹，无法核对（--force，继续）"
+            return
+        fi
+        log_error "备份未记录密钥指纹，无法确认手上的 CREDENTIAL_ENCRYPTION_KEY 是否正确；确认无误后加 --force"
+        exit 4
+    fi
+    if [ "$expected" != "$actual" ]; then
+        if [ "$FORCE" = 1 ]; then
+            log_warn "密钥指纹不一致（备份 ${expected}，当前 ${actual:-未设置}）——--force：继续，但库中凭据将无法解密"
+            return
+        fi
+        log_error "密钥指纹不一致：备份时 ${expected}，当前 ${actual:-未设置 CREDENTIAL_ENCRYPTION_KEY}。"
+        log_error "用错的密钥恢复后 Git / SSH 凭据与集群连接全部无法解密。找回原密钥后重试，或确认后加 --force。"
+        exit 4
+    fi
+    log_info "  密钥指纹一致: $actual"
+}
+
+# ---------------------------------------------------------------- 恢复 --------
 confirm_restore() {
+    [ "$ASSUME_YES" = 1 ] && return
     echo ""
-    log_warn "⚠️  警告：此操作将覆盖现有数据库！"
-    echo ""
-    read -p "确认恢复数据库? (yes/no): " confirm
-    
-    if [ "$confirm" != "yes" ]; then
-        log_info "取消恢复操作"
-        exit 0
-    fi
+    log_warn "此操作将覆盖现有数据库$( [ "$SKIP_UPLOADS" = 1 ] || echo '与 uploads' )！请先停止 api-server 与 scheduler。"
+    read -r -p "确认恢复? (yes/no): " confirm
+    [ "$confirm" = "yes" ] || { log_info "已取消"; exit 0; }
 }
 
-# 停止服务
-stop_services() {
-    log_step "停止 CrawloPilot 服务..."
-    
-    if [ -f "./start-dev.sh" ]; then
-        ./start-dev.sh --stop
-        log_info "服务已停止"
-    else
-        log_warn "未找到 start-dev.sh 脚本，请手动停止服务"
-    fi
-}
-
-# 恢复数据库
 restore_database() {
-    log_step "恢复数据库..."
-    
-    log_info "数据库名称: $DB_NAME"
-    log_info "备份文件: $BACKUP_FILE"
-    
-    # 解压并恢复
-    if [ -n "$DB_PASS" ]; then
-        export MYSQL_PWD="$DB_PASS"
-        gunzip < "$BACKUP_FILE" | mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME"
-    else
-        gunzip < "$BACKUP_FILE" | mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME"
-    fi
-    
+    log_step "恢复数据库（${DB_TYPE}）..."
+    case "$DB_TYPE" in
+        mysql)
+            if [ "$BACKUP_MODE" = "compose" ]; then
+                gunzip < "$BACKUP_PATH/database.sql.gz" | compose exec -T mysql sh -c \
+                    'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot "$MYSQL_DATABASE"'
+            else
+                gunzip < "$BACKUP_PATH/database.sql.gz" | \
+                    MYSQL_PWD="$DB_PASS" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME"
+            fi
+            ;;
+        sqlite)
+            mkdir -p "$(dirname "$SQLITE_PATH")"
+            cp "$BACKUP_PATH/database.sqlite3" "$SQLITE_PATH.restoring"
+            mv -f "$SQLITE_PATH.restoring" "$SQLITE_PATH"
+            ;;
+        *)
+            log_error "不支持的库类型：$DB_TYPE"; exit 3 ;;
+    esac
     log_info "数据库恢复完成"
 }
 
-# 验证恢复
-verify_restore() {
-    log_step "验证恢复结果..."
-    
-    # 检查表是否存在
-    TABLES=$(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" ${DB_PASS:+-p$DB_PASS} "$DB_NAME" -e "SHOW TABLES;" 2>/dev/null | wc -l)
-    
-    if [ "$TABLES" -gt 0 ]; then
-        log_info "验证通过: 发现 $TABLES 个表"
+restore_uploads() {
+    [ "$SKIP_UPLOADS" = 1 ] && { log_info "跳过 uploads（--skip-uploads）"; return; }
+    [ -f "$BACKUP_PATH/uploads.tar.gz" ] || { log_warn "备份里没有 uploads.tar.gz，跳过"; return; }
+    log_step "恢复 uploads..."
+    if [ "$BACKUP_MODE" = "compose" ]; then
+        compose exec -T api-server sh -c 'find "$0" -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar xzf - -C "$0"' \
+            "$COMPOSE_UPLOAD_DIR" < "$BACKUP_PATH/uploads.tar.gz"
     else
-        log_error "验证失败: 未找到表"
-        exit 1
+        mkdir -p "$UPLOAD_DIR"
+        find "$UPLOAD_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+        tar xzf "$BACKUP_PATH/uploads.tar.gz" -C "$UPLOAD_DIR"
     fi
+    log_info "uploads 恢复完成"
 }
 
-# 启动服务
-start_services() {
-    log_step "启动 CrawloPilot 服务..."
-    
-    if [ -f "./start-dev.sh" ]; then
-        ./start-dev.sh
-        log_info "服务已启动"
+migrate_check() {
+    [ "$SKIP_MIGRATE_CHECK" = 1 ] && { log_info "跳过 migrate --check"; return; }
+    log_step "scripts/migrate.py --check ..."
+    local rc=0
+    if [ "$BACKUP_MODE" = "compose" ]; then
+        compose run --rm migrate python scripts/migrate.py --check || rc=$?
     else
-        log_warn "未找到 start-dev.sh 脚本，请手动启动服务"
+        (cd "$PROJECT_ROOT/backend" && "$PYTHON" scripts/migrate.py --check) || rc=$?
     fi
+    if [ "$rc" != 0 ]; then
+        log_error "migrate --check 返回 ${rc}：请按输出处理后再启动服务（见 docs/guides/migrations.md）"
+        exit 5
+    fi
+    log_info "迁移检查通过；若提示需要 upgrade head，启动前先运行 migrate（compose 的 migrate 服务会自动执行）"
 }
 
-# 显示恢复统计
-show_restore_stats() {
-    log_step "恢复统计..."
-    
-    # 记录数量
-    USER_COUNT=$(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" ${DB_PASS:+-p$DB_PASS} "$DB_NAME" -e "SELECT COUNT(*) FROM user;" 2>/dev/null | tail -1)
-    PROJECT_COUNT=$(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" ${DB_PASS:+-p$DB_PASS} "$DB_NAME" -e "SELECT COUNT(*) FROM project;" 2>/dev/null | tail -1)
-    
-    log_info "用户数量: $USER_COUNT"
-    log_info "项目数量: $PROJECT_COUNT"
+dry_run_plan() {
+    log_info "--dry-run：校验通过，以下步骤不会执行"
+    echo "  模式            : $BACKUP_MODE"
+    case "$DB_TYPE" in
+        mysql)
+            if [ "$BACKUP_MODE" = "compose" ]; then
+                echo "  数据库          : gunzip database.sql.gz | docker compose exec mysql mysql \$MYSQL_DATABASE"
+            else
+                echo "  数据库          : gunzip database.sql.gz | mysql -h $DB_HOST -P $DB_PORT -u $DB_USER $DB_NAME"
+            fi ;;
+        sqlite) echo "  数据库          : cp database.sqlite3 $SQLITE_PATH" ;;
+    esac
+    if [ "$SKIP_UPLOADS" = 1 ]; then
+        echo "  uploads         : 跳过"
+    elif [ "$BACKUP_MODE" = "compose" ]; then
+        echo "  uploads         : 清空 api-server:$COMPOSE_UPLOAD_DIR 后解包 uploads.tar.gz"
+    else
+        echo "  uploads         : 清空 $UPLOAD_DIR 后解包 uploads.tar.gz"
+    fi
+    echo "  迁移检查        : $( [ "$SKIP_MIGRATE_CHECK" = 1 ] && echo 跳过 || echo 'scripts/migrate.py --check' )"
 }
 
-# 主函数
 main() {
     echo "========================================"
-    echo "  CrawloPilot 数据库恢复"
+    echo "  CrawloPilot 恢复"
     echo "========================================"
-    echo ""
-    
-    log_info "开始时间: $(date '+%Y-%m-%d %H:%M:%S')"
-    echo ""
-    
-    # 检查参数
-    if [ -n "$1" ]; then
-        BACKUP_FILE="$1"
-        if [ ! -f "$BACKUP_FILE" ]; then
-            log_error "备份文件不存在: $BACKUP_FILE"
-            exit 1
-        fi
-        log_info "使用指定备份文件: $BACKUP_FILE"
-    else
-        select_backup
+    verify_manifest
+    verify_key
+    if [ "$DRY_RUN" = 1 ]; then
+        dry_run_plan
+        exit 0
     fi
-    
     confirm_restore
-    stop_services
+    log_info "开始时间: $(date '+%Y-%m-%d %H:%M:%S')"
     restore_database
-    verify_restore
-    start_services
-    show_restore_stats
-    
-    echo ""
-    log_info "数据库恢复完成！"
-    log_warn "uploads 需单独恢复：tar xzf <备份>_uploads.tar.gz -C <UPLOAD_DIR>"
-    log_warn "请核对 CREDENTIAL_ENCRYPTION_KEY 指纹与 <备份>_key_fingerprint.txt 一致，否则库中凭据无法解密"
+    restore_uploads
+    migrate_check
+    log_info "恢复完成。启动服务：docker compose up -d（或 ./start-dev.sh）"
     log_info "结束时间: $(date '+%Y-%m-%d %H:%M:%S')"
 }
 
-# 运行主函数
-if [ "$#" -eq 0 ]; then
-    main
-else
-    main "$1"
-fi
+main

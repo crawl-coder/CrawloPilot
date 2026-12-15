@@ -22,6 +22,10 @@ from app.services import code_revision as revisions
 from app.services import run_state
 from app.services.run_reaper import RunReaper, reap_once
 
+# 本模块测旧执行器 / 旧节点路径：3.0 起 LEGACY_EXECUTORS 默认关闭，这里显式开启
+pytestmark = pytest.mark.usefixtures("legacy_executors")
+
+
 S = TaskStatus
 
 

@@ -122,6 +122,13 @@ const routes = [
         component: () => import('@/views/AuditLogs.vue')
       },
       {
+        // V3 P5 升级待办：平台管理员看全平台，团队 maintainer（audit:read）看本团队
+        path: 'governance/todos',
+        name: 'GovernanceTodos',
+        meta: { title: '升级待办', perm: 'audit:read' },
+        component: () => import('@/views/GovernanceTodos.vue')
+      },
+      {
         path: 'teams',
         name: 'Teams',
         meta: { title: '团队' },

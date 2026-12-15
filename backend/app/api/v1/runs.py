@@ -20,7 +20,7 @@ from app.core.access import get_spider_for_user, get_task_for_user, scope_tasks
 from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
-from app.core.permissions import Perm
+from app.core.permissions import Perm, requires
 from app.core.time_utils import cn_now
 from app.models import (
     ClusterConnection, CodeRevision, Node, Project, RunWorker, Schedule, Server, Spider, TaskInstance, TaskStatus,
@@ -177,6 +177,7 @@ def _status_list(value: Optional[str]):
 
 @router.post("", status_code=201)
 @audit_action("task.run", "task")
+@requires(Perm.TASK_RUN)
 async def create_run(
     body: RunCreateIn,
     background_tasks: BackgroundTasks,
@@ -221,6 +222,7 @@ async def create_run(
 
 
 @router.get("")
+@requires(Perm.TASK_READ)
 async def list_runs(
     spider_id: Optional[int] = None,
     project_id: Optional[int] = None,
@@ -351,6 +353,7 @@ def _detail(db: Session, run_id: int) -> dict:
 
 
 @router.get("/{run_id}")
+@requires(Perm.TASK_READ)
 async def get_run(
     run_id: int,
     db: Session = Depends(get_db),
@@ -363,6 +366,7 @@ async def get_run(
 
 @router.post("/{run_id}/stop")
 @audit_action("task.stop", "task")
+@requires(Perm.TASK_RUN)
 async def stop_run(
     run_id: int,
     keep_checkpoint: Optional[bool] = Query(None, description="停止并保留断点（SIGINT 优雅关闭）"),
@@ -388,6 +392,7 @@ async def stop_run(
 
 @router.post("/{run_id}/resume")
 @audit_action("task.resume", "task")
+@requires(Perm.TASK_RUN)
 async def resume_run(
     run_id: int,
     body: Optional[RunResumeIn] = Body(None),

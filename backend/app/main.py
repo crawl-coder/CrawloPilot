@@ -223,6 +223,10 @@ app.include_router(alerts.router, prefix=settings.API_PREFIX)
 from app.api.v1 import audit
 app.include_router(audit.router, prefix=settings.API_PREFIX)
 
+# 升级待办（V3 P5：因无 Agent 暂停的调度、未装 Agent v1 的服务器等）
+from app.api.v1 import governance
+app.include_router(governance.router, prefix=settings.API_PREFIX)
+
 # 监控（仪表盘与健康检查）
 from app.api.v1 import monitoring
 app.include_router(monitoring.router, prefix=settings.API_PREFIX)

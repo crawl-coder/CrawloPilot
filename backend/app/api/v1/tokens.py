@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.database import get_db
 from app.core.dependencies import require
-from app.core.permissions import Perm, Principal
+from app.core.permissions import Perm, Principal, requires
 from app.core.time_utils import cn_now
 from app.models import ApiToken
 from app.schemas.user import ApiTokenOut
@@ -19,6 +19,7 @@ router = APIRouter(prefix="/tokens", tags=["API Token"])
 
 
 @router.get("", response_model=List[ApiTokenOut])
+@requires(Perm.PLATFORM_TOKENS)
 async def list_tokens(
     user_id: Optional[int] = None,
     include_revoked: bool = False,
@@ -35,6 +36,7 @@ async def list_tokens(
 
 @router.delete("/{token_id}")
 @audit_action("token.revoke", "api_token")
+@requires(Perm.PLATFORM_TOKENS)
 async def revoke_token(
     token_id: int,
     db: Session = Depends(get_db),

@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.dependencies import require
 from app.core.pagination import clamp_pagination
-from app.core.permissions import Perm, Principal
+from app.core.permissions import Perm, Principal, requires
 from app.models import AuditLog
 
 router = APIRouter(prefix="/audit", tags=["操作审计"])
@@ -46,6 +46,7 @@ def _out(r: AuditLog) -> dict:
 
 
 @router.get("/logs")
+@requires(Perm.AUDIT_READ)
 async def list_audit_logs(
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,

@@ -19,7 +19,7 @@ from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.crypto import encrypt_text
 from app.core.database import get_db
 from app.core.dependencies import get_principal, require
-from app.core.permissions import Perm, Principal, authorize, mark_denied
+from app.core.permissions import Perm, Principal, authorize, mark_denied, requires, AUTHENTICATED
 from app.models import GitCredential, Spider
 from app.schemas.git_credential import (
     GitCredentialCreate, GitCredentialUpdate, GitCredentialOut,
@@ -105,7 +105,7 @@ def _check_manage(db: Session, principal: Principal, cred: GitCredential) -> Non
         if cred.team_id is None:
             raise HTTPException(status_code=400, detail="团队 Git 凭据缺少 team_id")
         tid = int(cred.team_id)
-        if not principal.is_superuser and tid not in principal.memberships:
+        if not principal.has(Perm.CREDENTIAL_READ, tid):
             mark_denied(principal, Perm.CREDENTIAL_WRITE, tid, resource=("git_credential", cred.id))
             raise HTTPException(status_code=404, detail="凭据不存在")
         authorize(principal, Perm.CREDENTIAL_WRITE, tid, resource=("git_credential", cred.id))
@@ -119,6 +119,7 @@ def _check_manage(db: Session, principal: Principal, cred: GitCredential) -> Non
 
 
 @router.get("", response_model=List[GitCredentialOut])
+@requires(Perm.CREDENTIAL_READ)
 async def list_git_credentials(
     include_inactive: bool = False,
     scope: Optional[str] = None,
@@ -141,22 +142,22 @@ async def list_git_credentials(
     if not include_inactive:
         query = query.filter(GitCredential.is_active == True)  # noqa: E712
 
-    if p.is_superuser:
-        # 管理员可见平台 / 团队凭据与自己的个人凭据；不列出他人的个人凭据
-        query = query.filter(or_(GitCredential.scope != "personal",
-                                 GitCredential.owner_user_id == p.user.id))
-    else:
-        team_ids = p.team_ids_with(Perm.CREDENTIAL_READ) or set()
-        query = query.filter(or_(
-            GitCredential.scope == "platform",
-            and_(GitCredential.scope == "team", GitCredential.team_id.in_(team_ids)),
-            and_(GitCredential.scope == "personal", GitCredential.owner_user_id == p.user.id),
-        ))
+    # 平台凭据：所有人可见（脱敏；引用仍需 platform:credentials）；团队凭据：有 credential:read 的团队
+    # （平台管理员为全部团队）；个人凭据：只有所有者，管理员也不列出他人的个人凭据
+    team_ids = p.team_ids_with(Perm.CREDENTIAL_READ)
+    team_clause = (GitCredential.scope == "team") if team_ids is None else \
+        and_(GitCredential.scope == "team", GitCredential.team_id.in_(sorted(team_ids) or [0]))
+    query = query.filter(or_(
+        GitCredential.scope == "platform",
+        team_clause,
+        and_(GitCredential.scope == "personal", GitCredential.owner_user_id == p.user.id),
+    ))
     return [_to_out(c) for c in query.order_by(GitCredential.created_at.desc(), GitCredential.id.desc()).all()]
 
 
 @router.post("", response_model=GitCredentialOut, status_code=status.HTTP_201_CREATED)
 @audit_action("credential.create", "git_credential")
+@requires(AUTHENTICATED, Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
 async def create_git_credential(
     payload: GitCredentialCreate,
     db: Session = Depends(get_db),
@@ -212,6 +213,7 @@ async def create_git_credential(
 @router.put("/{cred_id}", response_model=GitCredentialOut)
 @router.patch("/{cred_id}", response_model=GitCredentialOut)
 @audit_action("credential.update", "git_credential")
+@requires(AUTHENTICATED, Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
 async def update_git_credential(
     cred_id: int,
     payload: GitCredentialUpdate,
@@ -242,7 +244,7 @@ async def update_git_credential(
             new_team_id = team.id
         else:
             if cred.owner_user_id is not None and int(cred.owner_user_id) != int(principal.user.id) \
-                    and not principal.is_superuser:
+                    and not principal.has(Perm.PLATFORM_CREDENTIALS):
                 raise HTTPException(status_code=403, detail="不能把他人凭据改为个人凭据")
             new_team_id = None
     if "host" in data:
@@ -316,6 +318,7 @@ async def update_git_credential(
 
 @router.delete("/{cred_id}")
 @audit_action("credential.delete", "git_credential")
+@requires(AUTHENTICATED, Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
 async def delete_git_credential(
     cred_id: int,
     db: Session = Depends(get_db),

@@ -9,7 +9,7 @@ from app.core.access import get_project_for_user
 from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
-from app.core.permissions import Perm, Principal
+from app.core.permissions import Perm, Principal, requires
 from app.models import CodeRevision, ProjectJob, RevisionEvent
 from app.services import project_jobs
 from app.services import project_revisions as revisions_svc
@@ -46,6 +46,7 @@ def _get_revision(db: Session, project_id: int, revision_id: int) -> CodeRevisio
 
 @router.post("/{project_id}/revisions", status_code=status.HTTP_201_CREATED)
 @audit_action("code.upload", "project")
+@requires(Perm.CODE_WRITE)
 async def upload_project_revision(
     project_id: int,
     request: Request,
@@ -74,6 +75,7 @@ async def upload_project_revision(
 
 @router.post("/{project_id}/sync", status_code=status.HTTP_202_ACCEPTED)
 @audit_action("code.sync", "project")
+@requires(Perm.CODE_WRITE)
 async def sync_project(
     project_id: int,
     body: Optional[SyncIn] = Body(None),
@@ -104,6 +106,7 @@ async def sync_project(
 
 
 @router.get("/{project_id}/jobs")
+@requires(Perm.CODE_READ)
 async def list_project_jobs(
     project_id: int,
     limit: int = 20,
@@ -118,6 +121,7 @@ async def list_project_jobs(
 
 
 @router.get("/{project_id}/jobs/{job_id}")
+@requires(Perm.CODE_READ)
 async def get_project_job(
     project_id: int,
     job_id: int,
@@ -135,6 +139,7 @@ async def get_project_job(
 # ==================== 版本列表 / 详情 ====================
 
 @router.get("/{project_id}/revisions")
+@requires(Perm.CODE_READ)
 async def list_project_revisions(
     project_id: int,
     skip: int = 0,
@@ -158,6 +163,7 @@ async def list_project_revisions(
 
 
 @router.get("/{project_id}/revisions/{revision_id}")
+@requires(Perm.CODE_READ)
 async def get_project_revision(
     project_id: int,
     revision_id: int,
@@ -176,6 +182,7 @@ async def get_project_revision(
 
 
 @router.get("/{project_id}/revisions/{revision_id}/events")
+@requires(Perm.CODE_READ)
 async def list_revision_events(
     project_id: int,
     revision_id: int,
@@ -195,6 +202,7 @@ async def list_revision_events(
 
 @router.post("/{project_id}/revisions/{revision_id}/publish")
 @audit_action("code.publish", "project")
+@requires(Perm.CODE_WRITE)
 async def publish_project_revision(
     project_id: int,
     revision_id: int,
@@ -224,6 +232,7 @@ async def publish_project_revision(
 
 @router.post("/{project_id}/discover")
 @audit_action("code.discover", "project")
+@requires(Perm.CODE_WRITE)
 async def discover_project_spiders(
     project_id: int,
     body: Optional[DiscoverIn] = Body(None),
@@ -248,6 +257,7 @@ async def discover_project_spiders(
 # ==================== 只读浏览 ====================
 
 @router.get("/{project_id}/revisions/{revision_id}/tree")
+@requires(Perm.CODE_READ)
 async def get_revision_tree(
     project_id: int,
     revision_id: int,
@@ -264,6 +274,7 @@ async def get_revision_tree(
 
 
 @router.get("/{project_id}/revisions/{revision_id}/content")
+@requires(Perm.CODE_READ)
 async def get_revision_content(
     project_id: int,
     revision_id: int,

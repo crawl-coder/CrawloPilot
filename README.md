@@ -173,6 +173,7 @@ docker compose --profile local-agent up -d --build
 | `ALLOW_OPEN_REGISTER` | 开放注册，默认 `false`（只有管理员能建账号）；登录页按此显示注册入口 |
 | `LOCAL_EXECUTOR_ENABLED` | "本地"运行开关，默认 `false`（开启后仅管理员） |
 | `LOCAL_EXECUTION_MODE` | "本地"运行的去向：`agent`（默认，有在线本机 Agent 时交给它）/ `legacy`（强制旧本地执行器） |
+| `LEGACY_EXECUTORS` | 旧执行器（SSH / Docker / 旧 Agent 节点），3.0 起默认 `false`（3.1 删除）：拒绝 node 目标的运行，调度进程自动暂停仍指向旧节点 / 没有 Agent v1 的服务器的调度（见"升级待办"页）。不影响"本地"运行 |
 | `PROCESS_ROLE` | 进程角色 `all`（默认）/ `api` / `scheduler`；compose 中由 `docker-compose.yml` 固定 |
 | `SCHEDULER_SYNC_INTERVAL_SECONDS` | 调度进程从数据库同步调度定义的周期，默认 15 秒 |
 | `AGENT_PUBLIC_URL` | Agent v1 安装时写入的控制面地址（远程服务器可访问的地址） |
@@ -189,14 +190,21 @@ BACKUP_MODE=compose ./scripts/backup_database.sh   # compose 部署
 ./scripts/backup_database.sh                       # 本机 MySQL（DB_HOST / DB_USER / DB_PASS）
 ```
 
-每次备份生成三份文件：数据库 `*.sql.gz`、uploads `*_uploads.tar.gz`、凭据加密密钥指纹
-`*_key_fingerprint.txt`（SHA-256 前 8 位，不含密钥本身）。
+每次备份生成一个目录 `backups/crawlopilot_<时间>/`：数据库 `database.sql.gz`（`--single-transaction`）、
+uploads `uploads.tar.gz`（代码包、Git 镜像、日志）与清单 `manifest.txt`（迁移版本、文件大小与 SHA-256、
+凭据加密密钥指纹 = SHA-256 前 12 位，不含密钥本身）。
 
 > **密钥丢失 = 凭据不可恢复。** 库里的 Git / SSH 凭据用 `CREDENTIAL_ENCRYPTION_KEY` 加密，
-> 只恢复数据库而没有同一把密钥，全部凭据都解不开。请把密钥与备份**分开**妥善保存，
-> 恢复时用指纹核对手上的密钥是否就是备份时那一把。
+> 只恢复数据库而没有同一把密钥，全部凭据都解不开。请把密钥与备份**分开**妥善保存。
 
-恢复数据库用 `scripts/restore_database.sh`；uploads 用 `tar xzf <备份>_uploads.tar.gz -C <UPLOAD_DIR>` 恢复。
+```bash
+BACKUP_MODE=compose ./scripts/restore_database.sh backups/crawlopilot_<时间> --dry-run   # 只校验
+BACKUP_MODE=compose ./scripts/restore_database.sh backups/crawlopilot_<时间>             # 恢复
+```
+
+恢复脚本先校验清单与文件摘要、核对密钥指纹（不一致拒绝，除非 `--force`），再恢复数据库与 uploads，
+最后运行 `scripts/migrate.py --check`。频率建议、演练方法（`backend/scripts/backup_restore_drill.py`）与 MySQL
+注意事项见 [docs/guides/backup-restore.md](docs/guides/backup-restore.md)。
 
 ## 🔁 爬虫部署流程
 
