@@ -70,7 +70,8 @@ async def upload_project_revision(
     db.commit()
     db.refresh(project)
     detail = revision_detail(rev, project.current_revision_id)
-    return {**detail, "revision": detail, "created": created, "message": "代码上传成功"}
+    # 顶层字段即版本详情（含版本自己的 message）；不要用提示文案覆盖 message
+    return {**detail, "revision": detail, "created": created}
 
 
 @router.post("/{project_id}/sync", status_code=status.HTTP_202_ACCEPTED)

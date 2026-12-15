@@ -110,6 +110,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import Pagination from '@/components/Pagination.vue'
 import { notifyError } from '@/api/request'
 import { useUserStore } from '@/stores/user'
+import { fetchAllPages } from '@/utils/pagination'
 import {
   getAlertRecords, acknowledgeAlertRecord, batchAcknowledgeAlertRecords,
   resolveAlertRecord, getAlertRules,
@@ -145,7 +146,7 @@ const onSelectionChange = (rows) => {
 
 const loadRules = async () => {
   try {
-    const res = await getAlertRules({ limit: 200 })
+    const res = await fetchAllPages(getAlertRules)
     ruleOptions.value = res.items || []
   } catch (e) { /* 筛选选项加载失败不阻断列表 */ }
 }

@@ -445,7 +445,13 @@ def e2e(live_backend, make_spider, upload_dir, db_session, seed, tmp_path):
             db_session.commit()
 
         def spider(self, files, entry_file=None, name=None):
-            sp = make_spider(max_concurrent=0, entry_file=entry_file, **({"name": name} if name else {}))
+            sp = make_spider(max_concurrent=0, **({"name": name} if name else {}))
+            if entry_file:
+                # V3 的 API 只接受空或 run.py 的入口；脚本入口按存量数据直接写库（存量爬虫仍可运行）
+                obj = db_session.get(Spider, sp["id"])
+                obj.entry_file = entry_file
+                db_session.commit()
+                sp["entry_file"] = entry_file
             code = upload_dir / f"project_{sp['project_id']}" / f"spider_{sp['id']}"
             for rel, text in files.items():
                 p = code / rel

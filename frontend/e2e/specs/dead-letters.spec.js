@@ -58,6 +58,12 @@ test.describe('死信管理', () => {
       await expect(connRow).toContainText('平台级')
       // 地址只写不读：列表不回显完整 URL
       await expect(dlg.locator('.el-table')).not.toContainText('redis://')
+      // 创建后表单清空（回到新建状态），再点"创建"不会重复创建同名连接
+      await expect(dlg.locator('.el-form-item').filter({ hasText: '名称' }).first().locator('input')).toHaveValue('')
+      await expect(dlg.getByPlaceholder('redis://[:password@]host:6379/0 或 rediss://...')).toHaveValue('')
+      await dlg.getByRole('button', { name: '创建' }).click()
+      await expectMessage(page, '请填写连接名称')
+      await expect(dlg.locator('.el-table__body tr').filter({ hasText: connName })).toHaveCount(1)
       await dlg.getByRole('button', { name: '关闭', exact: true }).click()
 
       // 选中连接 → 按项目 / 爬虫查询

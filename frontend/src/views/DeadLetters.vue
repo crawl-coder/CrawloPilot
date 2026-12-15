@@ -389,6 +389,16 @@ const connForm = reactive({
   name: '', team_id: null, redis_url: '', description: '', is_active: true,
 })
 
+// 表单回到"新建"状态（对话框同时是连接列表，保存后保持打开以便看到结果，但必须清空，避免重复创建）
+const resetConnForm = () => {
+  editingConnId.value = null
+  connForm.name = ''
+  connForm.team_id = userStore.currentTeamId || teamOptions.value[0]?.id || (userStore.isAdmin ? 0 : null)
+  connForm.redis_url = ''
+  connForm.description = ''
+  connForm.is_active = true
+}
+
 const openConnDialog = (row = null) => {
   editingConnId.value = row?.id || null
   if (row) {
@@ -398,12 +408,7 @@ const openConnDialog = (row = null) => {
     connForm.description = row.description || ''
     connForm.is_active = row.is_active !== false
   } else {
-    const tid = userStore.currentTeamId || teamOptions.value[0]?.id || (userStore.isAdmin ? 0 : null)
-    connForm.name = ''
-    connForm.team_id = tid
-    connForm.redis_url = ''
-    connForm.description = ''
-    connForm.is_active = true
+    resetConnForm()
   }
   connDialogVisible.value = true
 }
@@ -436,6 +441,7 @@ const submitConn = async () => {
       await createClusterConnection({ ...body, team_id: connForm.team_id === 0 ? null : connForm.team_id })
       ElMessage.success('集群连接已创建')
     }
+    resetConnForm()
     await loadConnections()
   } catch (e) {
     notifyError(e, '保存失败')
