@@ -2,7 +2,7 @@
 
 适用于从 V3 P4 升级到 P5。变更明细见 [CHANGELOG](../../CHANGELOG.md)。从 V2 升级到 3.0，请依次阅读 [P0](upgrade-v3-p0.md)、[P1](upgrade-v3-p1.md)、[P2](upgrade-v3-p2.md)、[P3](upgrade-v3-p3.md)、[P4](upgrade-v3-p4.md) 和本文。
 
-P5 有一个迁移 `p5_governance`（调度暂停原因两列、`task_instance.created_at` 索引），head 为 `p5_governance`。升级前按 [备份与恢复](../guides/backup-restore.md) 做一次新格式备份。
+P5 有两个迁移：`p5_governance`（调度暂停原因两列、`task_instance.created_at` 索引）和 `p5_fixes`（旧 Agent 令牌哈希化、`task_instance.paused_at`），head 为 `p5_fixes`。升级前按 [备份与恢复](../guides/backup-restore.md) 做一次新格式备份。
 
 ## 1. 旧执行器默认关闭（重点）
 
@@ -45,7 +45,26 @@ P5 有一个迁移 `p5_governance`（调度暂停原因两列、`task_instance.c
 - 用户管理页新增「全部 API Token」（平台管理员查看 / 吊销）；团队页改为页签（成员、资源概览、密钥、Git 凭据、告警渠道）。
 - 前端 Element Plus 样式改为按需加载，需要重新构建前端。
 
-## 7. 未验证的部分
+## 7. 发版前补修带来的行为变化
+
+计划复核（见 [V3 重构计划](../v3-refactor-plan.md) 第 12 节）后补修的问题，以下行为有变化：
+
+- **Git 凭据复核**：修改项目 `git_url` / `source_type` 时，若项目已绑定凭据，会按新地址重新校验（个人凭据只有所有者能改、团队凭据须属于项目团队、主机须一致），不满足需同时更换或清空凭据。同步时再次复核，凭据停用 / 删除 / 主机不符时同步失败且不发送凭据（不再退回匿名访问）；**`host` 为空的凭据只有管理员手动触发的同步可用，自动同步会失败**，请为这类凭据补上 host。
+- **删除项目会级联**：停用其调度、取消排队中的运行、停止运行中的运行；已删除项目及其爬虫、调度、版本接口返回 404，不能再为其创建运行（调度触发记为失败）；运行历史仍可查看。
+- **爬虫 `entry_file`** 只接受空或 `run.py`；存量脚本入口爬虫仍可运行，修改时只能保持原值或清空。
+- **运行对话框** 去掉了"使用最新代码"开关，运行固定使用项目当前版本。
+- **调度触发** 占槽时先写一条 `pending` 触发记录；触发进程中断后由调度进程补记为 created / failed（`SCHEDULE_FIRE_PENDING_STALE_SECONDS`，默认 900 秒）。
+- **运行计数**（爬虫、调度的运行 / 成功 / 失败次数）改为从运行记录聚合，随运行记录清理而减少；累加列停止写入（3.1 删除）。
+- **告警**：`queue_backlog` 改读 Crawlo 1.8 统计键 `queue/backlog`；`dead_letter`、`runtime_alert` 暂不可用（不能新建，已有规则标注"暂不可用"）。
+- **后台作业**（项目同步、服务器 Agent 安装 / 升级 / 诊断）改为写库排队，由 scheduler 或 all 角色进程执行。**以 `PROCESS_ROLE=api` 部署时必须同时运行 scheduler 进程**。陈旧作业按 `JOB_STALE_SECONDS`（默认 1800）标为失败，服务器不再因残留作业卡死。
+- **日志保留** 统一为 `RUN_LOG_RETENTION_DAYS`（也清理旧 `_task_logs`），`TASK_LOG_RETENTION_DAYS` 已弃用；清理随 gc 周期（默认每小时）。
+- **旧执行器关闭时**（默认）：旧 Agent 协议 `/api/v1/nodes/agent/*` 返回 410；旧节点测试连接、健康检查、激活返回 410；`/nodes/{id}/containers` 返回空列表；调度进程不再做旧节点健康检查与 Docker 镜像清理，服务器探测不再连旧通道。
+- **旧 Agent 令牌** 只存 SHA-256，节点详情查不到令牌，只能轮换；回滚 `p5_fixes` 后旧 Agent 需重新轮换令牌。
+- **单用户隔离的服务器**（任务与 Agent 同权限运行）不能设为全平台共享，已共享的列入升级待办；界面会提示该风险。
+- **单机暂停** 保留：暂停期间超时计时冻结，不因暂停判失联；暂停超过 `RUN_PAUSE_MAX_SECONDS`（默认 24 小时，0 = 不限）自动停止。
+- `migrate.py --check` 在 `p3_code` 之前会输出存量项目拆分 / 合并清单，并列出 `team_id` 为空的资源（需人工处理），支持 `--format json`。
+
+## 8. 未验证的部分
 
 - MySQL 上的迁移（含 `p5_governance`）与备份恢复脚本的 MySQL 路径（只做了语法检查与 dry-run）；
 - 前端只做了构建验证，样式按需加载后的主题、弹窗、消息提示需要在浏览器里人工检查一遍；

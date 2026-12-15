@@ -6,6 +6,34 @@
 
 ## [Unreleased]
 
+### V3 发版前补修（2026-12-15）
+
+按重构计划逐条复核后补修（计划第 12 节）。迁移 `p5_fixes`（head）。升级须知见 [docs/releases/upgrade-v3-p5.md](docs/releases/upgrade-v3-p5.md) 第 7 节。
+
+#### Security
+- 修复只改项目 `git_url` / `source_type` 时不复核已绑定 Git 凭据、同步时不校验主机的问题：更新时按最终地址与调用者复核作用域与主机；同步时按凭据主机与作用域复核（团队凭据须属于项目团队，个人凭据所有者须仍是团队成员，空主机凭据仅管理员触发可用），不满足拒绝同步且不发送凭据。
+- 旧 Agent 令牌只存 SHA-256（`node.agent_token_hash`），明文列清空（迁移 `p5_fixes`）；创建与轮换只返回一次明文。
+- 单用户隔离的服务器不能设为全平台共享，界面提示"任务与 Agent 同权限运行"，Agent 如实上报 `capabilities.isolation`。
+
+#### Fixed
+- 删除项目级联：停用调度、取消排队中的运行、停止运行中的运行；已删除项目及其爬虫、调度、版本接口 404，拒绝为其创建运行。
+- 调度占槽与 `schedule_fire(pending)` 同事务提交，触发进程中断后补记 created / failed，不再无痕丢失触发。
+- 爬虫与调度的运行计数改为从运行表聚合（字段名不变），停止写入累加列。
+- 项目同步与服务器作业改为写库排队，由 scheduler / all 进程领取执行，陈旧作业自动标为失败，服务器不再因残留作业卡死。
+- 旧 Agent 协议与旧节点接口受 `LEGACY_EXECUTORS` 控制（关闭时 410）；旧通道探测与镜像清理不再写死 22 / 2375 端口，并随开关停用。
+- 前端下拉框分页拉全量（超过 200 个项目 / 爬虫时不再截断）；移除无效的"使用最新代码"开关；旧通道"查看令牌"改为"轮换令牌"；删除 Vite `/ws` 代理。
+
+#### Changed
+- 爬虫 `entry_file` 只接受空或 `run.py`（V3 只支持 Crawlo 爬虫），存量脚本入口保持可运行。
+- 告警 `queue_backlog` 读 Crawlo 1.8 统计键 `queue/backlog`；`dead_letter`、`runtime_alert` 暂不可用（不能新建）。
+- 单机暂停保留并明确语义：暂停期间超时冻结、心跳上报 `paused_s`、`task_instance.paused_at`，超过 `RUN_PAUSE_MAX_SECONDS`（默认 24 小时）自动停止。
+- 日志保留统一为 `RUN_LOG_RETENTION_DAYS`（覆盖旧 `_task_logs`），`TASK_LOG_RETENTION_DAYS` 弃用。
+- `migrate.py --check` 输出存量项目拆分 / 合并 dry-run 与 `team_id` 为空资源清单（`--format table|json`）。
+- `docs/v3-refactor-plan.md` 新增第 12 节"实施修订"：接受的调整、补修清单、移出 3.0 的事项、3.1 清理补充。
+
+#### Removed
+- 调度服务中不再使用的兼容外壳（`_build_trigger`、`_fire_schedule` 等）。
+
 ### V3 P5 治理与收尾（2026-12-15）
 
 升级须知见 [docs/releases/upgrade-v3-p5.md](docs/releases/upgrade-v3-p5.md)。迁移 `p5_governance`（head 为 `p5_governance`）。
