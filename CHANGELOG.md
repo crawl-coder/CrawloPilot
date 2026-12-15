@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+### V3 P1 基座（2026-12-15）
+
+升级须知见 [docs/releases/upgrade-v3-p1.md](docs/releases/upgrade-v3-p1.md)。**所有用户需重新登录；数据库需经 `migrate` 服务切换到新迁移基线。**
+
+#### Changed
+- **迁移基线重建**：alembic 迁移链改为单一 head（基线 `v3_baseline`），MySQL 与 SQLite 均可从空库升级；旧链归档到 `backend/alembic/versions_legacy/`。`scripts/migrate.py` 识别停在旧链上的库，只补齐能安全补齐的差异后切换到新基线，有无法自动处理的差异时打印清单、不改库并以 1 退出（`--check` 只看计划）。启动不再 `create_all`。CI 增加迁移检查（含 MySQL 8）。
+- **运行模型**：`task_instance` 原地演进为 run（模型别名 `Run`），新增归属、来源（trigger / attempt / retry_of_run_id / scheduled_for）、代码版本、运行参数、期望状态、结束原因、统计列；新表 `run_worker`、`schedule_fire`、`event_outbox`、`code_revision`。状态写入统一经 `run_state.transition`（终态不可覆盖、写事件表）；新增"停止中""失联"状态。
+- **回收**：心跳超期判失联、排队超时判失败、停止宽限期收敛，多实例单活；删除 Redis 心跳分支与"只在启动时对账一次"；并发守卫改为数据库原子操作。
+- **代码版本**：每次派发前确定性打包代码并钉住版本，本地 / SSH / Docker 从代码包解出的工作目录运行，Agent 按真实内容摘要下载；重试沿用原版本（`use_latest_code=true` 时用最新代码）；代码包按引用计数与保留天数回收。
+- **权限**：权限码与团队角色（viewer / developer / maintainer / owner）写在代码里，统一鉴权入口；项目、爬虫、代码、任务、调度、审计、用户、团队全部按权限码鉴权；节点、服务器、告警、共享凭据仍限平台管理员（`platform:*`）。移除 P0 的"默认团队"过渡规则。
+
+#### Added
+- 认证：JWT 带 `token_version`，改密 / 登出 / 禁用 / 重置密码立即吊销；登出、自助改密、修改资料接口；连续 5 次失败锁定 15 分钟；首次登录与被重置后强制改密；`TRUSTED_PROXIES`；开放注册产出"待审批"账号，由管理员审批。
+- API Token（`cpt_<prefix>_<secret>`，只存哈希，可限定团队与作用域，内置 `metrics:read` 供 Prometheus 使用）；REST、WebSocket、`/metrics` 共用同一认证入口。
+- 团队管理：团队增改与归档、成员管理（至少保留一个 owner）；前端顶栏团队切换、团队页、改密页、API Token 卡片、权限指令 `v-can`。
+- 审计：每个写接口声明点分动作（CI 检查），业务内显式记录并脱敏 changes；拒绝记 denied；记录操作者类型、token、团队、结果、request_id；审计查询分页与多条件筛选，maintainer 只看本团队。
+
 ### V3 P0 止血版（2026-12-15）
 
 V3 重构的第一阶段，计划见 [docs/v3-refactor-plan.md](docs/v3-refactor-plan.md)，升级须知见
