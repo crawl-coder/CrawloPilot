@@ -47,7 +47,7 @@ SECRET_MIN_LENGTH = 32
 class Settings(BaseSettings):
     # App
     APP_NAME: str = "CrawloPilot"
-    APP_VERSION: str = "1.0.0"
+    APP_VERSION: str = "3.0.0rc1"
     DEBUG: bool = False
     API_PREFIX: str = "/api/v1"
     

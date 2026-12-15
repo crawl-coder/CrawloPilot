@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+## [3.0.0rc1] - 2026-12-15
+
+V3 重构的首个候选版本（P0–P5 与发版前补修）。发布说明见 [docs/releases/v3.0.0rc1.md](docs/releases/v3.0.0rc1.md)。
+
 ### V3 发版前补修（2026-12-15）
 
 按重构计划逐条复核后补修（计划第 12 节）。迁移 `p5_fixes`（head）。升级须知见 [docs/releases/upgrade-v3-p5.md](docs/releases/upgrade-v3-p5.md) 第 7 节。

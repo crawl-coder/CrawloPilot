@@ -69,7 +69,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "3.0.0rc1"
 PROTOCOL_VERSION = 1
 API_PREFIX = "/api/agent/v1"
 DEFAULT_DATA_DIR = "/var/lib/crawlo-agent"

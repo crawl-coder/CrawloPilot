@@ -16,7 +16,8 @@
 
 | 位置 | 文件 |
 |------|------|
-| 后端 | `backend/app/__init__.py` 的 `__version__` |
+| 后端 | `backend/app/__init__.py` 的 `__version__` 与 `backend/app/core/config.py` 的 `APP_VERSION` |
+| Agent | `agent/crawlo_agent_v1.py` 的 `AGENT_VERSION` |
 | 前端 | `frontend/package.json` 的 `version` |
 | Release 文档 | `docs/releases/vX.Y.Z.md` |
 
@@ -46,6 +47,7 @@
 
 | 版本 | 日期 | 摘要 | 文档 |
 |------|------|------|------|
+| [v3.0.0rc1](v3.0.0rc1.md) | 2026-12-15 | V3 重构候选版：Agent v1 执行面、项目代码版本、团队权限、调度告警分布式重做 | [v3.0.0rc1.md](v3.0.0rc1.md) |
 | [v1.0.0](v1.0.0.md) | 2026-08-07 | 首个正式版：爬虫部署全链路打通 | [v1.0.0.md](v1.0.0.md) |
 
 ## Release 正文模板
