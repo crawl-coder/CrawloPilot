@@ -6,6 +6,32 @@
 
 ## [Unreleased]
 
+### V3 P5 治理与收尾（2026-12-15）
+
+升级须知见 [docs/releases/upgrade-v3-p5.md](docs/releases/upgrade-v3-p5.md)。迁移 `p5_governance`（head 为 `p5_governance`）。
+
+#### Added
+- 每个接口用 `@requires(...)` 显式声明权限（`core/permissions.py`）；`tests/test_permission_coverage.py` 枚举全部 `/api` 路由，核对声明与依赖 / 源码中的权限检查一致。
+- 「升级待办」`GET /api/v1/governance/todos` 与前端页面：被暂停的调度、未装 Agent v1 的服务器 / 旧节点、host 为空的 Git 凭据、未绑定渠道的告警规则、没有当前版本的项目、需改密 / 弱口令用户计数。
+- 调度自动暂停：旧执行器关闭时，调度进程启动时与每 `SCHEDULE_AGENT_CHECK_INTERVAL_SECONDS`（默认 600）秒停用目标没有 Agent v1 的调度，记录 `paused_reason` / `paused_at`、`schedule_fire(paused_no_agent)` 与系统审计；目标仍不可用时重新启用返回 409。
+- 仪表盘重做：`GET /monitoring/dashboard?team_id=&range=24h|7d|30d` 按团队可见范围统计运行汇总、成功率、条目数、平均 / P95 时长、降级成功、按小时 / 按天趋势、失败最多的爬虫、长时间未成功的爬虫、服务器 / 调度 / 告警概况与最近运行；前端 SVG 趋势图与 60 秒自动刷新。
+- 用户管理页「全部 API Token」；团队页页签（成员、资源概览、密钥、Git 凭据、告警渠道）。
+- 备份恢复：备份目录 + `manifest.txt`（迁移版本、文件 SHA-256、密钥指纹）；恢复前校验清单与密钥指纹，恢复后 `migrate.py --check`；SQLite 演练 `backend/scripts/backup_restore_drill.py`；`docs/guides/backup-restore.md`。
+- `task_instance.created_at` 索引。
+
+#### Changed
+- 旧执行器默认关闭（`LEGACY_EXECUTORS=false`）：node 目标的运行、新建旧节点、调度改用旧节点返回 400；本地执行不受影响。
+- 平台级判断由 `is_superuser` 收窄为 `platform:*` 权限码；平台管理员的 API Token 遵守作用域。
+- 仪表盘接口删除 V2 遗留字段，按团队可见范围统计。
+- 告警规则 / 记录、通知渠道、集群连接的写按钮按资源所属团队判断权限。
+- 前端 Element Plus 样式按需加载，vue / axios 拆为独立 vendor chunk（首屏 gzip 约 149KB → 112KB）。
+
+#### Fixed
+- 审计覆盖测试在 FastAPI 0.16x 下只枚举到 4 个路由（`app.routes` 不再展开子路由），实际未检查任何业务写接口；改为展开全部路由并断言路由数。
+
+#### Removed
+- 前端未使用的组件、接口封装与全局样式（`StatCard`、旧任务执行 / 在线编辑 / Git 写操作相关 API 函数等）。
+
 ### V3 P4 调度、告警、分布式与运行环境（2026-12-15）
 
 升级须知见 [docs/releases/upgrade-v3-p4.md](docs/releases/upgrade-v3-p4.md)。迁移 `p4_schedule`、`p4_alerts`、`p4_distributed`、`p4_runtime`（head 为 `p4_runtime`）。
