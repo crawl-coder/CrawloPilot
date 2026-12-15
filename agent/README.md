@@ -68,3 +68,95 @@ python crawlo_agent.py --server http://<管理服务器IP>:8080 --token <注册�
 - `backend/app/api/v1/agent.py`：管理服务器 Agent 接口（注册/心跳/任务/代码/回报/日志）
 - `backend/app/services/agent_service.py`：Agent 任务状态/日志/停止服务端
 - `agent/crawlo_agent.py`：节点 Agent 程序
+
+---
+
+## Agent v1（协议 `/api/agent/v1`，V3 P2）
+
+`agent/crawlo_agent_v1.py` 是新协议的 Agent（单文件、纯标准库、Python ≥ 3.10、Linux / macOS）。
+协议见 `docs/designs/agent-protocol-v1.md`。上面的旧 Agent（`crawlo_agent.py`，`/api/v1/nodes/agent/*`）
+保留不动，两套并存到全部服务器升级完成；同一台机器不要同时运行两套。
+
+与旧 Agent 的主要区别：
+
+- **一次性注册令牌**换节点令牌（`cpn_...`），节点令牌只存在 0600 文件与内存里，可轮换（默认 30 天）；
+- **任务与守护进程解耦**：每个任务一个独立进程组，输出直接写文件；守护进程重启（升级、崩溃）不影响任务，
+  启动时扫描本机运行目录接管；Agent 不在时结束的任务按 `exit.json` 补报，进程也丢了的按 `agent_lost` 回报；
+- **代码包按内容缓存**（解压后 tar 流的 sha256 校验、Range 续传、安全解包），**运行环境按
+  平台 + Python + crawlo 版本 + 依赖摘要缓存**（共享只读 venv，约束文件钉住 crawlo 版本，失败即 `env_error`）；
+- 事件按 seq 落盘重发、日志按字节 offset 幂等上传；成败由控制面根据退出码与 Crawlo 统计记录判定；
+- 停止 / 强制结束 / 暂停（SIGSTOP）/ 恢复随心跳下发；本地超时（SIGTERM → 宽限 → SIGKILL）。
+
+### 1. 在平台生成注册令牌
+
+服务器管理里选中目标服务器，生成注册令牌（`POST /api/v1/servers/{id}/enroll-token`，需要
+`platform:nodes` 权限；默认 1 小时有效，明文只显示一次）。
+
+### 2. 安装（systemd，推荐）
+
+```bash
+# 专用用户（不是 root），数据目录 0700
+sudo useradd --system --home-dir /var/lib/crawlo-agent --shell /usr/sbin/nologin crawlo-agent
+sudo install -d -o crawlo-agent -g crawlo-agent -m 0700 /var/lib/crawlo-agent
+sudo install -d -m 0755 /opt/crawlo-agent
+
+# 下载 Agent（任选其一）：从控制面仓库复制 agent/crawlo_agent_v1.py，
+# 或已注册的 Agent 用节点令牌 GET /api/agent/v1/releases/latest（校验响应头 X-Release-Sha256）
+sudo install -m 0644 crawlo_agent_v1.py /opt/crawlo-agent/crawlo_agent_v1.py
+
+# 注册：注册令牌写进只有 Agent 用户可读的临时文件，避免出现在进程列表里（粘贴后回车、Ctrl-D）
+sudo -u crawlo-agent sh -c 'umask 077; cat > /var/lib/crawlo-agent/enroll-token'
+sudo -u crawlo-agent python3 /opt/crawlo-agent/crawlo_agent_v1.py \
+    --server https://pilot.example.com --data-dir /var/lib/crawlo-agent \
+    --enroll-token-file /var/lib/crawlo-agent/enroll-token --enroll-only
+sudo rm /var/lib/crawlo-agent/enroll-token
+
+# systemd 单元（改 --server 后安装）
+sudo cp crawlo-agent.service /etc/systemd/system/crawlo-agent.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now crawlo-agent
+journalctl -u crawlo-agent -f
+```
+
+单元示例见 `agent/crawlo-agent.service`，关键项：`User=crawlo-agent`、`KillMode=process`（重启服务不杀任务）、
+`Restart=always`。注册后服务器在平台上显示为在线；首次 hello 后注册令牌即失效。
+
+重新注册（重装、换机）：在平台重新生成注册令牌，再执行一次上面的注册命令（令牌不同就会重新注册；
+旧 Agent 的节点令牌随之失效）。
+
+### 3. 命令行参数
+
+| 参数 | 说明 |
+|---|---|
+| `--server URL` | 控制面根地址。默认要求 https，或回环地址的 http |
+| `--insecure` | 允许 http 连接非回环地址（仅开发环境） |
+| `--ca-file PEM` | 自定义 CA |
+| `--enroll-token` / `--enroll-token-file` | 注册令牌（首次或重新注册） |
+| `--enroll-only` | 注册后退出（安装脚本用） |
+| `--data-dir` | 数据目录，默认 `/var/lib/crawlo-agent` |
+| `--slots N` | 并发运行数上限（默认 2） |
+| `--base-python` | 建 venv 用的基础解释器（默认取本机最高的 Python ≥ 3.10） |
+| `--pip-index-url` | pip 镜像（也可用环境变量 `PIP_INDEX_URL` 等 `PIP_*`，只传给 pip，不传给任务） |
+| `--python` | 直接用这个解释器运行任务、不建 venv（预置环境 / 测试；环境变量 `CRAWLO_AGENT_PYTHON`） |
+| `--retain-hours` | 终态运行目录保留时长（默认 24） |
+| `--cache-max-bytes` / `--min-free-percent` | 代码包 + venv 缓存上限 / 磁盘空闲水位（LRU 回收） |
+| `--rotate-days` | 节点令牌轮换周期（默认 30，0 = 不自动轮换） |
+| `--once` | 处理完一个任务后退出（测试用） |
+
+### 4. 目录布局
+
+```text
+/var/lib/crawlo-agent/
+    agent.json  token(0600)  agent.lock
+    cache/artifacts/<sha256>.tar.gz      代码包（按内容）
+    cache/venvs/<env_key>/               运行环境（只读共享）
+    runs/<run_id>-<attempt>/             ${RUN_DIR}：run.json、events.jsonl、code/、stats/、output.log、exit.json
+```
+
+### 5. 当前限制
+
+- **单用户模式**：任务与 Agent 同一用户运行（hello 能力里声明 `isolation: "single_user"`），任务进程读不到
+  令牌是靠环境变量白名单与令牌文件不传递，而不是系统权限隔离；双用户（任务以另一用户运行）是后续工作。
+- 只有 venv 运行时；检测到 `docker` 命令时会在能力里声明，但 Docker 运行时尚未实现。
+- 不自升级：收到 `upgrade_required` / 426 时停止领取并记日志，需要人工替换文件后重启服务（任务不受影响）。
+- 分布式运行（多 worker）未支持（协议 v1 的 `mode` 只有 `standalone`）。

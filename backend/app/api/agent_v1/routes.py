@@ -276,7 +276,7 @@ async def put_logs(run_id: int, request: Request, attempt: int = Query(..., ge=1
 
 @router.get("/releases/{version}")
 def get_release(version: str, principal: AgentPrincipal = Depends(agent_principal)):
-    """P2：返回仓库里 agent/crawlo_agent.py 的当前文件（version 为 latest 或与其 AGENT_VERSION 相同）"""
+    """P2：返回仓库里 agent/crawlo_agent_v1.py 的当前文件（version 为 latest 或与其 AGENT_VERSION 相同）"""
     latest = svc.latest_agent_version()
     if latest is None or not svc.AGENT_SCRIPT.is_file():
         raise AgentError(404, "release_not_found", "服务端没有可用的 Agent 发布包")
@@ -284,5 +284,5 @@ def get_release(version: str, principal: AgentPrincipal = Depends(agent_principa
         raise AgentError(404, "release_not_found", f"没有版本 {version}（当前 {latest}）", latest_agent_version=latest)
     import hashlib
     digest = hashlib.sha256(svc.AGENT_SCRIPT.read_bytes()).hexdigest()
-    return FileResponse(str(svc.AGENT_SCRIPT), media_type="text/x-python", filename="crawlo_agent.py",
+    return FileResponse(str(svc.AGENT_SCRIPT), media_type="text/x-python", filename="crawlo_agent_v1.py",
                         headers={"ETag": f'"{digest}"', "X-Release-Version": latest, "X-Release-Sha256": digest})

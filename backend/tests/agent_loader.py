@@ -10,3 +10,14 @@ def load_agent():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+AGENT_V1_PATH = Path(__file__).resolve().parents[2] / "agent" / "crawlo_agent_v1.py"
+
+
+def load_agent_v1():
+    """按文件路径加载 agent/crawlo_agent_v1.py（协议 v1 的 Agent，单文件纯标准库）"""
+    spec = importlib.util.spec_from_file_location("crawlo_agent_v1_under_test", AGENT_V1_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod

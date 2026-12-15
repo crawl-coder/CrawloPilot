@@ -357,7 +357,7 @@
 ### 5.9 `GET /releases/{version}`
 
 - `version`：`latest` 或具体版本号。
-- P2：返回控制面仓库里 `agent/crawlo_agent.py` 的当前文件（`Content-Type: text/x-python`），只有 `latest` 或与该文件 `AGENT_VERSION` 相同的版本号可用，其他 404 `release_not_found`。
+- P2：返回控制面仓库里 `agent/crawlo_agent_v1.py`（v1 协议的 Agent）的当前文件（`Content-Type: text/x-python`），只有 `latest` 或与该文件 `AGENT_VERSION` 相同的版本号可用，其他 404 `release_not_found`。
 - 响应头：`X-Release-Version`、`X-Release-Sha256`（文件内容的 SHA-256）、`ETag: "<sha256>"`。Agent 必须校验 `X-Release-Sha256`。
 - 正式的发布包格式、签名、回滚流程见"待定"。
 
@@ -745,7 +745,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | 6 | crawlo 版本钉住来源 | `runtime.crawlo_version` 取运行记录的 `crawlo_version`（目前通常为 null） | 平台设置统一钉住，项目可覆盖（计划 5.4） |
 | 7 | Python 版本匹配 | 不参与领取匹配，`runtime.python` 为 null | 项目声明 Python 版本，按 `capabilities.pythons` 匹配 |
 | 8 | 分布式运行（多个 run_worker） | 不支持（`mode` 只有 standalone；创建入口仍拒绝分布式） | P4：每个 worker 一个领取单元，`worker_id` 进入 events / logs 路径 |
-| 9 | 发布包格式与自升级 | 单文件 `crawlo_agent.py` + SHA-256 | 打包（含版本元数据）、签名、失败回滚 |
+| 9 | 发布包格式与自升级 | 单文件 `crawlo_agent_v1.py` + SHA-256 | 打包（含版本元数据）、签名、失败回滚 |
 | 10 | 令牌轮换周期 | Agent 自行决定 | 控制响应加 `rotate_token: true` 由控制面要求轮换 |
 | 11 | 终态后日志的接收期限 | 不限 | 终态后 N 小时拒收（410） |
 | 12 | `disabled` 的效果 | 与 draining 相同（只停领取） | 拒绝 heartbeat / claim（403），并要求 Agent 停止全部运行 |

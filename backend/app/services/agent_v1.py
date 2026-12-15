@@ -58,7 +58,9 @@ EVENT_TYPES = ("accepted", "preparing", "started", "paused", "resumed", "finishe
 # 已被 Agent 领取、Agent 理应持有的状态（PENDING 另需 claimed_at 非空）
 HELD_STATUSES = (S.PENDING, S.RUNNING, S.PAUSED, S.STOPPING)
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-AGENT_SCRIPT = _REPO_ROOT / "agent" / "crawlo_agent.py"
+# v1 协议的 Agent（发布包 / latest_agent_version 的来源）。旧协议的 agent/crawlo_agent.py（0.2.x）不能用于
+# /api/agent/v1：它的版本低于 AGENT_MIN_VERSION，按 426 去下载它的 v1 Agent 会拿到旧协议的程序。
+AGENT_SCRIPT = _REPO_ROOT / "agent" / "crawlo_agent_v1.py"
 
 
 # ==================== 错误 ====================
