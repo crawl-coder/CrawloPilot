@@ -15,7 +15,7 @@
               </el-radio-button>
             </el-radio-group>
             <el-button v-if="userStore.canAny('spider:create')" type="primary" @click="showCreateDialog">
-              <el-icon><Plus /></el-icon> 创建爬虫
+              <el-icon><Plus /></el-icon> 登记爬虫
             </el-button>
           </div>
         </div>
@@ -70,7 +70,9 @@
                       <span class="spider-name">{{ spider.name }}</span>
                     </el-tooltip>
                   </div>
-                  <el-tag :type="getStatusType(spider.status)" size="small" style="flex-shrink: 0">
+                  <el-tag v-if="spider.missing" type="danger" size="small" style="flex-shrink: 0">版本中已不存在</el-tag>
+                  <el-tag v-else-if="spider.enabled === false || spider.status === 'disabled'" type="warning" size="small" style="flex-shrink: 0">已禁用</el-tag>
+                  <el-tag v-else :type="getStatusType(spider.status)" size="small" style="flex-shrink: 0">
                     {{ getStatusText(spider.status) }}
                   </el-tag>
                 </div>
@@ -104,9 +106,13 @@
                 </div>
 
                 <div class="card-actions" @click.stop>
-                  <el-button v-can="{ perm: 'task:run', team: spider.team_id }" size="small" type="success" @click="handleRun(spider)" :disabled="spider.status === 'disabled'">
-                    <el-icon><VideoPlay /></el-icon> 运行
-                  </el-button>
+                  <el-tooltip :disabled="spiderRunnable(spider)" :content="spider.missing ? '爬虫在当前版本中已不存在，请先发现 / 发布包含它的版本' : '爬虫已禁用，请先启用'">
+                    <span>
+                      <el-button v-can="{ perm: 'task:run', team: spider.team_id }" size="small" type="success" @click="handleRun(spider)" :disabled="!spiderRunnable(spider)">
+                        <el-icon><VideoPlay /></el-icon> 运行
+                      </el-button>
+                    </span>
+                  </el-tooltip>
                   <el-button size="small" @click="viewSpider(spider)">
                     <el-icon><Document /></el-icon> 代码
                   </el-button>
@@ -149,9 +155,11 @@
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="100">
+          <el-table-column label="状态" width="130">
             <template #default="{ row }">
-              <el-tag :type="getStatusType(row.status)" size="small">
+              <el-tag v-if="row.missing" type="danger" size="small">版本中已不存在</el-tag>
+              <el-tag v-else-if="row.enabled === false || row.status === 'disabled'" type="warning" size="small">已禁用</el-tag>
+              <el-tag v-else :type="getStatusType(row.status)" size="small">
                 {{ getStatusText(row.status) }}
               </el-tag>
             </template>
@@ -186,7 +194,11 @@
           <el-table-column label="操作" width="350" fixed="right">
             <template #default="{ row }">
               <el-button size="small" type="primary" @click="viewSpider(row)">详情</el-button>
-              <el-button v-can="{ perm: 'task:run', team: row.team_id }" size="small" type="success" @click="handleRun(row)" :disabled="row.status === 'disabled'">运行</el-button>
+              <el-tooltip :disabled="spiderRunnable(row)" :content="row.missing ? '爬虫在当前版本中已不存在，请先发现 / 发布包含它的版本' : '爬虫已禁用，请先启用'">
+                <span>
+                  <el-button v-can="{ perm: 'task:run', team: row.team_id }" size="small" type="success" @click="handleRun(row)" :disabled="!spiderRunnable(row)">运行</el-button>
+                </span>
+              </el-tooltip>
               <el-button v-can="{ perm: 'spider:write', team: row.team_id }" size="small" @click="showEditDialog(row)">编辑</el-button>
               <el-button v-can="{ perm: 'spider:delete', team: row.team_id }" size="small" type="danger" @click="handleDelete(row)">删除</el-button>
             </template>
@@ -391,7 +403,13 @@ const viewSpider = (row) => {
   router.push(`/spiders/${row.id}`)
 }
 
+const spiderRunnable = (row) => !row.missing && row.enabled !== false && row.status !== 'disabled'
+
 const handleRun = (row) => {
+  if (!spiderRunnable(row)) {
+    ElMessage.warning(row.missing ? '爬虫在当前版本中已不存在，请先发现 / 发布包含它的版本' : '爬虫已禁用，请先启用')
+    return
+  }
   runningSpider.value = row
   runDialogVisible.value = true
 }

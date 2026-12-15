@@ -30,9 +30,11 @@ export function useMyGitCredential() {
       const res = await saveMyGitCredentials({
         auth_type: form.auth_type,
         username: form.username?.trim() || null,
-        password: form.password?.trim() || null,
-        ssh_key: form.ssh_key?.trim() || null,
-        default_branch: form.default_branch?.trim() || null
+        password: form.password || null,
+        ssh_key: form.ssh_key || null,
+        passphrase: form.passphrase || null,
+        default_branch: form.default_branch?.trim() || null,
+        host: form.host?.trim() || null
       })
       myCred.value = res
       ElMessage.success('个人 Git 凭据已保存')

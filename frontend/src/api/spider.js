@@ -1,7 +1,9 @@
 import request from './request'
 
 /**
- * 爬虫管理 API
+ * 爬虫管理 API（V3 P3：代码源在项目上，爬虫由版本静态发现；手工只需登记 name）
+ * 代码文件只读浏览已迁移到项目版本接口（api/revision.js）；
+ * 原在线编辑 / 文件写操作 / Git 写操作接口后端已下线，不再提供。
  */
 
 // 获取爬虫列表
@@ -14,14 +16,14 @@ export function getSpider(spiderId) {
   return request.get(`/spiders/${spiderId}`)
 }
 
-// 创建爬虫
+// 手工登记爬虫（name / project_id / description / 默认参数）
 export function createSpider(data) {
   return request.post('/spiders', data)
 }
 
-// 更新爬虫
+// 更新爬虫设置（默认参数 / timeout_seconds / enabled / max_concurrent 等）
 export function updateSpider(spiderId, data) {
-  return request.put(`/spiders/${spiderId}`, data)
+  return request.patch(`/spiders/${spiderId}`, data)
 }
 
 // 删除爬虫
@@ -29,7 +31,7 @@ export function deleteSpider(spiderId) {
   return request.delete(`/spiders/${spiderId}`)
 }
 
-// 运行爬虫
+// 运行爬虫（统一转调 /runs 的兼容入口）
 export function runSpider(spiderId, data = {}) {
   return request.post(`/spiders/${spiderId}/run`, data)
 }
@@ -39,82 +41,28 @@ export function stopSpider(spiderId) {
   return request.post(`/spiders/${spiderId}/stop`)
 }
 
-// 从 Git 仓库克隆代码
-export function cloneSpiderGit(spiderId) {
-  return request.post(`/spiders/${spiderId}/git/clone`)
-}
-
-// 上传爬虫代码包（ZIP/TAR）
-export function uploadSpiderCode(spiderId, file) {
-  const formData = new FormData()
-  formData.append('file', file)
-  return request.post(`/spiders/${spiderId}/upload`, formData)
-}
-
-// 获取爬虫文件树
+// 获取爬虫文件树（只读；后端返回项目当前版本代码包）
 export function getSpiderFileTree(spiderId, path = '') {
   return request.get(`/spiders/${spiderId}/files/tree`, {
     params: { path }
   })
 }
 
-// 获取爬虫文件内容
+// 获取爬虫文件内容（只读；后端返回项目当前版本代码包）
 export function getSpiderFileContent(spiderId, path) {
   return request.get(`/spiders/${spiderId}/files/content`, {
     params: { path }
   })
 }
 
-// 保存爬虫文件内容
-export function saveSpiderFileContent(spiderId, path, content) {
-  return request.post(`/spiders/${spiderId}/files/content`, {
-    path,
-    content
-  })
-}
+// ==================== Git 只读信息 ====================
 
-// 创建爬虫文件或目录
-export function createSpiderFileOrDir(spiderId, path, isDirectory = false) {
-  return request.post(`/spiders/${spiderId}/files/create`, null, {
-    params: { path, is_directory: isDirectory }
-  })
-}
-
-// 删除爬虫文件或目录
-export function deleteSpiderFileOrDir(spiderId, path) {
-  return request.delete(`/spiders/${spiderId}/files`, {
-    params: { path }
-  })
-}
-
-// ==================== Git 工作流 ====================
-
-// 获取仓库状态（分支/改动/领先落后）
+// 获取仓库状态（只读；镜像同步项目返回 mirror_sync）
 export function getGitStatus(spiderId) {
   return request.get(`/spiders/${spiderId}/git/status`)
 }
 
-// 获取分支列表
+// 获取分支列表（只读）
 export function getGitBranches(spiderId) {
   return request.get(`/spiders/${spiderId}/git/branches`)
-}
-
-// 提交全部改动
-export function gitCommit(spiderId, message) {
-  return request.post(`/spiders/${spiderId}/git/commit`, { message })
-}
-
-// 推送当前分支
-export function gitPush(spiderId) {
-  return request.post(`/spiders/${spiderId}/git/push`)
-}
-
-// 拉取当前分支
-export function gitPull(spiderId) {
-  return request.post(`/spiders/${spiderId}/git/pull`)
-}
-
-// 切换/新建分支
-export function gitCheckout(spiderId, branch, create = false) {
-  return request.post(`/spiders/${spiderId}/git/checkout`, { branch, create })
 }

@@ -14,6 +14,27 @@
       <el-table-column label="团队" width="140">
         <template #default="{ row }">{{ teamName(row.team_id) }}</template>
       </el-table-column>
+      <el-table-column label="代码源" width="90">
+        <template #default="{ row }">
+          <el-tag size="small" :type="row.source_type === 'git' ? 'primary' : 'info'" effect="plain">
+            {{ row.source_type === 'git' ? 'Git' : '上传' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="当前版本摘要" width="150">
+        <template #default="{ row }">
+          <span v-if="revisionInfo[row.id]" class="mono" :title="revisionInfo[row.id].digest_full">
+            #{{ revisionInfo[row.id].seq }} · {{ revisionInfo[row.id].digest_short }}
+          </span>
+          <span v-else class="muted">—</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="最近同步" width="170">
+        <template #default="{ row }">
+          <span v-if="row.last_synced_at">{{ formatDateTime(row.last_synced_at) }}</span>
+          <span v-else class="muted">—</span>
+        </template>
+      </el-table-column>
       <el-table-column prop="description" label="描述" />
       <el-table-column prop="status" label="状态" width="100">
         <template #default="{ row }">
@@ -61,6 +82,40 @@
           </el-select>
         </el-form-item>
 
+        <template v-if="!editingProject">
+          <el-form-item label="代码源">
+            <el-radio-group v-model="projectForm.source_mode">
+              <el-radio-button value="git">Git 仓库</el-radio-button>
+              <el-radio-button value="upload">上传代码包</el-radio-button>
+              <el-radio-button value="empty">先建空项目</el-radio-button>
+            </el-radio-group>
+          </el-form-item>
+
+          <template v-if="projectForm.source_mode === 'git'">
+            <el-form-item label="Git地址" prop="git_url">
+              <el-input v-model="projectForm.git_url" placeholder="https://github.com/user/repo.git 或 git@github.com:user/repo.git" />
+            </el-form-item>
+            <el-form-item label="分支 / Ref">
+              <el-input v-model="projectForm.git_ref" placeholder="默认 main（可填分支 / tag / commit）" />
+            </el-form-item>
+          </template>
+          <el-alert
+            v-if="projectForm.source_mode !== 'git'"
+            type="info"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 16px"
+          >
+            <template #title>
+              {{ projectForm.source_mode === 'upload' ? '创建后可在项目工作台「代码」页上传代码包' : '先建空项目，之后可在项目里上传代码包或配置 Git' }}
+            </template>
+            <div style="font-size: 12px; line-height: 1.7">
+              上传需为 .zip / .tar / .tar.gz / .tgz / .tar.bz2（≤ 100 MB，根目录必须包含 <code>crawlo.cfg</code>）；
+              配置 Git 后可在项目工作台点击「从 Git 同步」。
+            </div>
+          </el-alert>
+        </template>
+
         <el-form-item label="描述" prop="description">
           <el-input v-model="projectForm.description" type="textarea" :rows="3" />
         </el-form-item>
@@ -81,6 +136,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Plus } from '@element-plus/icons-vue'
 import { getProjects, createProject, updateProject, deleteProject } from '@/api/project'
+import { getRevision } from '@/api/revision'
 import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/common'
 import Pagination from '@/components/Pagination.vue'
@@ -88,6 +144,7 @@ import Pagination from '@/components/Pagination.vue'
 const router = useRouter()
 const userStore = useUserStore()
 const projects = ref([])
+const revisionInfo = ref({})
 // 新建项目的团队下拉：只列有 project:write 的团队
 const writableTeams = computed(() => userStore.teamsWith('project:write'))
 const teamName = (id) => userStore.teams.find(t => t.id === id)?.name || `#${id}`
@@ -102,12 +159,28 @@ const pageSize = ref(10)
 const projectForm = reactive({
   name: '',
   description: '',
-  team_id: null
+  team_id: null,
+  source_mode: 'git',
+  git_url: '',
+  git_ref: 'main'
 })
 
 const rules = {
   name: [{ required: true, message: '请输入项目名称', trigger: 'blur' }],
-  team_id: [{ required: true, message: '请选择团队', trigger: 'change' }]
+  team_id: [{ required: true, message: '请选择团队', trigger: 'change' }],
+  git_url: [{
+    trigger: 'blur',
+    validator: (rule, value, callback) => {
+      if (editingProject.value) return callback()
+      if (projectForm.source_mode !== 'git') return callback()
+      const v = (value || '').trim()
+      if (!v) return callback(new Error('请输入 Git 仓库地址'))
+      if (!/^(https?:\/\/|git@|ssh:\/\/)/i.test(v)) {
+        return callback(new Error('请输入 HTTP(S) 或 SSH（git@host:path）格式的 Git 地址'))
+      }
+      callback()
+    }
+  }]
 }
 
 onMounted(() => {
@@ -138,6 +211,7 @@ const loadProjects = async ({ page, size } = {}) => {
     const response = await getProjects(params)
     projects.value = response.items || []
     total.value = response.total || 0
+    loadRevisionInfo(projects.value)
     
     // 更新当前页码和每页数量
     currentPage.value = currentPageNum
@@ -149,16 +223,49 @@ const loadProjects = async ({ page, size } = {}) => {
   }
 }
 
+const loadRevisionInfo = async (rows) => {
+  const next = {}
+  const tasks = (rows || [])
+    .filter((p) => p.current_revision_id)
+    .map(async (p) => {
+      try {
+        const rev = await getRevision(p.id, p.current_revision_id, { silent: true })
+        next[p.id] = {
+          seq: rev.seq,
+          digest_short: rev.digest_short || (rev.digest || '').slice(0, 12),
+          digest_full: rev.digest_full || rev.digest || ''
+        }
+      } catch (e) {
+        // 获取当前版本摘要失败不影响列表展示
+      }
+    })
+  await Promise.all(tasks)
+  revisionInfo.value = next
+}
+
 const handleSubmit = async () => {
   try {
     await formRef.value.validate()
     
     if (editingProject.value) {
       const { name, description } = projectForm
-      await updateProject(editingProject.value.id, { name, description })
+      await updateProject(editingProject.value.id, { name, description: description || null })
       ElMessage.success('更新成功')
     } else {
-      await createProject(projectForm)
+      const payload = {
+        name: projectForm.name,
+        description: projectForm.description || null,
+        team_id: projectForm.team_id
+      }
+      if (projectForm.source_mode === 'git') {
+        payload.source_type = 'git'
+        payload.git_url = projectForm.git_url.trim()
+        payload.git_ref = projectForm.git_ref.trim() || 'main'
+      } else {
+        // 上传 / 先建空项目：代码源记为 upload，之后在项目工作台上传或改为 Git
+        payload.source_type = 'upload'
+      }
+      await createProject(payload)
       ElMessage.success('创建成功')
     }
     
@@ -172,7 +279,14 @@ const handleSubmit = async () => {
 
 const handleEdit = (row) => {
   editingProject.value = row
-  Object.assign(projectForm, row)
+  Object.assign(projectForm, {
+    name: row.name || '',
+    description: row.description || '',
+    team_id: row.team_id,
+    source_mode: row.source_type === 'git' ? 'git' : 'upload',
+    git_url: row.git_url || '',
+    git_ref: row.git_ref || 'main'
+  })
   showCreateDialog.value = true
 }
 
@@ -199,10 +313,26 @@ const resetProjectForm = () => {
   Object.assign(projectForm, {
     name: '',
     description: '',
-    team_id: defaultTeamId()
+    team_id: defaultTeamId(),
+    source_mode: 'git',
+    git_url: '',
+    git_ref: 'main'
   })
 }
 </script>
 
 <style scoped>
+.mono {
+  font-family: 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.muted {
+  color: var(--cp-text-secondary, #909399);
+}
+code {
+  background: var(--cp-page-bg, #f5f7fa);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+}
 </style>

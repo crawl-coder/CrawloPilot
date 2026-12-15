@@ -14,13 +14,17 @@
     </template>
 
     <div class="card-tip">
-      配置后，创建爬虫时可一键使用本人的 Git 凭据，无需重复填写。凭据加密存储，仅本人可用。
+      个人 Git 凭据（personal 作用域）绑定主机后可用于该主机的仓库；在项目设置 → 代码源中选择可用凭据。
+      凭据加密存储，仅本人可用，密文不回显。
     </div>
 
     <div v-if="myCred.configured" class="cred-summary">
       <el-tag :type="myCred.auth_type === 'ssh' ? 'warning' : 'primary'" effect="plain" size="small">
         {{ myCred.auth_type === 'ssh' ? 'SSH密钥' : '密码/Token' }}
       </el-tag>
+      <span v-if="myCred.host" class="summary-item">
+        <el-icon><Link /></el-icon>{{ myCred.host }}
+      </span>
       <span v-if="myCred.username" class="summary-item">
         <el-icon><User /></el-icon>{{ myCred.username }}
       </span>
@@ -40,6 +44,13 @@
         </el-radio-group>
       </el-form-item>
 
+      <el-form-item label="Host">
+        <el-input v-model="form.host" placeholder="如 github.com / git.example.com（只填主机名）" />
+        <div class="form-tip">
+          凭据只能用于该主机的仓库（必须与仓库主机一致）；留空则仅管理员可用。
+        </div>
+      </el-form-item>
+
       <template v-if="form.auth_type === 'password'">
         <el-form-item label="用户名">
           <el-input v-model="form.username" placeholder="Git 用户名" />
@@ -50,6 +61,7 @@
               v-model="form.password"
               type="password"
               show-password
+              autocomplete="new-password"
               :placeholder="myCred.has_password ? '已配置，留空保持不变' : '请输入密码或访问令牌'"
             />
             <el-tooltip placement="top" content="GitHub：Settings → Developer settings → Personal access tokens（Tokens (classic) 勾选 repo）">
@@ -72,6 +84,15 @@
               <code>ssh-keygen -t ed25519</code> 生成后粘贴私钥内容；公钥添加到 Git 平台
             </span>
           </div>
+        </el-form-item>
+        <el-form-item label="私钥口令">
+          <el-input
+            v-model="form.passphrase"
+            type="password"
+            show-password
+            autocomplete="new-password"
+            :placeholder="myCred.has_passphrase ? '已配置，留空保持不变' : '可选'"
+          />
         </el-form-item>
       </template>
 
@@ -97,7 +118,7 @@
 
 <script setup>
 import { ref, reactive, watch, onMounted } from 'vue'
-import { Key, User, Share, Lock, QuestionFilled } from '@element-plus/icons-vue'
+import { Key, User, Share, Lock, QuestionFilled, Link } from '@element-plus/icons-vue'
 import { useMyGitCredential } from '@/composables/useMyGitCredential'
 import SecureTextarea from './SecureTextarea.vue'
 
@@ -106,9 +127,11 @@ const { myCred, loading, saving, load, save, clear } = useMyGitCredential()
 const formRef = ref(null)
 const form = reactive({
   auth_type: 'password',
+  host: '',
   username: '',
   password: '',
   ssh_key: '',
+  passphrase: '',
   default_branch: ''
 })
 
@@ -139,10 +162,12 @@ const rules = {
 watch(() => myCred.value, (val) => {
   if (val?.configured) {
     form.auth_type = val.auth_type || 'password'
+    form.host = val.host || ''
     form.username = val.username || ''
     form.default_branch = val.default_branch || ''
     form.password = ''
     form.ssh_key = ''
+    form.passphrase = ''
   }
 }, { immediate: true })
 
@@ -157,6 +182,7 @@ const handleSave = async () => {
   if (ok) {
     form.password = ''
     form.ssh_key = ''
+    form.passphrase = ''
   }
 }
 
@@ -164,10 +190,18 @@ const handleClear = async () => {
   const ok = await clear()
   if (ok) {
     formRef.value.resetFields()
+    form.host = ''
   }
 }
 </script>
 
 <style scoped>
 @import './profile-shared.css';
+
+.form-tip {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--cp-text-secondary);
+  line-height: 1.5;
+}
 </style>

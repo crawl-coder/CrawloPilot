@@ -1,6 +1,16 @@
 <template>
-  <el-dialog v-model="visible" :title="`运行爬虫${spider ? ' - ' + spider.name : ''}`" width="640px"
+  <el-dialog v-model="visible" :title="`运行爬虫${spider ? ' - ' + spider.name : ''}`" width="680px"
              :close-on-click-modal="false" @open="onOpen">
+    <el-alert
+      v-if="spider && (spider.missing || spider.enabled === false)"
+      type="warning"
+      :closable="false"
+      show-icon
+      style="margin-bottom: 12px"
+      :title="spider.missing
+        ? '该爬虫在当前版本中已不存在（missing），无法运行：请先在项目中重新发现并发布包含该爬虫的版本。'
+        : '该爬虫已禁用，无法运行：请先在爬虫设置中启用。'"
+    />
     <el-form label-width="96px" class="run-form">
       <el-form-item label="运行目标">
         <el-radio-group v-model="form.kind">
@@ -50,18 +60,30 @@
       </el-form-item>
 
       <el-form-item label="Crawlo 设置">
-        <KeyValueTable v-model="form.settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG" add-label="设置（-s）" />
+        <KeyValueTable v-model="form.settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG（留空用默认）" add-label="设置（-s）" />
+        <div class="hint">留空则用项目 / 爬虫 / 调度默认值；本次填写的键覆盖默认值（-s KEY=VALUE）。</div>
       </el-form-item>
       <el-form-item label="爬虫参数">
-        <KeyValueTable v-model="form.spiderArgs" key-placeholder="如 start_date" value-placeholder="如 2026-12-01" add-label="参数（-a）" />
+        <KeyValueTable v-model="form.spiderArgs" key-placeholder="如 start_date" value-placeholder="如 2026-12-01（留空用默认）" add-label="参数（-a）" />
+        <div class="hint">留空则用项目 / 爬虫 / 调度默认值；本次填写的键覆盖默认值（-a key=value）。</div>
       </el-form-item>
       <el-form-item label="环境变量">
-        <KeyValueTable v-model="form.env" key-placeholder="如 API_REGION" add-label="环境变量" />
+        <KeyValueTable v-model="form.env" key-placeholder="如 API_REGION" value-placeholder="值，或 secret:<名称>（留空用默认）" add-label="环境变量" />
+        <div class="hint">留空则用项目 / 爬虫 / 调度默认值；env 值可写 <code>secret:&lt;名称&gt;</code> 引用密钥，解析结果在运行详情中显示为 <code>******</code>。</div>
       </el-form-item>
       <el-form-item label="超时（秒）">
-        <el-input-number v-model="form.timeout" :min="0" :step="600" placeholder="默认" controls-position="right" />
-        <span class="hint inline">留空 = 爬虫配置或全局默认；0 = 不限</span>
+        <el-input-number v-model="form.timeout" :min="0" :step="600" controls-position="right"
+                         :placeholder="timeoutPlaceholder" />
+        <span class="hint inline">留空 = 爬虫默认值{{ spider?.timeout_seconds != null ? `（${spider.timeout_seconds}s）` : '' }}或全局默认；0 = 不限</span>
       </el-form-item>
+
+      <el-alert type="info" :closable="false" class="effective-tip">
+        <template #title>最终生效参数</template>
+        <div class="effective-body">
+          四层合并：项目默认 → 爬虫默认 → 调度 → 本次运行（同键后者覆盖，值为 <code>null</code> 表示删除该键）；本次留空不会覆盖项目 / 爬虫 / 调度默认值。
+          调度运行时会自动叠加该调度的 spider_args / settings / env；env 中的 <code>secret:&lt;名称&gt;</code> 在任务领取时解析注入。
+        </div>
+      </el-alert>
 
       <el-collapse class="adv">
         <el-collapse-item title="高级" name="adv">
@@ -81,7 +103,7 @@
     </el-form>
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
-      <el-button type="primary" :loading="submitting" @click="submit">确认运行</el-button>
+      <el-button type="primary" :loading="submitting" :disabled="cannotRun" @click="submit">确认运行</el-button>
     </template>
   </el-dialog>
 </template>
@@ -111,6 +133,11 @@ const blank = () => ({
 })
 const form = reactive(blank())
 const selectedServer = computed(() => servers.value.find((s) => s.id === form.serverId) || null)
+const cannotRun = computed(() => !!props.spider && (!!props.spider.missing || props.spider.enabled === false || props.spider.status === 'disabled'))
+const timeoutPlaceholder = computed(() => {
+  const t = props.spider?.timeout_seconds
+  return t != null ? `爬虫默认值（${t}s）` : '爬虫默认值'
+})
 
 const onOpen = async () => {
   Object.assign(form, blank())
@@ -147,6 +174,10 @@ const buildTarget = () => {
 const submit = async () => {
   const spider = props.spider
   if (!spider) return
+  if (cannotRun.value) {
+    ElMessage.warning(spider.missing ? '爬虫在当前版本中已不存在，请先发现 / 发布包含它的版本' : '爬虫已禁用，请先启用')
+    return
+  }
   const target = buildTarget()
   if (target === null) {
     ElMessage.warning(form.kind === 'server' ? '请选择服务器' : '请至少填写一个标签')
@@ -214,8 +245,24 @@ const submit = async () => {
 .hint.warn {
   color: var(--el-color-warning);
 }
+.hint code,
+.effective-body code {
+  background: var(--cp-page-bg, #f5f7fa);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.effective-tip {
+  margin-bottom: 8px;
+}
+.effective-body {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--el-text-color-regular);
+  margin-top: 4px;
+}
 .adv {
   border: none;
-  margin-left: 20px;
+  margin-left: 0;
 }
 </style>

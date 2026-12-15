@@ -7,29 +7,61 @@ import {
   updateGitCredential,
   deleteGitCredential
 } from '@/api/git-credential'
+import { getTeams } from '@/api/team'
 
 const emptyForm = () => ({
   name: '',
   description: '',
+  scope: 'platform',
+  team_id: null,
+  host: '',
   auth_type: 'password',
   username: '',
   password: '',
   ssh_key: '',
-  default_branch: ''
+  passphrase: '',
+  default_branch: '',
+  is_active: true
 })
 
-export function useSharedGitCredential() {
+/**
+ * 共享 Git 凭据（platform / team 作用域）管理
+ * @param {{ scopedTeamId?: import('vue').Ref<number|string|null> }} options
+ *        scopedTeamId 传入时固定管理该团队的 team 作用域凭据；不传为管理员模式（platform / team）。
+ */
+export function useSharedGitCredential(options = {}) {
+  const scopedTeamId = options.scopedTeamId || ref(null)
   const list = ref([])
+  const teams = ref([])
   const loading = ref(false)
   const dialogVisible = ref(false)
   const saving = ref(false)
   const editing = ref(null)
   const form = reactive(emptyForm())
 
+  const allTeams = () => {
+    // 合并 /teams 与当前用户 teams，用于显示团队名与下拉
+    const map = new Map()
+    for (const t of teams.value || []) map.set(t.id, t)
+    for (const t of options.allTeams?.() || []) if (!map.has(t.id)) map.set(t.id, t)
+    return [...map.values()]
+  }
+
   const load = async () => {
     loading.value = true
     try {
-      list.value = await getGitCredentials({ include_inactive: true })
+      const params = { include_inactive: true }
+      if (scopedTeamId.value) {
+        params.scope = 'team'
+        params.team_id = Number(scopedTeamId.value)
+      }
+      const res = await getGitCredentials(params)
+      const items = Array.isArray(res) ? res : []
+      list.value = items.filter((r) => {
+        const scope = r.scope || 'platform'
+        if (scopedTeamId.value) return scope === 'team'
+        return scope === 'platform' || scope === 'team'
+      })
     } catch (error) {
       notifyError(error, '加载共享凭据失败')
       list.value = []
@@ -38,13 +70,26 @@ export function useSharedGitCredential() {
     }
   }
 
+  const loadTeams = async () => {
+    if (scopedTeamId.value) return
+    try {
+      const res = await getTeams()
+      teams.value = Array.isArray(res) ? res : (res?.items || [])
+    } catch (error) {
+      teams.value = []
+    }
+  }
+
   const resetForm = (values = emptyForm()) => {
-    Object.assign(form, values)
+    Object.assign(form, emptyForm(), values)
   }
 
   const openCreate = () => {
     editing.value = null
-    resetForm()
+    resetForm({
+      scope: scopedTeamId.value ? 'team' : 'platform',
+      team_id: scopedTeamId.value ? Number(scopedTeamId.value) : null
+    })
     dialogVisible.value = true
   }
 
@@ -53,11 +98,16 @@ export function useSharedGitCredential() {
     resetForm({
       name: row.name,
       description: row.description || '',
+      scope: row.scope || 'platform',
+      team_id: row.team_id ?? null,
+      host: row.host || '',
       auth_type: row.auth_type || 'password',
       username: row.username || '',
       password: '',
       ssh_key: '',
-      default_branch: row.default_branch || ''
+      passphrase: '',
+      default_branch: row.default_branch || '',
+      is_active: row.is_active !== false
     })
     dialogVisible.value = true
   }
@@ -65,15 +115,23 @@ export function useSharedGitCredential() {
   const save = async () => {
     saving.value = true
     try {
+      const scope = scopedTeamId.value ? 'team' : (form.scope || 'platform')
       const payload = {
         name: form.name.trim(),
         description: form.description?.trim() || null,
+        scope,
+        host: form.host?.trim() || null,
         auth_type: form.auth_type,
         username: form.username?.trim() || null,
-        password: form.password?.trim() || null,
-        ssh_key: form.ssh_key?.trim() || null,
-        default_branch: form.default_branch?.trim() || null
+        default_branch: form.default_branch?.trim() || null,
+        is_active: !!form.is_active
       }
+      if (scope === 'team') {
+        payload.team_id = scopedTeamId.value ? Number(scopedTeamId.value) : Number(form.team_id)
+      }
+      if (form.password) payload.password = form.password
+      if (form.ssh_key) payload.ssh_key = form.ssh_key
+      if (form.passphrase) payload.passphrase = form.passphrase
       if (editing.value) {
         await updateGitCredential(editing.value.id, payload)
         ElMessage.success('凭据已更新')
@@ -133,12 +191,15 @@ export function useSharedGitCredential() {
 
   return {
     list,
+    teams,
     loading,
     dialogVisible,
     saving,
     editing,
     form,
+    allTeams,
     load,
+    loadTeams,
     openCreate,
     openEdit,
     save,

@@ -46,6 +46,10 @@
           </template>
         </el-table-column>
 
+        <el-table-column label="目标" min-width="140" show-overflow-tooltip>
+          <template #default="{ row }">{{ formatTarget(row) }}</template>
+        </el-table-column>
+
         <el-table-column label="触发配置" min-width="160">
           <template #default="{ row }">
             <span v-if="row.schedule_type === 'cron'" class="mono">{{ row.cron_expr }}</span>
@@ -175,22 +179,59 @@
           />
         </el-form-item>
 
-        <el-form-item label="节点">
+        <el-form-item label="运行目标">
+          <el-radio-group v-model="createForm.target_kind">
+            <el-radio-button value="server">指定服务器</el-radio-button>
+            <el-radio-button value="labels">按标签</el-radio-button>
+            <el-radio-button value="any">任意服务器</el-radio-button>
+            <el-radio-button value="legacy">旧节点（弃用）</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+
+        <el-form-item v-if="createForm.target_kind === 'server'" label="服务器" required>
+          <el-select v-model="createForm.server_id" filterable placeholder="选择服务器" style="width: 100%">
+            <el-option
+              v-for="s in serverOptions"
+              :key="s.id"
+              :value="s.id"
+              :label="s.name"
+              :disabled="s.admin_state !== 'active'"
+            >
+              <div class="opt-row">
+                <span>{{ s.name }} <span class="muted">{{ s.host }}</span></span>
+                <el-tag size="small" :type="agentStateMeta(s.agent_state).type">{{ agentStateMeta(s.agent_state).label }}</el-tag>
+              </div>
+            </el-option>
+          </el-select>
+        </el-form-item>
+
+        <el-form-item v-if="createForm.target_kind === 'labels'" label="服务器标签" required>
+          <KeyValueTable v-model="createForm.labels" key-placeholder="标签名，如 region" value-placeholder="值，如 sh" add-label="标签" />
+        </el-form-item>
+
+        <el-form-item v-if="createForm.target_kind === 'any'" label="说明">
+          <span class="hint">由任意团队可见、在线、有空槽的服务器领取。</span>
+        </el-form-item>
+
+        <el-form-item v-if="createForm.target_kind === 'legacy'" label="旧节点">
           <el-select v-model="createForm.node_id" placeholder="默认(本地)" clearable style="width: 100%">
             <el-option v-for="n in nodeOptions" :key="n.id" :label="n.name" :value="n.id" />
           </el-select>
         </el-form-item>
 
-        <el-form-item label="命令行参数">
-          <el-input v-model="createForm.args" placeholder='如 -a start_date=2026-08-01（触发时追加到启动命令末尾）' />
+        <el-form-item label="Crawlo 设置">
+          <KeyValueTable v-model="createForm.settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG（留空用默认）" add-label="设置（-s）" />
+        </el-form-item>
+        <el-form-item label="爬虫参数">
+          <KeyValueTable v-model="createForm.spider_args" key-placeholder="如 start_date" value-placeholder="如 2026-12-01（留空用默认）" add-label="参数（-a）" />
         </el-form-item>
         <el-form-item label="环境变量">
-          <el-input
-            v-model="createForm.envText"
-            type="textarea"
-            :rows="2"
-            placeholder="每行一个 KEY=VALUE"
-          />
+          <KeyValueTable v-model="createForm.env" key-placeholder="如 API_REGION" value-placeholder="值，或 secret:<名称>" add-label="环境变量" />
+          <div class="hint">留空则用项目 / 爬虫默认值；env 值可写 <code>secret:&lt;名称&gt;</code> 引用密钥。</div>
+        </el-form-item>
+
+        <el-form-item label="命令行参数">
+          <el-input v-model="createForm.args" placeholder='兼容旧用法：如 -a start_date=2026-08-01（追加到启动命令末尾）' />
         </el-form-item>
 
         <el-form-item label="立即启用">
@@ -252,7 +293,10 @@ const canWrite = (row) => userStore.can('schedule:write', row?.team_id ?? undefi
 const canWriteAny = computed(() => userStore.can('schedule:write'))
 import { getSpiders } from '@/api/spider'
 import { getNodes } from '@/api/node'
+import { getServers } from '@/api/server'
 import { getProjects } from '@/api/project'
+import KeyValueTable from '@/components/KeyValueTable.vue'
+import { agentStateMeta, toRows, toObject } from '@/utils/serverState'
 
 const router = useRouter()
 const loading = ref(false)
@@ -268,6 +312,7 @@ const historySchedule = ref(null)
 const spiderOptions = ref([])
 const projectOptions = ref([])
 const nodeOptions = ref([])
+const serverOptions = ref([])
 const createVisible = ref(false)
 const creating = ref(false)
 const editingId = ref(null)
@@ -278,10 +323,15 @@ const createForm = reactive({
   cron_expr: '',
   interval_minutes: 60,
   run_at: null,
+  target_kind: 'any',
+  server_id: null,
+  labels: [{ key: '', value: '' }],
   node_id: null,
   enabled: true,
   args: '',
-  envText: ''
+  spider_args: [],
+  settings: [],
+  env: []
 })
 
 const filteredSpiderOptions = computed(() => {
@@ -291,19 +341,26 @@ const filteredSpiderOptions = computed(() => {
 
 const loadOptions = async () => {
   try {
-    const [spiders, nodes, projects] = await Promise.all([
+    const [spiders, nodes, projects, servers] = await Promise.all([
       getSpiders({ limit: 1000 }),
       getNodes(),
-      getProjects({ limit: 1000 })
+      getProjects({ limit: 1000 }),
+      getServers({ limit: 200 })
     ])
     const items = spiders?.items ?? spiders ?? []
     spiderOptions.value = Array.isArray(items) ? items : []
     nodeOptions.value = Array.isArray(nodes) ? nodes.filter(n => n.status === 'online') : []
     const projItems = projects?.items ?? projects ?? []
     projectOptions.value = Array.isArray(projItems) ? projItems : []
+    serverOptions.value = Array.isArray(servers?.items) ? servers.items : []
   } catch (error) {
-    ElMessage.warning('加载爬虫/节点列表失败：' + (error.response?.data?.detail || error.message))
+    ElMessage.warning('加载爬虫/节点/服务器列表失败：' + (error.response?.data?.detail || error.message))
   }
+}
+
+const resetRows = (obj) => {
+  const rows = toRows(obj)
+  return rows.length ? rows : [{ key: '', value: '' }]
 }
 
 const openCreate = () => {
@@ -314,10 +371,15 @@ const openCreate = () => {
   createForm.cron_expr = ''
   createForm.interval_minutes = 60
   createForm.run_at = null
+  createForm.target_kind = 'any'
+  createForm.server_id = null
+  createForm.labels = [{ key: '', value: '' }]
   createForm.node_id = null
   createForm.enabled = true
   createForm.args = ''
-  createForm.envText = ''
+  createForm.spider_args = [{ key: '', value: '' }]
+  createForm.settings = [{ key: '', value: '' }]
+  createForm.env = [{ key: '', value: '' }]
   createVisible.value = true
 }
 
@@ -331,12 +393,31 @@ const openEdit = (row) => {
     ? Math.max(1, Math.round(row.interval_seconds / 60))
     : 60
   createForm.run_at = row.run_at ? row.run_at.slice(0, 19) : null
+  const target = row.target || null
+  if (target?.server_id != null) {
+    createForm.target_kind = 'server'
+    createForm.server_id = target.server_id
+  } else if (target?.labels && Object.keys(target.labels).length) {
+    createForm.target_kind = 'labels'
+    createForm.server_id = null
+  } else if (target?.any) {
+    createForm.target_kind = 'any'
+    createForm.server_id = null
+  } else if (row.node_id != null) {
+    createForm.target_kind = 'legacy'
+    createForm.server_id = null
+  } else {
+    // 旧本地调度（target 与 node_id 均为空）保持本地执行语义
+    createForm.target_kind = 'legacy'
+    createForm.server_id = null
+  }
+  createForm.labels = resetRows(target?.labels || {})
   createForm.node_id = row.node_id ?? null
   createForm.enabled = !!row.enabled
   createForm.args = row.args || ''
-  createForm.envText = row.env
-    ? Object.entries(row.env).map(([k, v]) => `${k}=${v}`).join('\n')
-    : ''
+  createForm.spider_args = resetRows(row.spider_args)
+  createForm.settings = resetRows(row.settings)
+  createForm.env = resetRows(row.env)
   createVisible.value = true
 }
 
@@ -351,24 +432,42 @@ const submitCreate = async () => {
   }
   const payload = {
     schedule_type: createForm.schedule_type,
-    node_id: createForm.node_id || undefined,
     timezone: 'Asia/Shanghai',
     enabled: createForm.enabled
   }
   if (!editingId.value) {
     payload.spider_id = createForm.spider_id
   }
-  const env = {}
-  createForm.envText.split('\n').forEach((line) => {
-    const idx = line.indexOf('=')
-    if (idx > 0) {
-      const k = line.slice(0, idx).trim()
-      const v = line.slice(idx + 1).trim()
-      if (k) env[k] = v
+  // 运行目标：target 优先（服务器 / 标签 / 任意），旧节点走 node_id
+  if (createForm.target_kind === 'server') {
+    if (!createForm.server_id) {
+      ElMessage.warning('请选择服务器')
+      return
     }
-  })
+    payload.target = { server_id: createForm.server_id }
+  } else if (createForm.target_kind === 'labels') {
+    const labels = toObject(createForm.labels)
+    if (!Object.keys(labels).length) {
+      ElMessage.warning('请至少填写一个标签')
+      return
+    }
+    payload.target = { labels }
+  } else if (createForm.target_kind === 'any') {
+    payload.target = { any: true }
+  } else {
+    payload.target = null
+    payload.node_id = createForm.node_id || null
+  }
   if (createForm.args.trim()) payload.args = createForm.args.trim()
-  if (Object.keys(env).length > 0) payload.env = env
+  const spiderArgs = toObject(createForm.spider_args)
+  const settings = toObject(createForm.settings)
+  const env = toObject(createForm.env)
+  if (Object.keys(spiderArgs).length) payload.spider_args = spiderArgs
+  else if (editingId.value) payload.spider_args = null
+  if (Object.keys(settings).length) payload.settings = settings
+  else if (editingId.value) payload.settings = null
+  if (Object.keys(env).length) payload.env = env
+  else if (editingId.value) payload.env = null
   if (createForm.schedule_type === 'cron') {
     if (!createForm.cron_expr?.trim()) {
       ElMessage.warning('请填写 Cron 表达式')
@@ -500,6 +599,23 @@ const formatInterval = (seconds) => {
   return `${seconds} 秒`
 }
 
+const formatTarget = (row) => {
+  const target = row.target
+  if (target?.server_id != null) {
+    const s = serverOptions.value.find((x) => x.id === target.server_id)
+    return s ? `服务器：${s.name}` : `服务器 #${target.server_id}`
+  }
+  if (target?.labels && Object.keys(target.labels).length) {
+    return '标签：' + Object.entries(target.labels).map(([k, v]) => `${k}=${v}`).join(', ')
+  }
+  if (target?.any) return '任意服务器'
+  if (row.node_id != null) {
+    const n = nodeOptions.value.find((x) => x.id === row.node_id)
+    return n ? `旧节点：${n.name}` : `旧节点 #${row.node_id}`
+  }
+  return '本地'
+}
+
 onMounted(() => {
   loadSchedules()
   loadOptions()
@@ -538,6 +654,29 @@ onMounted(() => {
 }
 .mono {
   font-family: var(--cp-mono-font, 'SF Mono', Menlo, Consolas, monospace);
+  font-size: 12px;
+}
+.opt-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}
+.muted {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  margin-left: 4px;
+}
+.hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.6;
+  margin-top: 4px;
+}
+.hint code {
+  background: var(--cp-page-bg, #f5f7fa);
+  padding: 1px 5px;
+  border-radius: 4px;
   font-size: 12px;
 }
 </style>

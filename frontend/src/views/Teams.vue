@@ -81,7 +81,20 @@
             <div v-for="o in TEAM_ROLE_OPTIONS" :key="o.value"><b>{{ o.label }}</b>：{{ roleHelp[o.value] }}</div>
           </div>
         </el-card>
-        <el-empty v-else description="选择左侧的团队查看成员" />
+
+        <template v-if="current">
+          <el-card shadow="never" class="team-section-card" v-if="canTeam('credential:read') || userStore.isAdmin">
+            <SecretManager :team-id="current.id" />
+          </el-card>
+
+          <SharedGitCredentialCard
+            v-if="canTeam('credential:write') || userStore.isAdmin"
+            :key="`team-cred-${current.id}`"
+            :scoped-team-id="current.id"
+          />
+        </template>
+
+        <el-empty v-if="!current" description="选择左侧的团队查看成员" />
       </el-col>
     </el-row>
 
@@ -117,6 +130,8 @@ import {
 import { getUsers } from '@/api/user'
 import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/common'
+import SecretManager from '@/components/SecretManager.vue'
+import SharedGitCredentialCard from '@/components/profile/SharedGitCredentialCard.vue'
 
 const userStore = useUserStore()
 const teams = ref([])
@@ -323,5 +338,10 @@ onMounted(() => loadTeams())
   font-size: 12px;
   line-height: 1.8;
   color: var(--cp-text-secondary);
+}
+
+.team-section-card {
+  margin-top: 16px;
+  border-radius: var(--cp-radius-md);
 }
 </style>
