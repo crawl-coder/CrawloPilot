@@ -11,6 +11,16 @@
 | STOPPING | 进入 STOPPING 超过 RUN_STOP_GRACE_SECONDS | 停止请求之后还有心跳 → CANCELLED（执行器活着、已收到指令）；否则 → LOST（failure_class=stop_unconfirmed） |
 
 - 心跳来源：本地 / SSH / Docker 执行器的监控线程（RUN_HEARTBEAT_INTERVAL_SECONDS），Agent 的 /status 轮询与日志上报。
+- V3 P2：Agent 协议 v1 的运行（task_instance.server_id 非空）没有单任务心跳，随服务器心跳上报，按服务器判定
+  （app/services/agent_v1.reap_servers）：
+
+  | 对象 | 条件 | 结果 |
+  |---|---|---|
+  | server（agent_state=online） | last_heartbeat_at 早于 AGENT_OFFLINE_AFTER_SECONDS | agent_state=offline，写 event_outbox(server.offline) |
+  | 该服务器上的 RUNNING / PAUSED / STOPPING | 服务器不在线且心跳早于 AGENT_LOST_GRACE_SECONDS（默认 30 分钟） | LOST（failure_class=server_lost） |
+
+  上表第 1 行"单任务心跳超期 → LOST"不作用于 v1 运行；STOPPING 宽限期只作用于服务器在线的 v1 运行
+  （服务器离线时等失联宽限期）。reaper 只写 agent_state，不写 admin_state。
 - 启动宽限：控制面启动后的前 RUN_HEARTBEAT_TIMEOUT_SECONDS 秒不做心跳类判定（等 Agent 重新连上来上报），
   首轮只处理排队 / 准备超时。原 task_reconciler 的"启动时跑一次"并入这里（首轮）。
 - 多实例：MySQL 上每轮先 `GET_LOCK('crawlopilot_run_reaper', 0)`，拿不到就跳过本轮（单活）；
@@ -21,13 +31,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
-from sqlalchemy import and_, func, text
+from sqlalchemy import and_, func, or_, text
 
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.time_utils import cn_now
 from app.models import TaskInstance, TaskStatus
-from app.services import run_state
+from app.services import agent_v1, run_state
 
 logger = logging.getLogger(__name__)
 
@@ -71,15 +81,19 @@ def reap_once(db=None, now: Optional[datetime] = None, heartbeat_checks: bool = 
     db = db or SessionLocal()
     now = now or cn_now()
     out: Dict[str, List[int]] = {"lost": [], "queue_timeout": [], "prepare_timeout": [],
-                                 "stop_cancelled": [], "stop_lost": []}
+                                 "stop_cancelled": [], "stop_lost": [], "server_offline": [], "server_lost": []}
     try:
         hb_timeout = settings.RUN_HEARTBEAT_TIMEOUT_SECONDS
         last_seen = _last_seen()
 
-        # 1) 心跳超期 → LOST
+        # 0) Agent v1：服务器心跳超时 → offline；失联超过宽限期 → 其上运行 LOST
+        if heartbeat_checks:
+            out.update(agent_v1.reap_servers(db, now))
+
+        # 1) 心跳超期 → LOST（只针对旧执行面；v1 运行按服务器判定）
         if heartbeat_checks and hb_timeout > 0:
             cutoff = now - timedelta(seconds=hb_timeout)
-            stale_cond = last_seen < cutoff
+            stale_cond = and_(last_seen < cutoff, TaskInstance.server_id.is_(None))
             ids = [r for (r,) in db.query(TaskInstance.id)
                    .filter(TaskInstance.status.in_([S.RUNNING, S.PAUSED]), stale_cond).all()]
             for rid in ids:
@@ -122,7 +136,10 @@ def reap_once(db=None, now: Optional[datetime] = None, heartbeat_checks: bool = 
         grace = settings.RUN_STOP_GRACE_SECONDS
         if heartbeat_checks and grace is not None and grace >= 0:
             since = func.coalesce(TaskInstance.desired_state_at, TaskInstance.created_at)
-            expired = since < now - timedelta(seconds=grace)
+            # v1 运行：服务器离线时不在这里判，等失联宽限期（第 0 步）
+            expired = and_(since < now - timedelta(seconds=grace),
+                           or_(TaskInstance.server_id.is_(None),
+                               TaskInstance.server_id.in_(agent_v1.online_server_ids())))
             rows = db.query(TaskInstance.id, TaskInstance.last_heartbeat_at, TaskInstance.desired_state_at) \
                 .filter(TaskInstance.status == S.STOPPING, expired).all()
             for rid, beat, asked in rows:

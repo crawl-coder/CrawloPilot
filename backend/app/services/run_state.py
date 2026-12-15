@@ -148,7 +148,7 @@ def transition(db, run_id, from_set, to, *, commit: bool = True, event: Optional
 
     row = db.query(
         TaskInstance.started_at, TaskInstance.finished_at, TaskInstance.spider_id, TaskInstance.schedule_id,
-        TaskInstance.team_id, TaskInstance.project_id, TaskInstance.node_id,
+        TaskInstance.team_id, TaskInstance.project_id, TaskInstance.node_id, TaskInstance.server_id,
     ).filter(TaskInstance.id == rid).one()
     if to in TERMINAL_STATUSES and row.started_at and row.finished_at and "duration" not in fields:
         db.execute(
@@ -174,6 +174,7 @@ def transition(db, run_id, from_set, to, *, commit: bool = True, event: Optional
         "team_id": row.team_id,
         "project_id": row.project_id,
         "node_id": row.node_id,
+        "server_id": row.server_id,
         "at": now.isoformat(),
     }
     for key in ("failure_class", "finish_reason", "error_message", "exit_code", "desired_state"):

@@ -100,3 +100,110 @@ def project_subdir(code_dir: Union[str, Path], entry_file: Optional[str] = None)
     root = find_project_root(code_dir)
     rel = os.path.relpath(str(root), str(code_dir))
     return "" if rel == "." else rel.replace(os.sep, "/")
+
+
+# ==================== Agent 协议 v1：结构化命令（docs/designs/agent-protocol-v1.md 第 7 节） ====================
+#
+# 控制面只下发结构化字段，不下发 shell 字符串；Agent 按 argv_from_command() 的规则拼出 argv（不经 shell）。
+# 新版 Agent 内联同样的规则，tests/test_agent_protocol_v1.py 用这里的实现固定行为。
+
+RUN_DIR_PLACEHOLDER = "${RUN_DIR}"  # settings 值里出现时由 Agent 替换为本次运行目录的绝对路径
+
+
+def setting_value(value) -> str:
+    """-s KEY=VALUE / -a k=v 的值：bool → True/False，None → None，dict / list → 紧凑 JSON，其余 str()"""
+    import json
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if value is None:
+        return "None"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return str(value)
+
+
+def split_legacy_args(args: Union[None, str, Sequence[str]]) -> List[str]:
+    """整串旧参数（task_instance.legacy_args）→ argv 片段；shlex 解析失败（引号不配对）时按空白切分"""
+    try:
+        return _split_args(args)
+    except ValueError:
+        return str(args).split()
+
+
+def build_command_spec(
+    spider_name: str,
+    entry_file: Optional[str] = None,
+    *,
+    settings: Optional[dict] = None,
+    spider_args: Optional[dict] = None,
+    legacy_args: Union[None, str, Sequence[str]] = None,
+    fresh: bool = True,
+    forced_settings: Optional[dict] = None,
+) -> dict:
+    """生成 run spec 的 command 字段。
+
+    - crawlo：``{"kind": "crawlo", "spider", "fresh", "settings", "spider_args", "args"}``；
+      settings = 用户 settings 叠加 forced_settings（平台强制项覆盖同名用户项），值统一转成字符串；
+    - script（旧项目的自定义入口，非 run.py）：``{"kind": "script", "interpreter": "python"|"bash", "file", "args"}``，
+      不带 settings / --fresh（脚本不一定是 crawlo 命令行）。
+    """
+    args = split_legacy_args(legacy_args)
+    if not uses_crawlo_cli(entry_file):
+        entry = str(entry_file).strip()
+        return {
+            "kind": "script",
+            "interpreter": "bash" if entry.endswith(".sh") else "python",
+            "file": entry,
+            "args": args,
+        }
+    if not spider_name:
+        raise ValueError("缺少爬虫名，无法生成 crawlo run 命令")
+    merged = {str(k): setting_value(v) for k, v in (settings or {}).items()}
+    merged.update({str(k): setting_value(v) for k, v in (forced_settings or {}).items()})
+    return {
+        "kind": "crawlo",
+        "spider": spider_name,
+        "fresh": bool(fresh),
+        "settings": dict(sorted(merged.items())),
+        "spider_args": {str(k): setting_value(v) for k, v in sorted((spider_args or {}).items())},
+        "args": args,
+    }
+
+
+def argv_from_command(command: dict, python: str, run_dir: str) -> List[str]:
+    """参考实现：Agent 由 command 拼 argv 的规则（顺序固定，不经 shell）。
+
+    crawlo：[python, -m, crawlo.cli, run, <spider>, (--fresh), (-s K=V)*（按 K 排序）, (-a k=v)*（按 k 排序）, *args]
+    script：[python|bash, <file>, *args]
+    settings 值里的 ``${RUN_DIR}`` 替换为 run_dir。
+    """
+    kind = command.get("kind")
+    if kind == "script":
+        head = ["bash"] if command.get("interpreter") == "bash" else [python]
+        return [*head, command["file"], *command.get("args", [])]
+    if kind != "crawlo":
+        raise ValueError(f"未知的命令类型: {kind}")
+    argv = [python, "-m", "crawlo.cli", "run", command["spider"]]
+    if command.get("fresh"):
+        argv.append("--fresh")
+    for key in sorted(command.get("settings") or {}):
+        value = str(command["settings"][key]).replace(RUN_DIR_PLACEHOLDER, run_dir)
+        argv += ["-s", f"{key}={value}"]
+    for key in sorted(command.get("spider_args") or {}):
+        argv += ["-a", f"{key}={command['spider_args'][key]}"]
+    argv += list(command.get("args") or [])
+    return argv
+
+
+def project_subdir_from_names(names: Sequence[str], root: str = "code") -> str:
+    """代码包成员名 → 工作目录相对解包根目录 ``<root>/`` 的路径，规则同 find_project_root：
+    ``<root>/crawlo.cfg`` 存在 → ''；否则唯一一个 ``<root>/<x>/crawlo.cfg`` → '<x>'；其余 → ''。"""
+    norm = [n[2:] if n.startswith("./") else n for n in names]
+    if f"{root}/{CRAWLO_CFG}" in norm:
+        return ""
+    candidates = sorted({
+        parts[1] for parts in (n.split("/") for n in norm)
+        if len(parts) == 3 and parts[0] == root and parts[2] == CRAWLO_CFG
+        and parts[1] and not parts[1].startswith(".")
+    })
+    return candidates[0] if len(candidates) == 1 else ""

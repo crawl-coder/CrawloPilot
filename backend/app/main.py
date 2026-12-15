@@ -282,6 +282,18 @@ async def _api_error_handler(request: _Request, exc: ApiError):
         headers=exc.headers,
     )
 
+from app.services.agent_v1 import AgentError as _AgentError
+
+
+@app.exception_handler(_AgentError)
+async def _agent_error_handler(request: _Request, exc: _AgentError):
+    """Agent 协议 v1 的错误：{"code", "detail", ...extra}（docs/designs/agent-protocol-v1.md 3.4 节）"""
+    return _JSONResponse(
+        status_code=exc.status_code,
+        content={"code": exc.code, "detail": exc.detail, **exc.extra},
+        headers=exc.headers,
+    )
+
 # ====== 路由注册 ======
 
 # 认证与用户/团队管理
@@ -305,6 +317,10 @@ from app.api.v1 import nodes, agent, servers
 app.include_router(nodes.router, prefix=settings.API_PREFIX)
 app.include_router(agent.router, prefix=settings.API_PREFIX)
 app.include_router(servers.router, prefix=settings.API_PREFIX)
+
+# Agent 协议 v1（/api/agent/v1，节点令牌鉴权；docs/designs/agent-protocol-v1.md）
+from app.api import agent_v1
+app.include_router(agent_v1.router)
 
 # 任务（统一入口 /execution/tasks；旧 /task-instances 路由已收敛移除）
 from app.api.v1 import execution

@@ -435,7 +435,9 @@ class TaskInstance(Base):
     project_id = Column(BigInteger, nullable=True)
     schedule_id = Column(BigInteger, ForeignKey("schedule.id"), nullable=True)
     spider_id = Column(BigInteger, ForeignKey("spider.id"), nullable=True)
-    node_id = Column(BigInteger, ForeignKey("node.id"), nullable=True)  # 部署目标节点
+    node_id = Column(BigInteger, ForeignKey("node.id"), nullable=True)  # 部署目标节点（旧执行面）
+    # V3 P2：执行该运行的服务器（Agent 协议 v1）。创建时指定 = 只能由该服务器领取；空 = 领取时回填
+    server_id = Column(BigInteger, ForeignKey("server.id", name="fk_task_instance_server_id"), nullable=True, index=True)
     spider_name = Column(String(128), nullable=True)
     # ---- 来源 ----
     trigger = Column(String(16), nullable=False, default="manual", server_default="manual")  # manual|schedule|api|retry|resume
@@ -522,11 +524,34 @@ class RunWorker(Base):
     exit_code = Column(Integer, nullable=True)
     last_heartbeat_at = Column(DateTime, nullable=True)
     log_path = Column(String(512), nullable=True)
-    log_bytes = Column(BigInteger, nullable=True)
+    log_bytes = Column(BigInteger, nullable=True)  # Agent v1：已确认的日志字节 offset（含截断后丢弃的部分）
+    # Agent v1：最近一次被 Agent 确认的指令 ID；对账时 Agent 连续未上报的次数
+    command_ack = Column(String(128), nullable=True)
+    missing_reports = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
     run = relationship("TaskInstance", back_populates="workers")
+
+
+class RunEvent(Base):
+    """Agent 上报的运行事件（协议 v1 的 runs/{id}/events）：按 (run_id, attempt, seq) 去重，同时是事件流水。"""
+    __tablename__ = "run_event"
+    __table_args__ = (
+        UniqueConstraint("run_id", "attempt", "seq", name="uq_run_event_run_attempt_seq"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    run_id = Column(BigInteger, ForeignKey("task_instance.id", name="fk_run_event_run_id", ondelete="CASCADE"),
+                    nullable=False)
+    attempt = Column(Integer, nullable=False)
+    seq = Column(BigInteger, nullable=False)
+    type = Column(String(32), nullable=False)
+    server_id = Column(BigInteger, nullable=True)
+    outcome = Column(String(16), nullable=True)  # applied | ignored | stale
+    payload = Column(JSON, nullable=True)
+    agent_at = Column(String(40), nullable=True)  # Agent 本机时间（原样保存，不参与判定）
+    created_at = Column(DateTime, default=cn_now)
 
 
 class ScheduleFire(Base):
@@ -656,6 +681,10 @@ class Server(Base):
     """真实服务器（宿主机）"""
 
     __tablename__ = "server"
+    __table_args__ = (
+        UniqueConstraint("agent_id", name="uq_server_agent_id"),
+        UniqueConstraint("token_prefix", name="uq_server_token_prefix"),
+    )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128), unique=True, nullable=False, index=True)
@@ -670,11 +699,61 @@ class Server(Base):
     description = Column(String(512))
     status = Column(Enum(ServerStatus), default=ServerStatus.UNKNOWN)
     last_probed_at = Column(DateTime)
+    # ---- V3 P2（计划 4.4）：归属与人设状态 ----
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_server_team_id"), nullable=True, index=True)  # 空 = 全平台共享
+    is_local = Column(Boolean, nullable=False, default=False, server_default=false())  # 控制面本机的 Agent
+    # 人设置：active | draining | maintenance | disabled（非 active 时不再领取新任务；reaper 不写）
+    admin_state = Column(String(16), nullable=False, default="active", server_default="active")
+    # ---- Agent（协议 v1，docs/designs/agent-protocol-v1.md）；agent_state 由心跳 / reaper 推导 ----
+    # never_enrolled | online | offline | incompatible | upgrading
+    agent_state = Column(String(16), nullable=False, default="never_enrolled", server_default="never_enrolled")
+    agent_id = Column(String(64), nullable=True)
+    agent_version = Column(String(32), nullable=True)
+    protocol_version = Column(Integer, nullable=True)
+    boot_id = Column(String(64), nullable=True)
+    heartbeat_seq = Column(BigInteger, nullable=True)  # 本次启动（boot_id）内已处理的最大心跳序号
+    last_heartbeat_at = Column(DateTime, nullable=True)
+    # ---- 令牌：明文只在签发时返回一次，库里只存 SHA-256 ----
+    token_prefix = Column(String(16), nullable=True)  # cpn_<prefix>_<secret>，轮换不变
+    token_hash = Column(String(64), nullable=True)
+    prev_token_hash = Column(String(64), nullable=True)  # 轮换宽限期内仍有效的旧令牌
+    prev_token_expires_at = Column(DateTime, nullable=True)
+    enroll_token_hash = Column(String(64), nullable=True, index=True)  # 一次性注册令牌 cpe_<secret>
+    enroll_expires_at = Column(DateTime, nullable=True)
+    enroll_agent_id = Column(String(64), nullable=True)  # 已用该注册令牌注册的 agent_id（重复调用幂等）
+    # ---- 能力与容量 ----
+    capabilities = Column(JSON, nullable=True)  # os, arch, pythons, runtimes, docker_version, browsers ...
+    slots_total = Column(Integer, nullable=False, default=0, server_default="0")  # 管理员设置的槽位；0 = 以 Agent 上报为准
+    slots_reported = Column(Integer, nullable=True)  # Agent 上报的槽位
+    resources = Column(JSON, nullable=True)  # 最新资源快照
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
     # Relationships
     nodes = relationship("Node", back_populates="server")
+
+
+class ServerAccess(Base):
+    """服务器的 SSH 管理通道（计划 4.4）：只用于安装、升级、卸载、诊断 Agent，不执行任务。
+
+    P2 只建表；node 表的 SSH 凭据迁移到这里由"服务器合并"任务完成。
+    """
+    __tablename__ = "server_access"
+    __table_args__ = (
+        UniqueConstraint("server_id", name="uq_server_access_server_id"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    server_id = Column(BigInteger, ForeignKey("server.id", name="fk_server_access_server_id", ondelete="CASCADE"),
+                       nullable=False)
+    host = Column(String(256), nullable=True)  # 空 = 使用 server.host
+    port = Column(Integer, nullable=False, default=22, server_default="22")
+    user = Column(String(64), nullable=True)
+    auth_type = Column(String(16), nullable=False, default="key", server_default="key")  # password | key
+    secret_enc = Column(Text, nullable=True)  # 口令或私钥（Fernet 加密）
+    host_key_fingerprint = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
 
 class Node(Base):

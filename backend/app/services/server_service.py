@@ -269,6 +269,7 @@ class ServerService:
                 logger.warning(f"排空通道 {node.name} 失败: {e}")
 
         server.status = ServerStatus.MAINTENANCE
+        server.admin_state = "maintenance"  # V3 P2：人设状态（Agent v1 据此排空，健康检查 / 心跳不会改它）
         self.db.commit()
         return True
 
@@ -289,6 +290,8 @@ class ServerService:
                     logger.warning(f"退出维护时重新探测通道 {node.name} 失败: {e}")
 
         server.status = ServerStatus.UNKNOWN
+        if server.admin_state == "maintenance":
+            server.admin_state = "active"
         self.db.commit()
         self.aggregate_server_status(server)
         return True
@@ -324,6 +327,23 @@ class ServerService:
             "status": server.status.value if hasattr(server.status, "value") else server.status,
             "last_probed_at": server.last_probed_at,
             "channel_summary": self.get_channel_summary(server.id),
+            # V3 P2：Agent 协议 v1 的状态（前端改造前只读展示用，令牌哈希等不输出）
+            "team_id": server.team_id,
+            "is_local": bool(server.is_local),
+            "admin_state": server.admin_state,
+            "agent": {
+                "state": server.agent_state,
+                "agent_id": server.agent_id,
+                "version": server.agent_version,
+                "protocol_version": server.protocol_version,
+                "last_heartbeat_at": server.last_heartbeat_at,
+                "slots_total": server.slots_total,
+                "slots_reported": server.slots_reported,
+                "capabilities": server.capabilities,
+                "resources": server.resources,
+                "enroll_pending": bool(server.enroll_token_hash),
+                "enroll_expires_at": server.enroll_expires_at,
+            },
             "online_channels": online_channels,
             "created_at": server.created_at,
             "updated_at": server.updated_at,

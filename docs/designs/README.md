@@ -12,6 +12,7 @@
 | [dev-hybrid-deployment.md](dev-hybrid-deployment.md) | 开发调试环境方案（Mac + 云服务器） | 开发/调试 |
 | [server-management.md](server-management.md) | Server 实体管理设计 | 开发者 |
 | [scheduling.md](scheduling.md) | 定时任务调度设计 | 开发者 |
+| [agent-protocol-v1.md](agent-protocol-v1.md) | Agent 协议 v1（V3 P2 执行面：注册、心跳、领取、事件、日志、对账） | 开发者 / Agent 实现者 |
 
 ## 两个部署文档的区别
 

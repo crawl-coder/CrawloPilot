@@ -5,12 +5,12 @@ Server（真实服务器）API 路由
 from typing import Optional, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.dependencies import require
-from app.core.audit import audit_action
+from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.permissions import Perm
 from app.models import User
 from app.services.server_service import ServerService
@@ -220,6 +220,41 @@ async def exit_maintenance(
     if not service.exit_maintenance(server_id):
         raise HTTPException(status_code=404, detail="服务器不存在")
     return {"message": "服务器已退出维护模式", "id": server_id}
+
+
+class EnrollTokenIn(BaseModel):
+    ttl_seconds: Optional[int] = Field(default=None, ge=60, le=7 * 86400)
+
+
+@router.post("/{server_id}/enroll-token")
+@audit_action("server.agent.enroll_token", "server")
+async def create_enroll_token(
+    server_id: int,
+    data: Optional[EnrollTokenIn] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require(Perm.PLATFORM_NODES)),
+    audit: AuditContext = Depends(get_audit),
+):
+    """为服务器生成 Agent 注册令牌（Agent 协议 v1 的 POST /api/agent/v1/enroll 使用）。
+
+    明文只在本次响应里返回；默认 AGENT_ENROLL_TOKEN_TTL_SECONDS（1 小时）有效；
+    再次生成会让之前未使用的注册令牌失效。已注册的服务器重新注册后，旧 Agent 的节点令牌失效。
+    """
+    from app.models import Server
+    from app.services.agent_v1 import issue_enroll_token
+
+    server = db.query(Server).filter(Server.id == server_id).first()
+    if server is None:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    token, expires = issue_enroll_token(db, server, data.ttl_seconds if data else None)
+    audit.log(resource=server, detail=f"expires_at={expires.isoformat()}")
+    db.commit()
+    return {
+        "server_id": server.id,
+        "enroll_token": token,
+        "expires_at": expires.isoformat(),
+        "enroll_path": "/api/agent/v1/enroll",
+    }
 
 
 @router.get("/{server_id}/nodes")
