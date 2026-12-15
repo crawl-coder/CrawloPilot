@@ -42,12 +42,14 @@ from app.services.task_logs import task_log_path
 from app.core.time_utils import cn_now
 
 S = TaskStatus
-CRAWLO_PY = os.environ.get("CRAWLO_TEST_PYTHON", "/Users/lijunxin/Infinity_buddy/Crawlo/.venv/bin/python")
-DEMO_SERVER = os.environ.get("CRAWLO_DEMO_SERVER",
-                             "/Users/lijunxin/Infinity_buddy/Crawlo/examples/simple_quickstart/demo_server.py")
+# 端到端用例需要一个装好 Crawlo 1.8 的解释器与 Crawlo 仓库里的 demo_server.py，
+# 通过环境变量指定（例如 CRAWLO_TEST_PYTHON=<Crawlo 仓库>/.venv/bin/python、
+# CRAWLO_DEMO_SERVER=<Crawlo 仓库>/examples/simple_quickstart/demo_server.py）；未设置时跳过。
+CRAWLO_PY = os.environ.get("CRAWLO_TEST_PYTHON", "")
+DEMO_SERVER = os.environ.get("CRAWLO_DEMO_SERVER", "")
 AGENT_INTERPRETER = os.environ.get("CRAWLO_AGENT_TEST_INTERPRETER", sys.executable)  # 跑 Agent 的解释器
-HAVE_CRAWLO = os.path.exists(CRAWLO_PY) and os.path.exists(DEMO_SERVER)
-needs_crawlo = pytest.mark.skipif(not HAVE_CRAWLO, reason="需要 Crawlo 1.8 venv 与 demo_server.py")
+HAVE_CRAWLO = bool(CRAWLO_PY and DEMO_SERVER) and os.path.exists(CRAWLO_PY) and os.path.exists(DEMO_SERVER)
+needs_crawlo = pytest.mark.skipif(not HAVE_CRAWLO, reason="需要设置 CRAWLO_TEST_PYTHON 与 CRAWLO_DEMO_SERVER（Crawlo 1.8 venv 与 demo_server.py）")
 
 agentmod = load_agent_v1()
 
