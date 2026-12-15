@@ -132,7 +132,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown } from '@element-plus/icons-vue'
@@ -148,6 +148,7 @@ import ServerAccessCard from '@/components/servers/ServerAccessCard.vue'
 import ServerJobsCard from '@/components/servers/ServerJobsCard.vue'
 import ServerFormDialog from '@/components/servers/ServerFormDialog.vue'
 import ServerAdminDialog from '@/components/servers/ServerAdminDialog.vue'
+import { usePolling } from '@/composables/usePolling'
 
 const route = useRoute()
 const router = useRouter()
@@ -162,7 +163,6 @@ const showEdit = ref(false)
 const showAdmin = ref(false)
 const jobsCard = ref(null)
 const use = computed(() => usage(server.value))
-let timer = null
 
 const load = async () => {
   try {
@@ -213,13 +213,8 @@ const handleDelete = async () => {
   }
 }
 
-onMounted(() => {
-  load()
-  timer = setInterval(() => {
-    if (!document.hidden) load()
-  }, 15000)
-})
-onBeforeUnmount(() => clearInterval(timer))
+// 挂载时立即加载，之后每 15 秒刷新；页面不可见时暂停，卸载自动清理
+usePolling(load, 15000)
 </script>
 
 <style scoped>

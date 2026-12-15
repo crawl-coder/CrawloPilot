@@ -68,6 +68,16 @@ export function getLanguage(filename) {
   return EXT_LANG[ext] || 'plaintext'
 }
 
+// 结果经 v-html 渲染：highlight.js 的输出已转义；失败回退时也必须转义原文，不能直接返回源码
+export function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 export function highlightCode(content, filename) {
   if (!content) return ''
   const lang = getLanguage(filename)
@@ -76,8 +86,8 @@ export function highlightCode(content, filename) {
       return hljs.highlight(content, { language: lang }).value
     }
     return hljs.highlightAuto(content).value
-  } catch (e) {
-    return content
+  } catch {
+    return escapeHtml(content)
   }
 }
 

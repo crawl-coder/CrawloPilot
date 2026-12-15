@@ -211,7 +211,7 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
@@ -222,6 +222,7 @@ import RunMetrics from '@/components/run/RunMetrics.vue'
 import RunLogViewer from '@/components/run/RunLogViewer.vue'
 import { getTaskStatusType, getTaskStatusText, formatDateTime as formatTime } from '@/utils/common'
 import { fmtBytes, fmtSeconds, isTerminal, triggerText } from '@/utils/run'
+import { usePolling } from '@/composables/usePolling'
 
 const route = useRoute()
 const router = useRouter()
@@ -236,7 +237,6 @@ const liveRun = ref({}) // SSE status 事件
 const liveStats = ref(null) // SSE stats 快照
 const streamConnected = ref(false)
 const logViewerRef = ref(null)
-let pollTimer = null
 
 const status = computed(() => liveRun.value.status || run.value?.status || 'pending')
 const statusType = computed(() => getTaskStatusType(status.value))
@@ -419,16 +419,15 @@ const goSpider = () => {
   if (run.value?.spider_id) router.push(`/spiders/${run.value.spider_id}`)
 }
 
+// 兜底轮询：事件流未连接（关闭了实时跟随 / 代理不支持 / 重连中）且运行未结束时，每 10 秒刷新详情。
+// 只刷新详情（getRun），日志始终走 SSE（RunLogViewer），不轮询日志
+const fallbackPolling = usePolling(() => {
+  if (!isTerminalStatus.value && !streamConnected.value && !loading.value) return loadDetail()
+}, 10000, { immediate: false, autoStart: false })
+
 onMounted(async () => {
   await loadDetail()
-  // 兜底轮询：事件流未连接（关闭了实时跟随 / 代理不支持 / 重连中）且运行未结束时，每 10 秒刷新详情
-  pollTimer = setInterval(() => {
-    if (!isTerminalStatus.value && !streamConnected.value && !loading.value) loadDetail()
-  }, 10000)
-})
-
-onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  fallbackPolling.start()
 })
 </script>
 

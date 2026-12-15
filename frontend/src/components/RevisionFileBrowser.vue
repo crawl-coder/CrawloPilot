@@ -49,6 +49,8 @@
               <span v-for="(_, index) in lineNumbers" :key="index">{{ index + 1 }}</span>
             </div>
             <div class="code-scroll">
+              <!-- highlightedCode 为 highlight.js 输出（已转义）或 escapeHtml 回退，见 utils/codeHighlight.js -->
+              <!-- eslint-disable-next-line vue/no-v-html -->
               <pre class="code-content"><code :class="'language-' + language(currentFile.name)" v-html="highlightedCode"></code></pre>
             </div>
           </div>

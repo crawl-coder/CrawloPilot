@@ -167,7 +167,6 @@ const router = useRouter()
 const userStore = useUserStore()
 const themeStore = useThemeStore()
 
-const currentUser = computed(() => userStore.user)
 const username = computed(() => userStore.username || '用户')
 
 onMounted(async () => {

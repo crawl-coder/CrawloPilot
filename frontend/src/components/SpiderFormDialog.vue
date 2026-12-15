@@ -179,35 +179,14 @@
           <span class="form-tip inline">0 = 不限</span>
         </el-form-item>
 
-        <el-form-item label="运行目标">
-          <el-radio-group v-model="spiderForm.schedule_target_kind">
-            <el-radio-button value="server">指定服务器</el-radio-button>
-            <el-radio-button value="labels">按标签</el-radio-button>
-            <el-radio-button value="any">任意服务器</el-radio-button>
-            <el-radio-button value="legacy">旧节点（弃用）</el-radio-button>
-          </el-radio-group>
-        </el-form-item>
-
-        <el-form-item v-if="spiderForm.schedule_target_kind === 'server'" label="服务器" required>
-          <el-select v-model="spiderForm.schedule_server_id" filterable placeholder="选择服务器" style="width: 100%">
-            <el-option v-for="s in serverOptions" :key="s.id" :value="s.id"
-                       :label="`${s.name}（${s.host}）`" :disabled="s.admin_state !== 'active'" />
-          </el-select>
-        </el-form-item>
-
-        <el-form-item v-if="spiderForm.schedule_target_kind === 'labels'" label="服务器标签" required>
-          <KeyValueTable v-model="spiderForm.schedule_labels" key-placeholder="标签名，如 region" value-placeholder="值，如 sh" add-label="标签" />
-        </el-form-item>
-
-        <el-form-item v-if="spiderForm.schedule_target_kind === 'any'" label="说明">
-          <span class="form-tip">由任意团队可见、在线、有空槽的服务器领取。</span>
-        </el-form-item>
-
-        <el-form-item v-if="spiderForm.schedule_target_kind === 'legacy'" label="旧节点">
-          <el-select v-model="spiderForm.schedule_node_id" placeholder="不选 = 本地运行" clearable style="width: 100%">
-            <el-option v-for="n in nodeOptions" :key="n.id" :label="`${n.name}（${n.connect_type}）`" :value="n.id" />
-          </el-select>
-        </el-form-item>
+        <ScheduleTargetFields
+          v-model:kind="spiderForm.schedule_target_kind"
+          v-model:server-id="spiderForm.schedule_server_id"
+          v-model:labels="spiderForm.schedule_labels"
+          v-model:node-id="spiderForm.schedule_node_id"
+          :servers="serverOptions"
+          :nodes="nodeOptions"
+        />
 
         <el-form-item label="运行模式">
           <el-radio-group v-model="spiderForm.schedule_mode">
@@ -220,21 +199,13 @@
           <el-input-number v-model="spiderForm.schedule_worker_count" :min="1" :max="64" controls-position="right" />
         </el-form-item>
 
-        <el-form-item label="调度设置（-s）">
-          <KeyValueTable v-model="spiderForm.schedule_settings" key-placeholder="如 LOG_LEVEL" value-placeholder="如 DEBUG" add-label="设置" />
-        </el-form-item>
-
-        <el-form-item label="调度参数（-a）">
-          <KeyValueTable v-model="spiderForm.schedule_spider_args" key-placeholder="如 start_date" value-placeholder="如 2026-12-01" add-label="参数" />
-        </el-form-item>
-
-        <el-form-item label="调度环境变量">
-          <KeyValueTable v-model="spiderForm.schedule_env" key-placeholder="如 API_REGION" value-placeholder="值，或 secret:<名称>" add-label="环境变量" />
-        </el-form-item>
-
-        <el-form-item label="附加命令行参数">
-          <el-input v-model="spiderForm.schedule_args" placeholder='兼容旧用法：如 -a start_date=2026-08-01（触发时追加到启动命令末尾）' />
-        </el-form-item>
+        <ScheduleParamsFields
+          v-model:settings="spiderForm.schedule_settings"
+          v-model:spider-args="spiderForm.schedule_spider_args"
+          v-model:env="spiderForm.schedule_env"
+          v-model:args="spiderForm.schedule_args"
+          :labels="SCHEDULE_PARAM_LABELS"
+        />
       </template>
     </el-form>
 
@@ -247,7 +218,7 @@
 
 <script setup>
 import { fetchAllPages } from '@/utils/pagination'
-import { ref, reactive, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, reactive, computed, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import { createSpider, updateSpider } from '@/api/spider'
 import { getProjects } from '@/api/project'
@@ -255,7 +226,12 @@ import { getSchedules, createSchedule, updateSchedule, disableSchedule } from '@
 import { getServers } from '@/api/server'
 import { getNodes } from '@/api/node'
 import KeyValueTable from '@/components/KeyValueTable.vue'
+import ScheduleTargetFields from '@/components/schedule/ScheduleTargetFields.vue'
+import ScheduleParamsFields from '@/components/schedule/ScheduleParamsFields.vue'
 import { toRows, toObject } from '@/utils/serverState'
+import { SCHEDULE_TIMEZONES, scheduleTargetKind, buildScheduleTarget, buildTriggerPayload } from '@/utils/schedule'
+
+const SCHEDULE_PARAM_LABELS = { settings: '调度设置（-s）', spiderArgs: '调度参数（-a）', env: '调度环境变量', args: '附加命令行参数' }
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -282,10 +258,7 @@ const rowsOrDefault = (obj) => {
   return rows.length ? rows : [{ key: '', value: '' }]
 }
 
-const scheduleTimezones = [
-  'Asia/Shanghai', 'UTC', 'Asia/Tokyo', 'Asia/Singapore',
-  'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles'
-]
+const scheduleTimezones = SCHEDULE_TIMEZONES
 
 const defaultRetryPolicy = () => ({
   max_attempts: 1, backoff_seconds: 60, retry_on: ['lost', 'env_error']
@@ -454,20 +427,10 @@ const loadExistingSchedule = async (spiderId) => {
       spiderForm.schedule_settings = rowsOrDefault(sched.settings)
       spiderForm.schedule_spider_args = rowsOrDefault(sched.spider_args)
       spiderForm.schedule_env = rowsOrDefault(sched.env)
-      const target = sched.target || null
-      if (target?.server_id != null) {
-        spiderForm.schedule_target_kind = 'server'
-        spiderForm.schedule_server_id = target.server_id
-      } else if (target?.labels && Object.keys(target.labels).length) {
-        spiderForm.schedule_target_kind = 'labels'
-        spiderForm.schedule_labels = rowsOrDefault(target.labels)
-      } else if (target?.any) {
-        spiderForm.schedule_target_kind = 'any'
-      } else if (sched.node_id != null) {
-        spiderForm.schedule_target_kind = 'legacy'
-      } else {
-        spiderForm.schedule_target_kind = 'any'
-      }
+      // 既没有 target 也没有 node_id 时按"任意服务器"回显
+      spiderForm.schedule_target_kind = scheduleTargetKind(sched, 'any')
+      if (spiderForm.schedule_target_kind === 'server') spiderForm.schedule_server_id = sched.target.server_id
+      if (spiderForm.schedule_target_kind === 'labels') spiderForm.schedule_labels = rowsOrDefault(sched.target.labels)
       spiderForm.schedule_node_id = sched.node_id ?? null
     }
   } catch (error) {
@@ -482,13 +445,6 @@ const loadProjects = async () => {
   } catch (error) {
     projects.value = []
   }
-}
-
-const buildTriggerPayload = (type, { cronExpr, intervalMinutes, runAt }) => {
-  if (type === 'cron') return { cron_expr: cronExpr }
-  if (type === 'interval') return { interval_seconds: Math.round(intervalMinutes * 60) }
-  if (type === 'once') return { run_at: runAt ? new Date(runAt).toISOString() : null }
-  return {}
 }
 
 // 提交后同步调度（写 /schedules）
@@ -520,19 +476,11 @@ const syncSchedule = async (spiderId) => {
     if (Object.keys(scheduleArgs).length) payload.spider_args = scheduleArgs
     if (Object.keys(scheduleSettings).length) payload.settings = scheduleSettings
     if (Object.keys(scheduleEnv).length) payload.env = scheduleEnv
-    if (spiderForm.schedule_target_kind === 'server') {
-      if (!spiderForm.schedule_server_id) throw new Error('请选择调度目标服务器')
-      payload.target = { server_id: spiderForm.schedule_server_id }
-    } else if (spiderForm.schedule_target_kind === 'labels') {
-      const labels = toObject(spiderForm.schedule_labels)
-      if (!Object.keys(labels).length) throw new Error('请至少填写一个服务器标签')
-      payload.target = { labels }
-    } else if (spiderForm.schedule_target_kind === 'any') {
-      payload.target = { any: true }
-    } else {
-      payload.target = null
-      payload.node_id = spiderForm.schedule_node_id || null
-    }
+    Object.assign(payload, buildScheduleTarget(spiderForm.schedule_target_kind, {
+      serverId: spiderForm.schedule_server_id,
+      labels: spiderForm.schedule_labels,
+      nodeId: spiderForm.schedule_node_id
+    }, { server: '请选择调度目标服务器', labels: '请至少填写一个服务器标签' }))
     if (existingSchedule.value) {
       await updateSchedule(existingSchedule.value.id, payload)
     } else {

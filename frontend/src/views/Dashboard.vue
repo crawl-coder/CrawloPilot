@@ -210,7 +210,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { Refresh, ArrowRight } from '@element-plus/icons-vue'
 import { getDashboardData } from '@/api/monitoring'
@@ -220,6 +220,7 @@ import RunsTrendChart from '@/components/dashboard/RunsTrendChart.vue'
 import { getTaskStatusType as statusType, getTaskStatusText as statusText, formatDateTime } from '@/utils/common'
 import { formatRelativeTime as relTime } from '@/utils/format'
 import { fmtSeconds, triggerText } from '@/utils/run'
+import { usePolling } from '@/composables/usePolling'
 
 const REFRESH_MS = 60 * 1000
 const SEVERITIES = [
@@ -238,7 +239,6 @@ const range = ref('24h')
 const teamId = ref(userStore.currentTeamId || null)
 const allTeams = ref([])
 const updatedAt = ref(null)
-let timer = null
 
 const teamOptions = computed(() => (userStore.isAdmin ? allTeams.value : userStore.teamsWith('task:read')))
 const allTeamsLabel = computed(() => (userStore.isAdmin ? '全部团队（平台）' : '我的全部团队'))
@@ -307,24 +307,8 @@ async function load({ silent = false } = {}) {
   }
 }
 
-function startTimer() {
-  stopTimer()
-  timer = setInterval(() => load({ silent: true }), REFRESH_MS)
-}
-
-function stopTimer() {
-  if (timer) clearInterval(timer)
-  timer = null
-}
-
-function onVisibility() {
-  if (document.hidden) {
-    stopTimer()
-  } else {
-    load({ silent: true })
-    startTimer()
-  }
-}
+// 静默刷新：页面不可见时暂停，恢复可见时立即刷新一次；卸载自动清理
+const polling = usePolling(() => load({ silent: true }), REFRESH_MS, { immediate: false, autoStart: false })
 
 onMounted(async () => {
   if (userStore.isAdmin) {
@@ -332,13 +316,7 @@ onMounted(async () => {
   }
   if (teamId.value && !teamOptions.value.some(t => t.id === teamId.value)) teamId.value = null
   load()
-  startTimer()
-  document.addEventListener('visibilitychange', onVisibility)
-})
-
-onBeforeUnmount(() => {
-  stopTimer()
-  document.removeEventListener('visibilitychange', onVisibility)
+  polling.start()
 })
 </script>
 

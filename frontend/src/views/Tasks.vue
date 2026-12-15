@@ -236,7 +236,7 @@
 
 <script setup>
 import { fetchAllPages } from '@/utils/pagination'
-import { ref, reactive, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
@@ -247,6 +247,7 @@ import { getServers } from '@/api/server'
 import { useUserStore } from '@/stores/user'
 import { TRIGGER_MAP, triggerText } from '@/utils/run'
 import { getSpiders } from '@/api/spider'
+import { usePolling } from '@/composables/usePolling'
 import { TASK_STATUS_MAP, getTaskStatusType as getStatusType, getTaskStatusText as getStatusText, formatDateTime as formatTime, formatDuration } from '@/utils/common'
 
 const loading = ref(false)
@@ -349,10 +350,8 @@ const loadServers = async () => {
   }
 }
 
-const refreshAll = () => {
-  loadTasks()
-  loadStats()
-}
+// 返回 Promise：自动刷新轮询据此判断"执行中不重入"
+const refreshAll = () => Promise.all([loadTasks(), loadStats()])
 
 const handleReset = () => {
   filters.spider_id = ''
@@ -473,26 +472,15 @@ const handleViewDetail = (row) => {
   router.push(`/tasks/${row.id}`)
 }
 
-let refreshTimer = null
+// 自动刷新：每 30 秒；页面不可见时暂停，卸载自动清理
 const autoRefresh = ref(true)
-
-const startAutoRefresh = () => {
-  stopAutoRefresh()
-  refreshTimer = setInterval(refreshAll, 30000)
-}
-
-const stopAutoRefresh = () => {
-  if (refreshTimer) {
-    clearInterval(refreshTimer)
-    refreshTimer = null
-  }
-}
+const autoRefreshPolling = usePolling(refreshAll, 30000, { immediate: false, autoStart: false })
 
 watch(autoRefresh, (enabled) => {
   if (enabled) {
-    startAutoRefresh()
+    autoRefreshPolling.start()
   } else {
-    stopAutoRefresh()
+    autoRefreshPolling.stop()
   }
 })
 
@@ -505,11 +493,7 @@ onMounted(() => {
   loadSpiders()
   loadServers()
   loadStats()
-  startAutoRefresh()
-})
-
-onUnmounted(() => {
-  stopAutoRefresh()
+  autoRefreshPolling.start()
 })
 </script>
 

@@ -25,6 +25,7 @@ const start = () => {
   visible.value = true
   percent.value = 0
   clearInterval(timer)
+  // 动画计时（进度条模拟渐进，200ms 一步），不是数据轮询：保留 setInterval，不走 usePolling
   timer = setInterval(() => {
     // 模拟渐进，最多到 90%
     if (percent.value < 90) {

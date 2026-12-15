@@ -177,7 +177,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { Plus, Connection } from '@element-plus/icons-vue'
 import { useSharedGitCredential } from '@/composables/useSharedGitCredential'
 import { useUserStore } from '@/stores/user'
@@ -191,7 +191,7 @@ const userStore = useUserStore()
 const scopedTeamId = computed(() => (props.scopedTeamId ? Number(props.scopedTeamId) : null))
 
 const {
-  list, teams, loading, dialogVisible, saving, editing, form,
+  list, loading, dialogVisible, saving, editing, form,
   allTeams, load, loadTeams, openCreate, openEdit, save, toggle, remove
 } = useSharedGitCredential({
   scopedTeamId,

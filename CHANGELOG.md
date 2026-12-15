@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 前端：代码质量与可维护性（无功能 / 接口变更）
+
+- 引入 ESLint 9（flat config，`@eslint/js` + `eslint-plugin-vue` 推荐规则），新增 `npm run lint` / `lint:fix`；清理未使用的导入与变量、模板解析问题；代码预览在高亮失败时转义源码，避免经 `v-html` 注入。
+- 引入 Vitest + @vue/test-utils + happy-dom，新增 `npm test`（64 个用例）：权限判断、分页拉全量、格式化、键值表格、`v-can`、轮询 composable、项目工作台与调度表单。
+- 拆分大页面：项目工作台四个页签与上传、Git 同步抽为 `components/project/*`（`ProjectDetail.vue` 1410 → 237 行）；调度表单与触发记录抽为 `components/schedule/*`，爬虫表单的调度区复用同一套运行目标 / 参数子组件；爬虫设置页签、告警规则表单独立成组件。
+- 新增 `usePolling`（页面不可见时暂停、恢复可见时立即刷新、执行中不重入、卸载自动清理），仪表盘、服务器详情、运行详情、运行列表、Git 同步作业统一使用。
+- CI 前端 job 在构建前执行 lint 与单测，失败即阻断。
+
 ## [3.0.0rc1] - 2026-12-15
 
 V3 重构的首个候选版本（P0–P5 与发版前补修）。发布说明见 [docs/releases/v3.0.0rc1.md](docs/releases/v3.0.0rc1.md)。
