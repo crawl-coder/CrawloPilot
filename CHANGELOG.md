@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+### V3 P3 项目与代码（2026-12-15）
+
+升级须知见 [docs/releases/upgrade-v3-p3.md](docs/releases/upgrade-v3-p3.md)。含迁移 `p3_code`、`p3_params`（head 为 `p3_params`）。
+
+#### Added
+- **项目代码源与版本**：项目带 `source_type`（git / upload）、`git_url`、`git_ref`、`git_credential_id`、`subdir`、`auto_sync`、`current_revision_id`、`default_settings`、`default_env`；`code_revision` 按项目编号且内容不可变（唯一 `(project_id, digest)` / `(project_id, seq)`，带 `spiders` 发现结果、`check_result`、`git_commit`、`message`、`requirements_digest`、`crawlo_version`）；新表 `revision_event`、`project_job`。
+- Git 裸镜像同步（`POST /projects/{id}/sync` 后台作业；`fetch → ref 解析为 commit → git archive → 规范化确定性代码包`；凭据临时文件用完即清；`auto_sync` 定时检查）；上传即版本（`POST /projects/{id}/revisions`，必须含 `crawlo.cfg`，100 MB 流式上限，安全解压）。
+- 发布与回滚（`POST /projects/{id}/revisions/{rid}/publish`，写 `revision_event`）、按版本只读浏览（`tree` / `content`，路径安全校验、单文件 ≤ 1 MB）、AST 静态爬虫发现（不执行用户代码；`POST /projects/{id}/discover`；版本中消失的爬虫标 `missing` 并禁用其调度）。
+- **运行参数四层合并**（项目默认 → 爬虫默认 → 调度 → 单次运行，按 key 覆盖，某层值为 `null` 删除该键），最终快照写入运行记录；爬虫 `default_args` / `default_settings` / `default_env` / `timeout_seconds` / `retry_policy`；项目 `default_settings` / `default_env`；调度参数迁到独立列 `spider_args` / `settings` / `env`。
+- **密钥 `secret`**（团队级 / 项目级，Fernet 加密、只写不读）与 `/api/v1/secrets` 接口；env 用 `secret:<name>` 引用，Agent v1 领取任务时解析注入，不落库明文；日志分页 / 下载 / SSE 输出时按值掩码为 `******`（原始日志与 offset 不变）；运行详情 env 中密钥引用与敏感键显示 `******`。
+- **Git 凭据单表**：`scope`（personal / team / platform）、`owner_user_id`、`team_id`、`host`；个人凭据与爬虫内联凭据迁入表中；引用与使用时校验作用域与主机；`/auth/me/git-credentials` 读写个人凭据行。
+- 前端：项目工作台（只读代码浏览、版本发布 / 回滚 / 同步 / 上传、发现的爬虫、设置含默认参数与密钥）、爬虫页瘦身（去除在线编辑与 Git 写操作，缺失 / 禁用提示）、密钥管理组件、Git 凭据按作用域与主机管理、运行与调度表单的参数键值表格与目标选择。
+
+#### Changed
+- 运行固定使用项目当前版本（无当前版本时兼容 P1/P2 按爬虫版本），发布新版本不影响旧版本上运行的任务。
+- 爬虫创建改为项目下登记爬虫名；旧 `POST /spiders/{id}/upload`、`/clone` 转调项目版本；只读文件与 Git 状态接口保留。
+- 日志掩码、密钥引用只对 Agent v1 生效；旧执行器只收到引用字面量。
+- 修复：合并后项目引用 Git 凭据时同样校验作用域与主机；`project.default_settings` / `default_env` 由 `p3_code` 管理，回滚到 `p3_code` 时不再删除这两列。
+
+#### Removed
+- 在线编辑接口（`POST /spiders/{id}/files/content`、`/files/create`、`DELETE /spiders/{id}/files`）与 Git 写接口（提交 / 推送 / 拉取 / 切换分支）；`project_version` 与 `environment_config` 两张表（迁移 `p3_code`）；前端编辑器和 Git 写操作面板。
+
 ### V3 P2 执行面（2026-12-15）
 
 升级须知见 [docs/releases/upgrade-v3-p2.md](docs/releases/upgrade-v3-p2.md)。P2 含数据库迁移（head `p2_merge`）。
