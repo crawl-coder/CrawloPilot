@@ -1,5 +1,10 @@
 """
-节点管理 API 路由
+节点管理 API 路由（旧执行器节点，弃用，3.1 删除）
+
+LEGACY_EXECUTORS=false（3.0 默认）时：
+- 读接口（列表 / 详情）与删除保留：服务器 / 节点页面仍要能列出与删除旧节点（升级待办处理）；
+- 新建节点 400；``GET /nodes/{id}/containers``（读旧执行器容器表）弃用，返回空列表并带 ``deprecated: true``。
+旧 Agent 令牌库里只存 SHA-256（``node.agent_token_hash``），明文只在创建 / 轮换的响应里返回一次。
 """
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -110,6 +115,17 @@ class NodeTestResult(BaseModel):
     error: Optional[str] = None
 
 
+LEGACY_NODE_GONE_MESSAGE = ("旧执行器已关闭（LEGACY_EXECUTORS=false）：不再连接旧节点；"
+                            "请为服务器安装 Agent v1，旧节点可直接删除（3.1 移除）")
+
+
+def _require_legacy_or_410() -> None:
+    """只服务旧执行器、需要连接旧节点的接口（测试连接 / 健康检查 / 激活）：旧执行器关闭时 410"""
+    from app.services.run_service import legacy_executors_enabled
+    if not legacy_executors_enabled():
+        raise HTTPException(status_code=410, detail=LEGACY_NODE_GONE_MESSAGE)
+
+
 # ==================== API Endpoints ====================
 
 @router.post("", response_model=NodeCreatedResponse)
@@ -153,7 +169,7 @@ async def create_node(
         )
         # 仅此一次对管理员返回 Agent 令牌，之后任何接口都不再返回
         data = NodeResponse.model_validate(node).model_dump()
-        data["agent_token"] = node.agent_token if node.connect_type == "agent" else None
+        data["agent_token"] = getattr(node, "plain_agent_token", None) if node.connect_type == "agent" else None
         return NodeCreatedResponse(**data)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -266,15 +282,15 @@ async def rotate_agent_token(
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
-    """轮换 Agent 注册令牌（仅管理员）：新令牌只在本次响应中返回一次，旧令牌立即失效。
-    用于令牌遗失后重新生成安装命令。"""
-    import secrets
+    """轮换 Agent 注册令牌（仅管理员）：新令牌只在本次响应中返回一次（库里只存哈希），旧令牌立即失效。
+    用于令牌遗失、或迁移 p5_fixes 回滚后（明文无法恢复）重新配置旧 Agent。"""
+    from app.services.node_service import issue_agent_token
     node = db.query(Node).filter(Node.id == node_id).first()
     if not node or node.connect_type != "agent":
         raise HTTPException(status_code=404, detail="Agent 节点不存在")
-    node.agent_token = secrets.token_hex(32)
+    token = issue_agent_token(node)
     db.commit()
-    return AgentTokenResponse(node_id=node.id, agent_token=node.agent_token)
+    return AgentTokenResponse(node_id=node.id, agent_token=token)
 
 
 @router.post("/{node_id}/test", response_model=NodeTestResult)
@@ -290,6 +306,7 @@ async def test_node_connection(
     
     - **node_id**: 节点 ID
     """
+    _require_legacy_or_410()
     try:
         node_service = NodeService(db)
         result = node_service.test_connection(node_id)
@@ -308,6 +325,7 @@ async def check_all_nodes_health(
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
     """检查所有节点健康状态"""
+    _require_legacy_or_410()
     try:
         node_service = NodeService(db)
         results = node_service.check_all_nodes_health()
@@ -356,6 +374,7 @@ async def activate_node(
     
     - **node_id**: 节点 ID
     """
+    _require_legacy_or_410()
     try:
         node_service = NodeService(db)
         node_service.activate_node(node_id)
@@ -407,18 +426,25 @@ async def get_node_containers(
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.NODE_READ))
 ):
-    """获取节点上的所有容器"""
+    """获取节点上的所有容器（弃用，3.1 删除）。
+
+    旧执行器关闭（LEGACY_EXECUTORS=false）时不再读旧容器表，返回空列表并标 ``deprecated: true``。"""
+    from app.services.run_service import legacy_executors_enabled
     try:
         node_service = NodeService(db)
         node = node_service.get_node(node_id)
         
         if not node:
             raise HTTPException(status_code=404, detail="节点不存在")
-        
+        if not legacy_executors_enabled():
+            return {"node_id": node_id, "node_name": node.name, "containers": [], "deprecated": True,
+                    "detail": "旧执行器已关闭（LEGACY_EXECUTORS=false），不再提供旧节点容器列表；3.1 删除本接口"}
+
         containers = node_service.get_node_containers(node_id)
         return {
             "node_id": node_id,
             "node_name": node.name,
+            "deprecated": True,
             "containers": [
                 {
                     "id": c.id,

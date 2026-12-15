@@ -1,5 +1,6 @@
 """V3 P4 调度引擎：计算（时区 / 锚点）、tick 触发与错过补偿、重叠策略、失败记录、自动重试、
 多实例防重（CAS / 并发 tick）、run-now、revision_policy 校验、接口。"""
+import hashlib
 import itertools
 import threading
 from datetime import datetime, timedelta
@@ -32,7 +33,7 @@ _SLOT_SEQ = itertools.count(1)
 @pytest.fixture
 def agent_node(db_session):
     node = Node(name="p4-node", host="10.0.0.44", connect_type="agent", status=NodeStatus.ONLINE,
-                agent_token="p4-node-token")
+                agent_token_hash=hashlib.sha256(("p4-node-token").encode()).hexdigest())
     db_session.add(node)
     db_session.commit()
     return node

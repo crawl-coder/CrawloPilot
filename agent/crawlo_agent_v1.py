@@ -28,9 +28,15 @@ CrawloPilot Agent v1（协议 /api/agent/v1，见 docs/designs/agent-protocol-v1
             output.log          准备阶段说明 + 进程 stdout/stderr
             exit.json           包装进程写的退出记录
 
-安全：节点令牌只在 0600 文件与内存中，不出现在命令行、环境变量里，不传给任务进程；
-任务进程的环境变量按白名单构造（PATH、HOME、LANG、LC_*、TZ、TMPDIR + run spec 的 env）。
-P2 为单用户模式（任务与 Agent 同一用户，hello 能力里声明 isolation=single_user）。
+安全：节点令牌只在 <data-dir>/token（0600，位于任务运行目录 runs/<run>/ 之外）与内存中，不出现在命令行、
+环境变量里，不传给任务进程；任务进程的环境变量按白名单构造（PATH、HOME、LANG、LC_*、TZ、TMPDIR + run spec 的 env），
+不含任何 CRAWLO_AGENT_* / 令牌。Docker 运行只挂载代码（只读）、运行目录与 checkpoints/，看不到令牌文件。
+当前为单用户模式（venv 任务与 Agent 同一用户运行）：任务代码仍能读取 Agent 可读的文件（含令牌文件），
+hello 能力里如实声明 isolation=single_user（task_isolation()）；控制面据此禁止把该服务器设为全平台共享（计划决策 5）。
+
+暂停（单机 SIGSTOP / docker pause / 分布式 crawlo cluster pause）：暂停期间本地运行超时冻结（paused_total 不计入），
+心跳照常上报 state=paused 与 paused_s；暂停上限由控制面（RUN_PAUSE_MAX_SECONDS）判定并下发 stop，
+Agent 收到 stop 时先恢复（SIGCONT / docker unpause）再终止。见 docs/designs/agent-protocol-v1.md「暂停语义」。
 """
 from __future__ import annotations
 
@@ -1097,6 +1103,9 @@ class Run:
             item["worker_id"] = self.worker_id
         if self.meta.get("pid"):
             item["pid"] = int(self.meta["pid"])
+        if st == "paused" and self.meta.get("paused_since"):
+            # 增量字段（旧控制面忽略）：本次暂停已持续的秒数
+            item["paused_s"] = max(0, int(time.time() - float(self.meta["paused_since"])))
         return item
 
     @property
@@ -1378,10 +1387,18 @@ class Agent:
         self.claim_wake.set()
 
     # ---------------- hello / heartbeat ----------------
+    @staticmethod
+    def task_isolation() -> str:
+        """任务进程相对 Agent 的隔离方式（如实上报，计划 5.3）。
+
+        本版本不切换用户：venv 任务以 Agent 自身的 uid 运行，能读到 Agent 可读的文件（含节点令牌文件），
+        因此恒为 single_user。将来支持以专用任务用户运行（setuid / systemd DynamicUser）时返回 dual_user。"""
+        return "single_user"
+
     def capabilities(self) -> dict:
         runtimes = ["venv"]
         caps: Dict[str, Any] = {"runtimes": runtimes, "pythons": sorted(self.pythons, key=lambda v: tuple(
-            int(x) for x in v.split("."))), "isolation": "single_user", "dual_user": False,
+            int(x) for x in v.split("."))), "isolation": self.task_isolation(), "dual_user": self.task_isolation() == "dual_user",
             "cgroup_v2": os.path.exists("/sys/fs/cgroup/cgroup.controllers"),
             "process_groups": True, "pause": "cluster_or_sigstop", "agent_protocol": PROTOCOL_VERSION,
             "modes": ["standalone", "distributed"], "distributed": True}
@@ -2437,7 +2454,7 @@ class Agent:
                     run.note("已暂停（cluster pause）")
                     run.add_event("paused", {})
             elif killpg(pgid, signal.SIGSTOP):
-                # 单机暂停：进程组 SIGSTOP（协议"待定"第 4 条未定，按 SIGSTOP 实现）
+                # 单机暂停：进程组 SIGSTOP（协议「暂停语义」：超时冻结、心跳报 paused、上限由控制面下发 stop）
                 run.update(state="paused", paused_since=now)
                 run.note("已暂停（SIGSTOP）")
                 run.add_event("paused", {})

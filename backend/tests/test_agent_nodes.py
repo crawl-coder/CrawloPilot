@@ -50,10 +50,14 @@ def test_node_responses_never_contain_token(client, admin_token, user_token, age
 
 
 def test_list_nodes_does_not_wipe_tokens(client, admin_token, agents, db_session):
+    """库里只存令牌哈希（p5_fixes）；列表不改动它"""
+    import hashlib
     from app.models import Node
     client.get(f"{API}/nodes", headers=auth(admin_token))
     db_session.expire_all()
-    assert db_session.get(Node, agents["n1"]["id"]).agent_token == agents["n1"]["agent_token"]
+    node = db_session.get(Node, agents["n1"]["id"])
+    assert node.agent_token is None
+    assert node.agent_token_hash == hashlib.sha256(agents["n1"]["agent_token"].encode()).hexdigest()
 
 
 @pytest.mark.parametrize("method,path_tpl,body", [

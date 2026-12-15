@@ -17,6 +17,9 @@
         <el-select v-model="form.team_id" clearable placeholder="不选 = 全平台共享" style="width: 100%">
           <el-option v-for="t in teams" :key="t.id" :label="t.name" :value="t.id" />
         </el-select>
+        <el-alert v-if="server?.isolation === 'single_user' && !server?.is_local && !form.team_id" type="error"
+                  :closable="false" show-icon style="margin-top: 6px"
+                  title="该服务器为单用户隔离（任务与 Agent 同权限运行：任务代码可读取该服务器上 Agent 可读的文件），不能设为全平台共享，请选择归属团队" />
       </el-form-item>
       <el-form-item label="标签">
         <KeyValueTable v-model="form.labels" key-placeholder="如 region" value-placeholder="如 sh" add-label="标签" />

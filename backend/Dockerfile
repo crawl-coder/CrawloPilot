@@ -1,6 +1,6 @@
 # CrawloPilot 后端镜像
 # 构建上下文为仓库根目录（见 docker-compose.yml 的 x-backend-build），
-# 以便把 agent/crawlo_agent.py 一并放进镜像（一键部署 Agent 时下发）。
+# 以便把 Agent v1 客户端 agent/crawlo_agent_v1.py 一并放进镜像（一键安装 / 一行安装命令时下发）。
 #   docker build -f backend/Dockerfile -t crawlopilot-backend .
 FROM python:3.12-slim
 
@@ -30,9 +30,11 @@ RUN pip install -r requirements.txt
 
 # 代码归 root、对运行用户只读
 COPY backend/ /app/
-# agent_deploy_service 按 <仓库根>/agent/crawlo_agent.py 定位脚本；/app/app/services 上溯三级即 /
+# 旧 Agent（0.2.x，旧协议 /api/v1/nodes/agent/*）脚本：后端已没有任何接口读取或下发它（旧 Agent 只能手工安装），
+# LEGACY_EXECUTORS=false（3.0 默认）时旧协议整体 410，更用不到。保留 COPY 仅供 3.0 过渡期手工取用，3.1 删除。
 COPY agent/crawlo_agent.py /agent/crawlo_agent.py
-# Agent v1 客户端：一行安装 / 一键安装下发（agent_deploy_service.AGENT_V1_SCRIPT、/api/agent/v1/releases）
+# Agent v1 客户端：一行安装 / 一键安装下发（agent_deploy_service 按 <仓库根>/agent/crawlo_agent_v1.py 定位，
+# /app/app/services 上溯三级即 /；AGENT_V1_SCRIPT、/api/agent/v1/releases）
 COPY agent/crawlo_agent_v1.py /agent/crawlo_agent_v1.py
 
 USER appuser

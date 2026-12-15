@@ -11,7 +11,6 @@ from app.services.docker_service import DockerService
 from app.core.crypto import encrypt_if_plain, decrypt_or_plain
 import logging
 import socket
-import uuid
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +23,22 @@ def encrypt_node_credential(value: Optional[str]) -> Optional[str]:
 def decrypt_node_credential(value: Optional[str]) -> Optional[str]:
     """节点 SSH 凭据读取时解密（兼容加密迁移前的存量明文）"""
     return decrypt_or_plain(value)
+
+
+def hash_agent_token(token: str) -> str:
+    """旧 Agent 令牌的哈希：与 Agent v1 节点令牌同算法（SHA-256 hex，services/agent_v1.sha256_hex）"""
+    from app.services.agent_v1 import sha256_hex
+    return sha256_hex(token)
+
+
+def issue_agent_token(node: Node) -> str:
+    """为旧 Agent 节点签发新令牌：库里只存哈希（明文列置空），返回明文供本次响应展示一次。
+    旧令牌立即失效。调用方负责 commit。"""
+    import secrets
+    token = secrets.token_hex(32)
+    node.agent_token_hash = hash_agent_token(token)
+    node.agent_token = None
+    return token
 
 
 # 人设的维护 / 排空状态：健康检查与旧 Agent 心跳都不覆盖（N3），只有 activate / 退出维护会改回
@@ -83,7 +98,6 @@ class NodeService:
             host=host,
             port=port,
             connect_type=connect_type,
-            agent_token=uuid.uuid4().hex if connect_type == "agent" else None,
             agent_status="offline" if connect_type == "agent" else None,
             ssh_host=ssh_host or host,
             ssh_port=ssh_port or 22,
@@ -98,10 +112,13 @@ class NodeService:
             created_at=cn_now()
         )
         
+        # 旧 Agent 令牌：库里只存哈希；明文挂在实例的临时属性上，由创建接口返回一次
+        plain_token = issue_agent_token(node) if connect_type == "agent" else None
         self.db.add(node)
         self.db.commit()
         self.db.refresh(node)
-        
+        node.plain_agent_token = plain_token
+
         logger.info(f"Created node: {name} (type={connect_type})")
         return node
     

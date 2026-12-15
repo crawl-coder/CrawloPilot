@@ -41,13 +41,8 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:18000',
         changeOrigin: true
-      },
-      // 任务实时日志 WebSocket
-      '/ws': {
-        target: 'ws://127.0.0.1:18000',
-        ws: true,
-        changeOrigin: true
       }
+      // 实时日志改走 SSE（/api/v1/... 事件流，V3 P2），不再有 /ws WebSocket
     }
   }
 })

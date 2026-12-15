@@ -3,6 +3,10 @@
 
 - TASK_RETENTION_DAYS：终态任务记录保留天数（默认 90，0 关闭）
 - DOCKER_IMAGE_KEEP：每个项目保留的任务镜像数量（默认 5，0 关闭）
+
+Docker 镜像 GC 只作用于旧执行器的 Docker 节点（按节点配置的 docker_host / 端口连接）：
+LEGACY_EXECUTORS=false 时直接返回 0、不连接任何旧节点（worker 层也会跳过，这里是双保险）。
+Agent v1 的镜像由 Agent 自己按 --docker-image-keep 回收。
 """
 import logging
 from datetime import timedelta
@@ -47,7 +51,9 @@ def cleanup_task_records() -> int:
 
 
 def cleanup_docker_images() -> int:
-    """清理各在线 Docker 节点上超出保留数量的任务镜像"""
+    """清理各在线旧 Docker 节点上超出保留数量的任务镜像（旧执行器关闭时不做任何事）"""
+    if not settings.LEGACY_EXECUTORS:
+        return 0
     keep = settings.DOCKER_IMAGE_KEEP
     if keep <= 0:
         return 0
@@ -64,7 +70,7 @@ def cleanup_docker_images() -> int:
         ).all()
         for node in nodes:
             try:
-                docker_host = node.docker_host or f"tcp://{node.host}:{node.port or 2375}"
+                docker_host = legacy_docker_host(node)
                 docker = DockerService(docker_host=docker_host)
                 images = docker.list_images()
                 # 按项目分组：crawlo-project-{project_id}-{hash}
@@ -96,6 +102,14 @@ def cleanup_docker_images() -> int:
         return removed_total
     finally:
         db.close()
+
+
+def legacy_docker_host(node: Node) -> str:
+    """旧 Docker 节点的连接地址：优先节点配置的 docker_host，否则 tcp://<host>:<节点端口>
+    （端口为空时才退回 Docker 默认 2375）"""
+    if node.docker_host:
+        return node.docker_host
+    return f"tcp://{node.host}:{int(node.port) if node.port else 2375}"
 
 
 def _image_created(tag: str, images) -> str:

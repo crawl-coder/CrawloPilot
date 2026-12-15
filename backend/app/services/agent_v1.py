@@ -1378,12 +1378,12 @@ def _apply_event(db, run: TaskInstance, ev: dict) -> str:
         db.commit()
         return "ignored"
     if etype == "paused":
-        ok = st == S.RUNNING and run_state.transition(db, rid, {S.RUNNING}, S.PAUSED)
+        ok = st == S.RUNNING and run_state.transition(db, rid, {S.RUNNING}, S.PAUSED, paused_at=cn_now())
         if not ok:
             db.commit()
         return "applied" if ok else "ignored"
     if etype == "resumed":
-        ok = st == S.PAUSED and run_state.transition(db, rid, {S.PAUSED}, S.RUNNING)
+        ok = st == S.PAUSED and run_state.transition(db, rid, {S.PAUSED}, S.RUNNING, paused_at=None)
         if not ok:
             db.commit()
         return "applied" if ok else "ignored"
@@ -1614,7 +1614,7 @@ def _apply_worker_event(db, run: TaskInstance, ev: dict, worker_id: str) -> str:
             changed = True
         if st == S.RUNNING:
             db.flush()
-            ok = run_state.transition(db, rid, {S.RUNNING}, S.PAUSED)
+            ok = run_state.transition(db, rid, {S.RUNNING}, S.PAUSED, paused_at=cn_now())
             return "applied" if ok else "ignored"
         db.commit()
         return "applied" if changed else "ignored"
@@ -1626,7 +1626,7 @@ def _apply_worker_event(db, run: TaskInstance, ev: dict, worker_id: str) -> str:
             changed = True
         if st == S.PAUSED:
             db.flush()
-            ok = run_state.transition(db, rid, {S.PAUSED}, S.RUNNING, desired_state="run")
+            ok = run_state.transition(db, rid, {S.PAUSED}, S.RUNNING, desired_state="run", paused_at=None)
             return "applied" if ok else "ignored"
         db.commit()
         return "applied" if changed else "ignored"

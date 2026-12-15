@@ -33,6 +33,13 @@
     </el-page-header>
 
     <template v-if="server">
+      <!-- 计划 5.3 / 决策 5：单用户隔离如实提示；全平台共享时提示改为团队自有 -->
+      <el-alert v-if="server.isolation === 'single_user'" :type="server.isolation_shared_conflict ? 'error' : 'warning'"
+                :closable="false" show-icon class="row"
+                :title="`单用户隔离：任务与 Agent 同权限运行：任务代码可读取该服务器上 Agent 可读的文件（含节点令牌）`"
+                :description="server.isolation_shared_conflict
+                  ? '该服务器是全平台共享的：单用户隔离不能多团队共用，请在「状态与容量」里指定归属团队（已列入升级待办）'
+                  : '只用于团队自有服务器；需要多团队共用时请改用双用户或 Docker 隔离'" />
       <el-row :gutter="16" class="row">
         <el-col :xs="24" :lg="12">
           <el-card shadow="hover">

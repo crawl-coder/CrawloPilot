@@ -219,6 +219,10 @@ def collect_todos(db, team_ids: Optional[Set[int]], *, platform: bool) -> dict:
                          "suggestion": "旧执行器节点（3.1 删除）：为所在服务器安装 Agent v1，调度与运行改用服务器目标"})
     items.append(_item("servers_without_agent", "仍是旧节点 / 未安装 Agent v1 的服务器",
                        "为服务器安装 Agent v1；旧节点在 3.1 删除", rows))
+    # ②b 单用户隔离却设为全平台共享的服务器（决策 5：任务与 Agent 同权限，不能多团队共用）
+    if platform:
+        from app.services.server_service import single_user_shared_servers_todo
+        items.append(single_user_shared_servers_todo(db))
 
     # ③ host 为空的 Git 凭据（只有管理员能用）
     q = db.query(GitCredential).filter(or_(GitCredential.host.is_(None), GitCredential.host == ""))

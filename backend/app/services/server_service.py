@@ -53,6 +53,41 @@ def validate_labels(labels: Optional[Dict]) -> Optional[Dict[str, str]]:
     return out
 
 
+# 计划 5.3 / 决策 5：Agent 无法以双用户运行任务时退化为单用户（任务与 Agent 同权限，能读到节点令牌等
+# Agent 可读的文件）。单用户的服务器只能给团队自有，不能设为全平台共享（team_id 为空）。
+SINGLE_USER = "single_user"
+SINGLE_USER_SHARE_MESSAGE = ("该服务器的 Agent 为单用户隔离（任务与 Agent 同权限运行，任务代码可读取 Agent 可读的文件，"
+                             "包括节点令牌），不能设为全平台共享；请指定归属团队，或改用双用户 / Docker 隔离后再共享")
+
+
+def server_isolation(server: Server) -> Optional[str]:
+    """Agent 上报的隔离方式（capabilities.isolation：single_user / dual_user）；未注册或未上报为 None"""
+    caps = server.capabilities if isinstance(server.capabilities, dict) else {}
+    value = caps.get("isolation")
+    return str(value) if value else None
+
+
+def is_single_user_shared(server: Server) -> bool:
+    """单用户隔离却是全平台共享（本机服务器除外：只有平台管理员能作为目标）"""
+    return server.team_id is None and not server.is_local and server_isolation(server) == SINGLE_USER
+
+
+def single_user_shared_servers_todo(db) -> Dict[str, Any]:
+    """升级待办项：已是全平台共享、但 Agent 为单用户隔离的服务器（平台级，仅平台管理员可见）。
+
+    返回与 services/governance.collect_todos 中 items 相同的结构，供其接入。"""
+    rows = []
+    for s in db.query(Server).filter(Server.team_id.is_(None)).order_by(Server.id).all():
+        if not is_single_user_shared(s):
+            continue
+        rows.append({"id": s.id, "kind": "server", "name": s.name, "host": s.host, "team_id": None,
+                     "team_name": None, "isolation": server_isolation(s),
+                     "suggestion": "为服务器指定归属团队（单用户隔离不能多团队共用），或改用双用户 / Docker 隔离"})
+    return {"key": "single_user_shared_servers", "title": "单用户隔离却全平台共享的服务器",
+            "suggestion": "单用户模式下任务代码可读取 Agent 可读的文件（含节点令牌），只能用于团队自有服务器：请指定归属团队",
+            "count": len(rows), "items": rows, "platform_only": True}
+
+
 def revoke_tokens(server: Server) -> None:
     """吊销 Agent v1 的节点令牌与未用的注册令牌（disabled 时调用）。之后该 Agent 的请求一律 401，需要重新注册。"""
     server.token_hash = None
@@ -191,6 +226,10 @@ class ServerService:
         server = self.get_server(server_id)
         if not server:
             return None
+        # 单用户隔离的服务器不能改为全平台共享（先校验，避免部分字段已改）
+        if ("team_id" in fields and fields["team_id"] is None and server.team_id is not None
+                and not server.is_local and server_isolation(server) == SINGLE_USER):
+            raise ValueError(SINGLE_USER_SHARE_MESSAGE)
         if "admin_state" in fields and fields["admin_state"] is not None:
             state = fields["admin_state"]
             if state not in ADMIN_STATES:
@@ -314,13 +353,44 @@ class ServerService:
         except Exception:
             return False
 
-    def _probe_docker_system_info(self, host: str) -> Dict[str, Any]:
+    @staticmethod
+    def _docker_endpoint(node: Node, default_host: str):
+        """旧 Docker 通道的 (host, port)：docker_host 为 tcp:// 地址时取其主机与端口，否则用节点 host / port；
+        unix socket（本机）返回 None（无法从控制面探测）"""
+        from urllib.parse import urlparse
+        dh = (node.docker_host or "").strip()
+        if dh:
+            if not dh.startswith(("tcp://", "http://", "https://")):
+                return None
+            u = urlparse(dh)
+            return (u.hostname or node.host or default_host, u.port or (int(node.port) if node.port else 2375))
+        return (node.host or default_host, int(node.port) if node.port else 2375)
+
+    def legacy_probe_targets(self, server: Server, nodes: List[Node]) -> Dict[str, Optional[tuple]]:
+        """旧通道探测目标（附录 N5 / N18：不再写死 22 / 2375，使用节点 / 管理通道配置的端口）。
+
+        - ssh：第一个 SSH 通道的 (ssh_host, ssh_port)；没有 SSH 通道时用管理通道（server_access）的主机与端口；
+        - docker：第一个 Docker 通道的 docker_host / host:port；
+        没有对应通道 → None（不探测）。"""
+        ssh = docker = None
+        for n in nodes:
+            if ssh is None and n.connect_type == "ssh":
+                ssh = (n.ssh_host or n.host or server.host, int(n.ssh_port or n.port or 22))
+            if docker is None and n.connect_type == "docker":
+                docker = self._docker_endpoint(n, server.host)
+        if ssh is None:
+            access = self.get_access(server.id)
+            if access is not None:
+                ssh = (access.host or server.host, int(access.port or 22))
+        return {"ssh": ssh, "docker": docker}
+
+    def _probe_docker_system_info(self, host: str, port: int = 2375) -> Dict[str, Any]:
         """通过开放的 Docker API 采集宿主机系统信息（无需凭据）"""
         import json as _json
         import urllib.request
 
         try:
-            with urllib.request.urlopen(f"http://{host}:2375/info", timeout=5) as r:
+            with urllib.request.urlopen(f"http://{host}:{port}/info", timeout=5) as r:
                 info = _json.loads(r.read() or b"{}")
             return {
                 "os_type": info.get("OSType"),
@@ -329,7 +399,7 @@ class ServerService:
                 "memory_total": info.get("MemTotal"),
             }
         except Exception as e:
-            logger.warning(f"Docker API 系统信息采集失败 {host}:2375: {e}")
+            logger.warning(f"Docker API 系统信息采集失败 {host}:{port}: {e}")
             return {}
 
     def probe_server(self, server_id: int) -> Dict[str, Any]:
@@ -337,8 +407,10 @@ class ServerService:
         探测服务器。
 
         - 已注册 Agent v1 的服务器：不做 TCP 探活（心跳即健康），只按 agent_state 聚合状态；
-        - 其余（只有旧通道）：端口可达性（22/2375）+ 逐通道握手采集系统信息 + 聚合状态。
+        - 其余（只有旧通道）：旧执行器开启时，按通道配置的端口探测可达性 + 逐通道握手采集系统信息 + 聚合状态；
+          旧执行器关闭（LEGACY_EXECUTORS=false）时不连接任何旧通道，只聚合状态并提示安装 Agent v1。
         """
+        from app.core.config import settings
         server = self.get_server(server_id)
         if not server:
             raise ValueError("服务器不存在")
@@ -359,15 +431,31 @@ class ServerService:
                 "message": "已注册 Agent v1：以心跳为准，不做端口探测",
             }
 
-        ports = {
-            "ssh": self._tcp_ping(server.host, 22),
-            "docker": self._tcp_ping(server.host, 2375),
-        }
+        if not settings.LEGACY_EXECUTORS:
+            self.aggregate_server_status(server)
+            return {
+                "server_id": server.id,
+                "ports": None,
+                "legacy_disabled": True,
+                "status": server.status.value if hasattr(server.status, "value") else server.status,
+                "os_type": server.os_type,
+                "os_version": server.os_version,
+                "cpu_cores": server.cpu_cores,
+                "memory_total": server.memory_total,
+                "last_probed_at": server.last_probed_at.isoformat() if server.last_probed_at else None,
+                "message": "旧执行器已关闭（LEGACY_EXECUTORS=false）：不探测旧通道；请为该服务器安装 Agent v1",
+            }
+
+        nodes = self.db.query(Node).filter(Node.server_id == server_id).all()
+        targets = self.legacy_probe_targets(server, nodes)
+        ports: Dict[str, Any] = {}
+        for kind, target in targets.items():
+            ports[kind] = self._tcp_ping(*target) if target else None
+            ports[f"{kind}_port"] = target[1] if target else None
 
         # 逐通道真实握手（复用节点测试逻辑）
         from app.services.node_service import NodeService
         node_service = NodeService(self.db)
-        nodes = self.db.query(Node).filter(Node.server_id == server_id).all()
 
         # 按可信度排序采集系统信息：ssh > docker > agent
         _PRIORITY = {"ssh": 0, "docker": 1, "agent": 2}
@@ -387,7 +475,7 @@ class ServerService:
 
         if len(filled) < 4 and ports.get("docker"):
             try:
-                info = self._probe_docker_system_info(server.host)
+                info = self._probe_docker_system_info(*targets["docker"])
                 for field, val in info.items():
                     if field not in filled and val:
                         setattr(server, field, val)
@@ -566,6 +654,9 @@ class ServerService:
             "team_id": server.team_id,
             "team_name": team_name,
             "is_local": bool(server.is_local),
+            # 任务隔离方式（Agent 上报）：single_user = 任务与 Agent 同权限；None = 未注册 / 未上报
+            "isolation": server_isolation(server),
+            "isolation_shared_conflict": is_single_user_shared(server),
             "admin_state": server.admin_state,
             "agent_state": server.agent_state,
             "agent": {

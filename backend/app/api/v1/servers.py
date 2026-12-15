@@ -670,7 +670,8 @@ async def create_server_node(
             "name": node.name,
             "connect_type": node.connect_type,
             "server_id": server_id,
-            "agent_token": node.agent_token,
+            # 旧 Agent 令牌只在此返回一次（库里只存哈希）
+            "agent_token": getattr(node, "plain_agent_token", None),
             "status": node.status.value if hasattr(node.status, "value") else node.status,
         }
     except ValueError as e:

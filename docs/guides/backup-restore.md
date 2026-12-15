@@ -31,7 +31,7 @@ format=crawlopilot-backup/1
 created_at=2026-12-15T03:00:00+0800
 db_type=mysql
 db_name=crawlopilot
-alembic_version=p5_governance
+alembic_version=p5_fixes
 credential_key_fingerprint=3f2a9c0d1b7e
 file database.sql.gz 1834221 9b0c…（SHA-256）
 file uploads.tar.gz 52377410 5e1f…

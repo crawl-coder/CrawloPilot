@@ -39,4 +39,7 @@ export function activateNode(nodeId) {
   return request.post(`/nodes/${nodeId}/activate`)
 }
 
-// 获取节点容器列表
+// 轮换旧 Agent 令牌（库里只存哈希，新令牌只在本次响应返回一次，旧令牌立即失效）
+export function rotateAgentToken(nodeId) {
+  return request.post(`/nodes/${nodeId}/agent-token/rotate`)
+}

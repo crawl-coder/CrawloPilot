@@ -39,12 +39,13 @@ def _make_p4_db(tmp_path):
     return engine
 
 
-def test_p5_governance_is_head_and_adds_columns(tmp_path):
+def test_p5_governance_adds_columns(tmp_path):
     from alembic.script import ScriptDirectory
-    assert ScriptDirectory.from_config(migrate.alembic_config()).get_current_head() == "p5_governance"
+    # p5_fixes 之后 head 不再是 p5_governance；这里只验证 p5_governance 本身
+    assert ScriptDirectory.from_config(migrate.alembic_config()).get_revision("p5_governance") is not None
     engine = _make_p4_db(tmp_path)
     assert not ({"paused_reason", "paused_at"} & _cols(engine))
-    _upgrade(engine)
+    _upgrade(engine, "p5_governance")
     assert {"paused_reason", "paused_at"} <= _cols(engine)
     with engine.connect() as conn:
         row = conn.execute(sa.text("SELECT enabled, paused_reason, paused_at FROM schedule WHERE id = 1")).one()
@@ -53,8 +54,8 @@ def test_p5_governance_is_head_and_adds_columns(tmp_path):
 
 def test_p5_governance_downgrade_and_upgrade_again(tmp_path):
     engine = _make_p4_db(tmp_path)
-    _upgrade(engine)
+    _upgrade(engine, "p5_governance")
     _downgrade(engine, "p4_runtime")
     assert not ({"paused_reason", "paused_at"} & _cols(engine))
-    _upgrade(engine)
+    _upgrade(engine, "p5_governance")
     assert {"paused_reason", "paused_at"} <= _cols(engine)

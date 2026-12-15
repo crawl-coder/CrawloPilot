@@ -211,10 +211,16 @@
   "pythons": ["3.10", "3.11"],     // 可用的 Python 版本
   "docker_version": "26.1.4",      // 无 Docker 时省略
   "browsers": ["chromium"],        // 浏览器能力（P2 不参与匹配）
-  "dual_user": true,               // 是否以"守护用户 + 任务用户"双用户运行（计划 5.3）
+  "isolation": "single_user",      // 任务隔离：single_user（任务与 Agent 同权限）| dual_user（守护用户 + 任务用户）
+  "dual_user": false,              // 与 isolation == "dual_user" 一致（兼容字段，计划 5.3）
   "cgroup_v2": true
 }
 ```
+
+`isolation` 必须如实上报（Agent 1.0.x 不切换用户，恒为 `single_user`）。控制面据此：服务器列表 / 详情返回 `isolation`
+与 `isolation_shared_conflict`；单用户隔离的服务器**不能设为全平台共享**（`PATCH /servers/{id}/admin` 把 `team_id`
+改为 null 时 400，本机服务器除外）；已共享的列入升级待办 `single_user_shared_servers`（计划决策 5）。
+单用户模式下节点令牌文件（`<data-dir>/token`，0600）虽在任务运行目录之外、也不进任务环境变量，但任务代码仍可读到。
 
 `RunReport`：
 
@@ -225,6 +231,7 @@
 | `state` | `preparing` \| `running` \| `paused` \| `stopping` \| `exited` | 是 | Agent 侧状态；`exited` = 进程已结束、事件或日志还没传完 |
 | `pid` | int | 否 | 进程组 leader |
 | `log_offset` | int ≥0 | 否 | 已被服务端确认的日志 offset（仅诊断用） |
+| `paused_s` | int ≥0 | 否 | `state=paused` 时本次暂停已持续的秒数（增量字段，仅诊断；暂停上限以控制面 `paused_at` 为准，见 9.4） |
 
 响应（hello 与 heartbeat 相同的"控制响应"）：
 
@@ -632,8 +639,8 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 |---|---|---|
 | `stop` | 运行处于 STOPPING（用户停止） | 对进程组发 SIGTERM（Crawlo 以 `shutdown` 关闭，按配置保存检查点）；`grace_s` 后仍未退出则 SIGKILL；退出后发 `finished`（`stopped=true`）。`checkpoint=true`（运行 `desired_state=stop_checkpoint`，即"停止并保留断点"）时 Agent 额外收到可选字段 `"signal": "SIGINT"`：venv 对进程组发 SIGINT、docker 执行 `docker kill -s INT <cid>`，宽限期满仍不退则 SIGKILL；旧 Agent 忽略 `signal` 字段仍按原逻辑发 SIGTERM（Crawlo 1.8 对 SIGINT / SIGTERM 都触发优雅关闭） |
 | `kill` | STOPPING 已超过 `grace_s + heartbeat_interval_s` 仍未结束 | 立即 SIGKILL 进程组（cgroup 可用时整组清理）；发 `finished`（`stopped=true`） |
-| `pause` | RUNNING 且 `desired_state=pause` | 分布式：`crawlo cluster pause`；单机：见"待定"。成功后发 `paused` 事件 |
-| `resume` | PAUSED 且 `desired_state=run` | 分布式：`crawlo cluster resume`；单机：见"待定"。成功后发 `resumed` 事件 |
+| `pause` | RUNNING 且 `desired_state=pause` | 单机 venv：进程组 SIGSTOP；单机 docker：`docker pause`（分布式走 `cluster` 指令）。成功后发 `paused` 事件。语义见 9.4 |
+| `resume` | PAUSED 且 `desired_state=run` | 单机 venv：进程组 SIGCONT；单机 docker：`docker unpause`。成功后发 `resumed` 事件 |
 | `cluster` | 分布式运行（V3 P4 增量）：由 `desired_state` 推导 | `action`: `pause`（RUNNING 且 desired_state=pause）\| `resume`（PAUSED 且 desired_state=run）\| `shutdown`（STOPPING）；可选 `state`。Agent 执行 `crawlo cluster <action> <project> <spider> --redis-url <spec.cluster.redis_url>`，`shutdown` 后同时对本地进程组发 SIGTERM；成功后发 `paused` / `resumed` / `finished(stopped=true)` 事件 |
 
 - `id` 格式 `<type>:<run_id>:<attempt>:<desired_state 变更时间戳>`；分布式命令带 `worker_id` 字段，
@@ -678,6 +685,20 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 因此 Agent 必须在**每一次** hello / heartbeat 里列出本机**全部**未丢弃的运行，包括刚领到的（accepted 已发出）和已退出但事件 / 日志没传完的（`exited`）。
 
 ---
+
+### 9.4 暂停语义（单机 SIGSTOP 保留，计划修订决策 3）
+
+单机暂停保留（进程组 SIGSTOP / `docker pause`）；分布式暂停走 `crawlo cluster pause`（不发信号，避免 failover，C8）。规则：
+
+| 方面 | 规则 |
+|---|---|
+| 本地运行超时（`limits.timeout_s`） | 暂停期间**冻结**：Agent 记 `paused_since`，恢复时累加到 `paused_total`，超时按"运行时长 − 暂停时长"判定；恢复后继续计时 |
+| 心跳上报 | 暂停期间心跳照常发送，`runs[]` 里该运行 `state=paused`（附 `paused_s`）；对账把它当作在跑的运行（刷新 `last_heartbeat_at`），**不**因暂停期间没有日志 / 统计输出判失联 |
+| 控制面状态 | `paused` 事件 → PAUSED，写 `task_instance.paused_at`；`resumed` 事件 → RUNNING，清空 `paused_at` |
+| Agent 失联 | 与运行中相同：服务器离线超过 `AGENT_LOST_GRACE_SECONDS` → 其上 PAUSED 运行判 LOST（`server_lost`）；对账连续未上报 → LOST（`agent_missing`） |
+| 暂停上限 | `RUN_PAUSE_MAX_SECONDS`（默认 86400 = 24 h，0 = 不限）：reaper 发现 v1 运行 PAUSED 超过上限（起点 `paused_at`，旧数据退回 `desired_state_at`）→ 转 STOPPING（`desired_state=stop`，`error_message` 说明原因，事件 `reason=pause_timeout`），随心跳下发 `stop`（分布式为 `cluster shutdown`）；之后按 STOPPING 宽限期收敛 |
+| 停止暂停中的运行 | Agent 收到 `stop` / `kill` 时先 SIGCONT / `docker unpause` 再发终止信号，保证进程能处理信号 |
+| 旧执行面 | 旧本地执行器的暂停同样写 `paused_at`，但不受暂停上限约束（3.1 删除） |
 
 ## 10. 失联、排空与服务器状态
 
@@ -741,6 +762,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | `AGENT_SUCCESS_REASONS` | `finished,closespider_*` | 正常结束原因 |
 | `RUN_STOP_GRACE_SECONDS` | 60 | STOPPING 宽限；stop 指令的 `grace_s` = 其一半（至少 5） |
 | `RUN_PREPARE_TIMEOUT_SECONDS` | 900 | 准备超时 |
+| `RUN_PAUSE_MAX_SECONDS` | 86400 | 暂停上限（见 9.4）；超过由控制面下发 stop；0 = 不限 |
 
 ---
 
@@ -758,7 +780,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 
 | 旧（`/api/v1/nodes/agent/*`，`agent/crawlo_agent.py` 0.2.x） | v1（`/api/agent/v1/*`） |
 |---|---|
-| 令牌明文存在 `node.agent_token`，逐个常量时间比较 | 节点令牌只存哈希，前缀查行；注册令牌一次性；可轮换 |
+| 令牌明文存在 `node.agent_token`，逐个常量时间比较（P5 修复起只存 SHA-256 `node.agent_token_hash`，见下） | 节点令牌只存哈希，前缀查行；注册令牌一次性；可轮换 |
 | `register` 用令牌换 `node_id`，之后每个请求带 `node_id` | enroll 一次；之后令牌即身份 |
 | `heartbeat` 只有资源，与运行无关 | heartbeat 带本机全部运行与指令确认；响应带指令、kill_runs、排空 |
 | `GET /tasks?long_poll=1`：实际只挂 1 秒（N1），每次轮询持有 DB 连接 | `POST /runs/claim` 长轮询 ≤25 s，等待期间不持有连接 |
@@ -780,7 +802,11 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
    安装布局（与 Agent 客户端的约定）：`/opt/crawlo-agent/crawlo_agent_v1.py`，systemd `crawlo-agent-v1.service`（`User=crawlo-agent`、`KillMode=process`），
    `ExecStart=<python3> /opt/crawlo-agent/crawlo_agent_v1.py --server <URL> --state-dir /var/lib/crawlo-agent --enroll-token-file /var/lib/crawlo-agent/enroll_token`；
    注册令牌文件 0600，Agent enroll 成功后应删除它并把节点令牌写入 state-dir（0600），命令行不出现任何令牌。
-4. 全部机器升级完成后（P2 末）删除旧接口与 `node.agent_token`。
+4. 3.0 起旧接口受 `LEGACY_EXECUTORS` 控制：为 false（默认）时 `/api/v1/nodes/agent/*` 全部返回 **410 Gone**（提示安装 Agent v1），
+   旧节点的测试连接 / 健康检查 / 激活接口 410，`GET /nodes/{id}/containers` 返回空列表并标 `deprecated`；节点列表、详情、删除保留（升级待办）。
+5. 迁移 `p5_fixes`：旧令牌回填为 `node.agent_token_hash`（SHA-256 hex，与 v1 `server.token_hash` 同算法）后清空明文列；
+   旧接口鉴权比对哈希，创建 / 轮换只在响应里返回一次明文。回滚该迁移无法恢复明文：回滚后需对每个旧 Agent 节点"轮换令牌"并重新配置。
+6. 3.1 删除旧接口、`node.agent_token` 与 `node.agent_token_hash`。
 
 ---
 
@@ -793,7 +819,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | 1 | 创建运行时如何写 `server_id` / 目标（指定服务器、标签、任意） | **已定（服务器合并）**：`POST /api/v1/runs` 写 `target`；指定服务器同时写 `server_id`；标签 / 任意留空、领取时回填。旧入口与调度经同一服务 | — |
 | 2 | 结束原因缺失（无统计记录）时的成败 | 只看退出码（0 = 成功） | 严格模式：缺失即 FAILED（等 Crawlo 侧"错误时非零退出"落地后再收紧，计划第 10 节第 1、2 项） |
 | 3 | `closespider_errorcount` 是否算成功 | 按默认集合 `closespider_*` 算成功 | 从默认集合剔除（改 `AGENT_SUCCESS_REASONS`） |
-| 4 | 单机模式的 pause / resume | 服务端照常下发 pause / resume；计划决策 3 删除单机暂停 | Agent 对单机运行确认指令但不暂停、不发 `paused`（运行保持 RUNNING，因已确认不再重发）；或协议增加"拒绝确认"（acks 改为对象 `{id, result: "rejected"}`） |
+| 4 | 单机模式的 pause / resume | **已定（P5 修复）**：保留单机 SIGSTOP / `docker pause`，语义见 9.4（超时冻结、心跳报 paused、`RUN_PAUSE_MAX_SECONDS` 上限由控制面下发 stop） | — |
 | 5 | Docker 运行时的选择 | P2 一律 `venv`；`limits.memory/cpus` 只作尽力限制 | 按项目 / 爬虫配置选择 `runtime.kind=docker`，能力匹配 `capabilities.runtimes`，镜像字段 |
 | 6 | crawlo 版本钉住来源 | `runtime.crawlo_version` 取运行记录的 `crawlo_version`（目前通常为 null） | 平台设置统一钉住，项目可覆盖（计划 5.4） |
 | 7 | Python 版本匹配 | 不参与领取匹配，`runtime.python` 为 null | 项目声明 Python 版本，按 `capabilities.pythons` 匹配 |

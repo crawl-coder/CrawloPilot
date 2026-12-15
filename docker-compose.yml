@@ -121,8 +121,10 @@ services:
       retries: 3
       start_period: 20s
 
-  # 调度进程（同一镜像，不提供 HTTP）：APScheduler + MySQL 选主锁 + 每 15 秒从 DB 增量同步调度定义；
-  # 运行回收（reaper）、代码包回收、节点健康检查、任务日志清理、数据治理。只运行一个副本。
+  # 调度进程（同一镜像，不提供 HTTP）：调度引擎按数据库 schedule.next_fire_at 每 SCHEDULER_TICK_INTERVAL_SECONDS（默认 5）秒
+  # 触发（无 APScheduler 内存 job、无选主锁；MySQL 上 FOR UPDATE SKIP LOCKED + 条件 UPDATE + 唯一键防重复触发，reaper 用 GET_LOCK 单活）；
+  # 运行回收（reaper）、代码包回收、告警引擎、任务日志清理、数据治理、旧执行器关闭时的调度自动暂停
+  # （旧节点健康检查 / 旧 Docker 镜像清理仅在 LEGACY_EXECUTORS=true 时运行）。建议只运行一个副本。
   # 需要 uploads 卷：调度触发时打包爬虫代码、回收代码包 / 日志 / 工作目录。
   scheduler:
     build: *backend-build
@@ -148,7 +150,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     healthcheck:
-      # 进程存活 + 心跳文件（每轮同步写入，含是否为选主的主实例）不超过 60 秒
+      # 进程存活 + 心跳文件（调度循环每轮写入）不超过 max(30, 3 × 调度周期) 秒
       test: ["CMD", "python", "-m", "app.worker", "--healthcheck"]
       interval: 30s
       timeout: 10s

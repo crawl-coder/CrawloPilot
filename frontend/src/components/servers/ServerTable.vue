@@ -5,6 +5,10 @@
         <div class="name">
           {{ row.name }}
           <el-tag v-if="row.is_local" size="small" effect="plain">本机</el-tag>
+          <el-tooltip v-if="row.isolation === 'single_user'" placement="top"
+                      content="任务与 Agent 同权限运行：任务代码可读取该服务器上 Agent 可读的文件">
+            <el-tag size="small" :type="row.isolation_shared_conflict ? 'danger' : 'warning'" effect="plain">单用户</el-tag>
+          </el-tooltip>
         </div>
         <div class="sub mono">{{ row.host }}<span v-if="row.region"> · {{ row.region }}</span></div>
       </template>

@@ -199,6 +199,9 @@ class Settings(BaseSettings):
     RUN_QUEUE_TIMEOUT_SECONDS: int = 600       # 排队（未领取）超过该时长判 FAILED(no_capacity)；0 关闭
     RUN_PREPARE_TIMEOUT_SECONDS: int = 900     # 准备阶段（已领取未启动）超过该时长判 FAILED(prepare_timeout)；0 关闭
     RUN_STOP_GRACE_SECONDS: int = 60           # STOPPING 宽限期：之后有心跳判 CANCELLED，无心跳判 LOST
+    # 单机 / 分布式暂停（PAUSED）的上限：超过后由控制面下发 stop（reaper，仅 Agent v1 运行）。0 = 不限。
+    # 暂停期间本地运行超时冻结、Agent 心跳照常上报 paused，见 docs/designs/agent-protocol-v1.md「暂停语义」
+    RUN_PAUSE_MAX_SECONDS: int = 86400
 
     # V3 P1 代码版本与工作目录（app/services/code_revision.py）
     CODE_REVISION_RETENTION_DAYS: int = 30     # 非最新、无活跃运行引用的版本超过该天数未使用则回收代码包；0 关闭

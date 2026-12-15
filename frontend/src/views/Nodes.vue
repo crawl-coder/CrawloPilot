@@ -28,6 +28,9 @@
       <template v-if="tab === 'servers'">
         <el-alert v-if="upgradeCount" type="warning" show-icon :closable="false" class="upgrade-alert"
                   :title="`${upgradeCount} 台服务器还在使用旧 Agent / 旧通道，需要安装或升级 Agent v1（旧执行器 3.1 删除）`" />
+        <el-alert v-if="singleUserCount" type="warning" show-icon :closable="false" class="upgrade-alert"
+                  :title="`${singleUserCount} 台服务器为单用户隔离（标「单用户」）：任务与 Agent 同权限运行：任务代码可读取该服务器上 Agent 可读的文件`"
+                  :description="sharedConflictCount ? `其中 ${sharedConflictCount} 台是全平台共享的，单用户隔离不能多团队共用，请指定归属团队` : ''" />
         <div class="toolbar">
           <el-input v-model="filters.keyword" placeholder="搜索名称 / 地址" clearable style="width: 220px" @change="reload">
             <template #prefix><el-icon><Search /></el-icon></template>
@@ -92,6 +95,8 @@ const showBatch = ref(false)
 const filters = reactive({ keyword: '', admin_state: '', agent_state: '' })
 
 const upgradeCount = computed(() => servers.value.filter((s) => s.legacy?.needs_upgrade).length)
+const singleUserCount = computed(() => servers.value.filter((s) => s.isolation === 'single_user').length)
+const sharedConflictCount = computed(() => servers.value.filter((s) => s.isolation_shared_conflict).length)
 const countBy = (state) => servers.value.filter((s) => s.agent_state === state).length
 
 const load = async () => {

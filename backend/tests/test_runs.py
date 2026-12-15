@@ -63,7 +63,7 @@ def run_factory(db_session, make_spider):
 @pytest.fixture
 def agent_node(db_session):
     node = Node(name="agent-p1", host="10.0.0.7", connect_type="agent", status=NodeStatus.ONLINE,
-                agent_token="agent-p1-token")
+                agent_token_hash=hashlib.sha256(("agent-p1-token").encode()).hexdigest())
     db_session.add(node)
     db_session.commit()
     return node
@@ -86,7 +86,8 @@ def code_spider(make_spider, upload_dir):
 
 
 def _agent_headers(node):
-    return {"Authorization": f"Bearer {node.agent_token}"}
+    # 库里只存哈希（p5_fixes）：明文即 agent_node 夹具里算哈希用的令牌
+    return {"Authorization": "Bearer agent-p1-token"}
 
 
 # ---------------------------------------------------------------------------

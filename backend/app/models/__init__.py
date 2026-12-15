@@ -560,6 +560,7 @@ class TaskInstance(Base):
     status = Column(Enum(TaskStatus), default=TaskStatus.PENDING)
     desired_state = Column(String(16), nullable=False, default="run", server_default="run")  # run|pause|stop
     desired_state_at = Column(DateTime, nullable=True)  # desired_state 最近一次变更时间（STOPPING 宽限期起点）
+    paused_at = Column(DateTime, nullable=True)  # 本次进入 PAUSED 的时间（恢复后清空；RUN_PAUSE_MAX_SECONDS 起点）
     finish_reason = Column(String(64), nullable=True)  # Crawlo 关闭原因 / 平台判定原因
     failure_class = Column(String(32), nullable=True)  # no_capacity|env_error|heartbeat_lost|...（见 run_state）
     exit_code = Column(Integer, nullable=True)
@@ -966,7 +967,10 @@ class Node(Base):
     agent_version = Column(String(32))  # Agent 版本号
     protocol_version = Column(Integer, default=0)  # Agent 协议版本号（递增整数）
     agent_status = Column(String(16), default="offline")  # agent 状态
-    agent_token = Column(String(64), nullable=True, index=True)  # Agent 注册令牌
+    # 旧 Agent 令牌明文列：p5_fixes 起不再写入（迁移回填哈希后清空），3.1 删除
+    agent_token = Column(String(64), nullable=True, index=True)
+    # 旧 Agent 令牌的 SHA-256 hex（与 Agent v1 server.token_hash 同算法）；明文只在创建 / 轮换时返回一次
+    agent_token_hash = Column(String(64), nullable=True, index=True)
     server_id = Column(BigInteger, ForeignKey("server.id"), nullable=True, index=True)
     public_ip = Column(String(64))      # 公网 IP
     private_ip = Column(String(64))     # 内网 IP

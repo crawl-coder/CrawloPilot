@@ -10,7 +10,11 @@ Agent 节点控制端 API
 - logs      实时上报日志
 - status    查询任务状态（含停止标记）
 
-认证方式：node_id + token（agent 专用，不依赖用户 JWT）
+认证方式：node_id + token（agent 专用，不依赖用户 JWT）；库里只存令牌的 SHA-256（node.agent_token_hash，
+与 Agent v1 同算法），鉴权比对哈希。
+
+弃用：旧执行器关闭（LEGACY_EXECUTORS=false，3.0 默认）时本路由全部返回 410 Gone，提示为服务器安装 Agent v1。
+3.1 删除。
 """
 
 import hmac
@@ -29,11 +33,26 @@ from app.core.audit import no_audit
 from app.core.database import get_db
 from app.models import Node, NodeStatus, TaskInstance, TaskStatus, DeployMode
 from app.services import run_state
+from app.services.node_service import hash_agent_token
 from app.core.permissions import requires, AGENT_TOKEN
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/nodes/agent", tags=["Agent节点"])
+LEGACY_AGENT_GONE_MESSAGE = (
+    "旧 Agent 协议已停用（LEGACY_EXECUTORS=false）：请为该服务器安装 Agent v1"
+    "（服务器详情 → 安装 Agent，或一行安装命令），或设 LEGACY_EXECUTORS=true（3.1 移除）"
+)
+
+
+def legacy_agent_gate() -> None:
+    """旧执行器关闭时旧 Agent 协议整体 410（路由级依赖，先于鉴权与业务逻辑）"""
+    from app.services.run_service import legacy_executors_enabled
+    if not legacy_executors_enabled():
+        raise HTTPException(status_code=410, detail=LEGACY_AGENT_GONE_MESSAGE)
+
+
+router = APIRouter(prefix="/nodes/agent", tags=["Agent节点（旧协议，弃用）"],
+                   dependencies=[Depends(legacy_agent_gate)])
 
 # 任务日志目录（与本地/SSH/Docker 执行器共用：项目根 uploads/_task_logs）
 LOGS_DIR = Path(settings.UPLOAD_DIR) / "_task_logs"
@@ -80,22 +99,20 @@ class AgentLogs(BaseModel):
 
 # ==================== 工具 ====================
 
-def _token_equal(expected: Optional[str], given: Optional[str]) -> bool:
-    """常量时间比较令牌；任一方为空都视为不匹配"""
-    if not expected or not given:
+def _token_matches(node: Optional[Node], given: Optional[str]) -> bool:
+    """令牌是否匹配节点：比对 SHA-256（常量时间）；任一方为空都视为不匹配"""
+    if node is None or not node.agent_token_hash or not given:
         return False
-    return hmac.compare_digest(expected.encode("utf-8"), given.encode("utf-8"))
+    return hmac.compare_digest(node.agent_token_hash.encode("ascii"), hash_agent_token(given).encode("ascii"))
 
 
 def _get_node_by_token(db: Session, token: str) -> Optional[Node]:
-    """按令牌找 Agent 节点：逐个常量时间比较，不用 SQL 等值查询（避免基于耗时的猜测）"""
+    """按令牌找 Agent 节点：按哈希等值查询（库里只有哈希，查询耗时不泄露明文）"""
     if not token:
         return None
-    matched = None
-    for node in db.query(Node).filter(Node.connect_type == "agent", Node.agent_token.isnot(None)).all():
-        if _token_equal(node.agent_token, token):
-            matched = node
-    return matched
+    node = db.query(Node).filter(Node.connect_type == "agent",
+                                 Node.agent_token_hash == hash_agent_token(token)).first()
+    return node if _token_matches(node, token) else None
 
 
 def _extract_token(request: Request) -> Optional[str]:
@@ -112,7 +129,7 @@ def _extract_token(request: Request) -> Optional[str]:
 
 def _validate_agent(db: Session, node_id: int, token: str) -> Node:
     node = db.query(Node).filter(Node.id == node_id).first()
-    if not node or node.connect_type != "agent" or not _token_equal(node.agent_token, token):
+    if not node or node.connect_type != "agent" or not _token_matches(node, token):
         raise HTTPException(status_code=401, detail="Agent 认证失败")
     return node
 

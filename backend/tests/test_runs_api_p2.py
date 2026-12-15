@@ -4,6 +4,7 @@
 标签匹配；团队可见性与权限；排空 / 停用的服务器；LEGACY_EXECUTORS 关闭；旧入口转调；重试沿用目标；
 调度 target；列表筛选与关联名称；详情字段与环境变量脱敏。
 """
+import hashlib
 import pytest
 
 from conftest import API, auth
@@ -156,7 +157,7 @@ def test_inactive_server_rejected(client, admin_token, make_server, coded_spider
 @pytest.fixture
 def legacy_agent_node(db_session):
     node = Node(name="legacy-agent", host="10.9.9.9", connect_type="agent", status=NodeStatus.ONLINE,
-                agent_token="t" * 32)
+                agent_token_hash=hashlib.sha256(("t" * 32).encode()).hexdigest())
     db_session.add(node)
     db_session.commit()
     return node.id

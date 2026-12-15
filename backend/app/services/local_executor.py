@@ -542,7 +542,8 @@ class LocalExecutor:
             else:
                 os.killpg(pid, signal.SIGSTOP)
             process.status = TaskStatus.PAUSED
-            self._transition(task_id, {TaskStatus.RUNNING}, TaskStatus.PAUSED, desired_state="pause")
+            self._transition(task_id, {TaskStatus.RUNNING}, TaskStatus.PAUSED, desired_state="pause",
+                             paused_at=cn_now())
             logger.info(f"任务 {task_id} 已暂停")
             return True
         except Exception as e:
@@ -559,7 +560,7 @@ class LocalExecutor:
             if sys.platform != 'win32':
                 os.killpg(pid, signal.SIGCONT)
             process.status = TaskStatus.RUNNING
-            self._transition(task_id, {TaskStatus.PAUSED}, TaskStatus.RUNNING, desired_state="run")
+            self._transition(task_id, {TaskStatus.PAUSED}, TaskStatus.RUNNING, desired_state="run", paused_at=None)
             logger.info(f"任务 {task_id} 已恢复")
             return True
         except Exception as e:

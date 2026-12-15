@@ -21,6 +21,14 @@
 
   上表第 1 行"单任务心跳超期 → LOST"不作用于 v1 运行；STOPPING 宽限期只作用于服务器在线的 v1 运行
   （服务器离线时等失联宽限期）。reaper 只写 agent_state，不写 admin_state。
+- 暂停（PAUSED，计划修订：单机 SIGSTOP 保留）：
+
+  | 对象 | 条件 | 结果 |
+  |---|---|---|
+  | v1 运行（server_id 非空）PAUSED | 暂停时长（paused_at，旧数据退回 desired_state_at / last_heartbeat_at）超过 RUN_PAUSE_MAX_SECONDS（默认 24h，0 = 不限） | STOPPING（desired_state=stop），由心跳响应下发 stop（Agent 先 SIGCONT 再 SIGTERM；分布式为 cluster shutdown）；之后按 STOPPING 宽限期收敛 |
+
+  暂停中的 v1 运行**不**按"无输出 / 无单任务心跳"判失联（v1 本来就按服务器心跳判定）；服务器失联仍按第 0 步判 LOST。
+  旧执行面（server_id 为空）的暂停不受该上限约束（3.1 删除）。
 - 启动宽限：控制面启动后的前 RUN_HEARTBEAT_TIMEOUT_SECONDS 秒不做心跳类判定（等 Agent 重新连上来上报），
   首轮只处理排队 / 准备超时。原 task_reconciler 的"启动时跑一次"并入这里（首轮）。
 - 多实例：MySQL 上每轮先 `GET_LOCK('crawlopilot_run_reaper', 0)`，拿不到就跳过本轮（单活）；
@@ -81,7 +89,8 @@ def reap_once(db=None, now: Optional[datetime] = None, heartbeat_checks: bool = 
     db = db or SessionLocal()
     now = now or cn_now()
     out: Dict[str, List[int]] = {"lost": [], "queue_timeout": [], "prepare_timeout": [],
-                                 "stop_cancelled": [], "stop_lost": [], "server_offline": [], "server_lost": []}
+                                 "stop_cancelled": [], "stop_lost": [], "server_offline": [], "server_lost": [],
+                                 "pause_expired": []}
     try:
         hb_timeout = settings.RUN_HEARTBEAT_TIMEOUT_SECONDS
         last_seen = _last_seen()
@@ -152,6 +161,22 @@ def reap_once(db=None, now: Optional[datetime] = None, heartbeat_checks: bool = 
                     error_message=f"已请求停止，{grace}s 宽限期内执行器没有确认且没有心跳，判定失联",
                 ):
                     out["stop_lost"].append(rid)
+
+        # 5) 暂停超过上限 → STOPPING（只针对 Agent v1 运行；控制面经心跳响应下发 stop）
+        pause_max = int(settings.RUN_PAUSE_MAX_SECONDS or 0)
+        if pause_max > 0:
+            paused_since = func.coalesce(TaskInstance.paused_at, TaskInstance.desired_state_at,
+                                         TaskInstance.last_heartbeat_at, TaskInstance.created_at)
+            cond = and_(TaskInstance.server_id.isnot(None),
+                        paused_since < now - timedelta(seconds=pause_max))
+            ids = [r for (r,) in db.query(TaskInstance.id).filter(TaskInstance.status == S.PAUSED, cond).all()]
+            for rid in ids:
+                if run_state.transition(
+                    db, rid, {S.PAUSED}, S.STOPPING, where=cond, desired_state="stop",
+                    error_message=f"暂停超过 {pause_max}s（RUN_PAUSE_MAX_SECONDS），平台自动停止",
+                    event={"reason": "pause_timeout"},
+                ):
+                    out["pause_expired"].append(rid)
     finally:
         if own:
             db.close()

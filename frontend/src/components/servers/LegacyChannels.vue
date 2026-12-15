@@ -43,7 +43,7 @@
       <el-table-column v-if="canManage" label="操作" width="230" fixed="right">
         <template #default="{ row }">
           <el-button size="small" link @click="test(row)">测试</el-button>
-          <el-button v-if="row.connect_type === 'agent'" size="small" link type="warning" @click="showToken(row)">令牌</el-button>
+          <el-button v-if="row.connect_type === 'agent'" size="small" link type="warning" @click="rotateToken(row)">轮换令牌</el-button>
           <el-button size="small" link type="primary" @click="openEdit(row)">编辑</el-button>
           <el-button v-if="row.status !== 'online'" size="small" link type="success" @click="act('activate', row)">激活</el-button>
           <el-button size="small" link type="danger" @click="act('delete', row)">删除</el-button>
@@ -87,7 +87,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
-import { activateNode, checkNodesHealth, deleteNode, getNode, getNodes, testNodeConnection, updateNode } from '@/api/node'
+import { activateNode, checkNodesHealth, deleteNode, getNodes, rotateAgentToken, testNodeConnection, updateNode } from '@/api/node'
 import { createServerNode } from '@/api/server'
 import { getStatusText, getStatusType } from '@/utils/format'
 import { relativeTime } from '@/utils/serverState'
@@ -148,12 +148,15 @@ const test = async (row) => {
   }
 }
 
-const showToken = async (row) => {
+// 令牌库里只存哈希，无法再查看：只能轮换（新令牌只显示一次，旧令牌立即失效）
+const rotateToken = async (row) => {
   try {
-    const detail = await getNode(row.id)
-    showAgentTokenDialog({ token: detail.agent_token, serverUrl: window.location.origin, nodeName: row.name, nodeId: row.id })
+    await ElMessageBox.confirm(`轮换旧 Agent「${row.name}」的令牌？旧令牌立即失效，需要把新令牌配置到该机器的旧 Agent 上。`,
+      '轮换令牌', { type: 'warning' })
+    const res = await rotateAgentToken(row.id)
+    showAgentTokenDialog({ token: res.agent_token, serverUrl: window.location.origin, nodeName: row.name, nodeId: row.id })
   } catch (error) {
-    notifyError(error, '获取令牌失败')
+    if (error !== 'cancel') notifyError(error, '轮换令牌失败')
   }
 }
 
