@@ -5,11 +5,15 @@
         <h2>用户管理</h2>
         <span class="page-subtitle">账号、团队归属与审批</span>
       </div>
-      <el-button type="primary" @click="showCreateDialog">
-        <el-icon><Plus /></el-icon>
-        创建用户
-      </el-button>
+      <div class="header-actions">
+        <el-button v-can="'platform:tokens'" @click="showTokens = true">全部 API Token</el-button>
+        <el-button v-can="'platform:users'" type="primary" @click="showCreateDialog">
+          <el-icon><Plus /></el-icon>
+          创建用户
+        </el-button>
+      </div>
     </div>
+    <AllTokensDialog v-model="showTokens" />
 
     <!-- 搜索栏 -->
     <el-card class="users-card cp-animate-in" shadow="never">
@@ -211,8 +215,10 @@ import { getUsers, createUser, updateUser, resetPassword, toggleUserStatus, appr
 import { getTeams, TEAM_ROLE_OPTIONS } from '@/api/team'
 import { formatDateTime } from '@/utils/common'
 import Pagination from '@/components/Pagination.vue'
+import AllTokensDialog from '@/components/users/AllTokensDialog.vue'
 
 const users = ref([])
+const showTokens = ref(false)
 const teams = ref([])
 const loading = ref(false)
 const showUserDialog = ref(false)
@@ -447,6 +453,11 @@ const handleToggleStatus = async (row) => {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+
+.header-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .page-header {

@@ -1,10 +1,7 @@
 import request from './request'
 
-// 监控数据 API（v1 仅保留健康检查与仪表盘）
-export function getHealthStatus() {
-  return request.get('/monitoring/health')
-}
-
-export function getDashboardData() {
-  return request.get('/monitoring/dashboard')
+// 监控数据 API
+// 仪表盘（V3 P5）：{ team_id?, range: '24h' | '7d' | '30d' }，字段见 backend/app/services/dashboard_service.py
+export function getDashboardData(params) {
+  return request.get('/monitoring/dashboard', { params })
 }

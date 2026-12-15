@@ -5,10 +5,6 @@ export function getTeams(params) {
   return request.get('/teams', { params })
 }
 
-export function getTeam(id) {
-  return request.get(`/teams/${id}`)
-}
-
 // 新建团队（平台管理员）：{ name, slug?, description?, owner_id? }
 export function createTeam(data) {
   return request.post('/teams', data)
@@ -37,11 +33,6 @@ export function updateTeamMember(id, userId, role) {
 
 export function removeTeamMember(id, userId) {
   return request.delete(`/teams/${id}/members/${userId}`)
-}
-
-// 角色预设与权限码说明
-export function getTeamRoles() {
-  return request.get('/teams/roles')
 }
 
 export const TEAM_ROLE_OPTIONS = [

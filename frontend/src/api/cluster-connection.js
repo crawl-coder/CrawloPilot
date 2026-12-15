@@ -5,10 +5,6 @@ export function listClusterConnections(params = {}) {
   return request.get('/cluster-connections', { params })
 }
 
-export function getClusterConnection(id) {
-  return request.get(`/cluster-connections/${id}`)
-}
-
 export function createClusterConnection(data) {
   return request.post('/cluster-connections', data)
 }

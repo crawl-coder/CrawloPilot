@@ -167,7 +167,7 @@ const configSummary = (row) => {
   return c.webhook_url || c.url || row.webhook_url || '-'
 }
 
-const canEdit = (row) => canWrite.value && (row.team_id !== null || userStore.isAdmin)
+const canEdit = (row) => (row?.team_id ? userStore.can('alert:write', row.team_id) : userStore.can('platform:alerts'))
 
 const loadChannels = async () => {
   loading.value = true

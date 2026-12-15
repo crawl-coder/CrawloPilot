@@ -1,7 +1,11 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-// Element Plus 组件按需引入（vite.config.js 中的 ElementPlusResolver）；样式仍全量引入
-import 'element-plus/dist/index.css'
+// Element Plus 组件与样式按需引入（vite.config.js 中的 ElementPlusResolver，importStyle: 'css'）。
+// base.css（:root 变量与公共样式）在入口先引入，保证 global.css 的主题覆写排在它之后；
+// 函数式调用（ElMessage / ElMessageBox）不经过模板解析，样式在这里显式引入
+import 'element-plus/theme-chalk/base.css'
+import 'element-plus/es/components/message/style/css'
+import 'element-plus/es/components/message-box/style/css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import { ElMessage } from 'element-plus'
 import App from './App.vue'

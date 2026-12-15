@@ -112,9 +112,3 @@ export function getSpiderTypeColor(type) {
   }
   return map[type] || '#8C8C8C'
 }
-
-export function getScoreColor(score) {
-  if (score >= 80) return '#67C23A'
-  if (score >= 60) return '#E6A23C'
-  return '#F56C6C'
-}

@@ -49,22 +49,22 @@
       </el-table-column>
       <el-table-column label="启用" width="80">
         <template #default="{ row }">
-          <el-switch :model-value="row.enabled" :disabled="!canWrite" @change="toggleRule(row)" />
+          <el-switch :model-value="row.enabled" :disabled="!canEditRule(row)" @change="toggleRule(row)" />
         </template>
       </el-table-column>
       <el-table-column label="静默" width="150">
         <template #default="{ row }">
           <template v-if="isSilenced(row)">
             <el-tag type="info" size="small">剩余 {{ remainingText(row) }}</el-tag>
-            <el-button v-if="canWrite" link size="small" type="primary" @click="doUnsilence(row)">解除</el-button>
+            <el-button v-if="canEditRule(row)" link size="small" type="primary" @click="doUnsilence(row)">解除</el-button>
           </template>
-          <el-button v-else-if="canWrite" link size="small" @click="openSilence(row)">静默</el-button>
+          <el-button v-else-if="canEditRule(row)" link size="small" @click="openSilence(row)">静默</el-button>
           <span v-else class="muted">-</span>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="150" fixed="right">
         <template #default="{ row }">
-          <template v-if="canWrite">
+          <template v-if="canEditRule(row)">
             <el-button size="small" @click="openEdit(row)">编辑</el-button>
             <el-button size="small" type="danger" @click="handleDelete(row)">删除</el-button>
           </template>
@@ -267,6 +267,8 @@ import {
 
 const userStore = useUserStore()
 const canWrite = computed(() => userStore.canAny('alert:write'))
+// 行级：团队规则看所属团队的 alert:write；平台级规则（team_id 为空）需要 platform:alerts
+const canEditRule = (row) => (row?.team_id ? userStore.can('alert:write', row.team_id) : userStore.can('platform:alerts'))
 
 const ruleTypes = [
   { value: 'run_failed', label: '运行失败' },

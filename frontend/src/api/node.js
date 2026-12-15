@@ -14,11 +14,6 @@ export function getNode(nodeId) {
   return request.get(`/nodes/${nodeId}`)
 }
 
-// 创建节点
-export function createNode(data) {
-  return request.post('/nodes', data)
-}
-
 // 更新节点
 export function updateNode(nodeId, data) {
   return request.put(`/nodes/${nodeId}`, data)
@@ -37,11 +32,6 @@ export function deleteNode(nodeId) {
 // 健康检查
 export function checkNodesHealth() {
   return request.post('/nodes/health-check')
-}
-
-// 排空节点
-export function drainNode(nodeId) {
-  return request.post(`/nodes/${nodeId}/drain`)
 }
 
 // 激活节点

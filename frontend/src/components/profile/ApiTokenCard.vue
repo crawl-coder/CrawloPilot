@@ -26,15 +26,20 @@
       <el-table-column label="范围" min-width="180" show-overflow-tooltip>
         <template #default="{ row }">{{ row.scopes?.length ? row.scopes.join(', ') : '与本人权限相同' }}</template>
       </el-table-column>
+      <el-table-column label="创建时间" width="160">
+        <template #default="{ row }">{{ row.created_at ? formatDateTime(row.created_at) : '—' }}</template>
+      </el-table-column>
       <el-table-column label="过期时间" width="160">
         <template #default="{ row }">{{ row.expires_at ? formatDateTime(row.expires_at) : '永不' }}</template>
       </el-table-column>
       <el-table-column label="最近使用" width="160">
-        <template #default="{ row }">{{ row.last_used_at ? formatDateTime(row.last_used_at) : '—' }}</template>
+        <template #default="{ row }">
+          <span :title="row.last_used_ip || ''">{{ row.last_used_at ? formatDateTime(row.last_used_at) : '—' }}</span>
+        </template>
       </el-table-column>
       <el-table-column label="状态" width="80">
         <template #default="{ row }">
-          <el-tag :type="row.revoked_at ? 'info' : 'success'" size="small">{{ row.revoked_at ? '已吊销' : '有效' }}</el-tag>
+          <el-tag :type="tokenState(row).type" size="small">{{ tokenState(row).label }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="80">
@@ -58,7 +63,12 @@
           <el-form-item label="权限范围">
             <el-select v-model="form.scopes" multiple filterable clearable placeholder="不选 = 与本人权限相同"
                        style="width: 100%">
-              <el-option v-for="p in permissionOptions" :key="p.code" :label="`${p.code}（${p.label}）`" :value="p.code" />
+              <el-option-group label="整组（资源:*）">
+                <el-option v-for="g in scopeGroups" :key="g" :label="`${g}:*`" :value="`${g}:*`" />
+              </el-option-group>
+              <el-option-group label="单项权限">
+                <el-option v-for="p in permissionOptions" :key="p.code" :label="`${p.code}（${p.label}）`" :value="p.code" />
+              </el-option-group>
             </el-select>
           </el-form-item>
           <el-form-item label="有效期">
@@ -96,6 +106,7 @@ import { createMyToken, getMyTokens, getPermissionCatalog, revokeMyToken } from 
 import { notifyError } from '@/api/request'
 import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/common'
+import { parseDate } from '@/utils/format'
 
 const userStore = useUserStore()
 const tokens = ref([])
@@ -109,7 +120,16 @@ const form = reactive({ name: '', team_id: null, scopes: [], expires_in_days: 90
 const memberTeams = computed(() => userStore.teams.filter(t => t.role || userStore.isAdmin))
 const permissionOptions = computed(() => (catalog.value.permissions || [])
   .filter(p => userStore.isAdmin || !p.platform))
+// 后端 normalize_scopes 也接受"资源:*"整组通配
+const scopeGroups = computed(() => [...new Set(permissionOptions.value.map(p => p.code.split(':')[0]))])
 const teamName = (id) => userStore.teams.find(t => t.id === id)?.name || `#${id}`
+
+function tokenState(row) {
+  if (row.revoked_at) return { label: '已吊销', type: 'info' }
+  const exp = row.expires_at ? parseDate(row.expires_at) : null
+  if (exp && exp.getTime() < Date.now()) return { label: '已过期', type: 'warning' }
+  return { label: '有效', type: 'success' }
+}
 
 async function load() {
   loading.value = true

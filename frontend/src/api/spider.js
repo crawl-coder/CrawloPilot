@@ -35,34 +35,3 @@ export function deleteSpider(spiderId) {
 export function runSpider(spiderId, data = {}) {
   return request.post(`/spiders/${spiderId}/run`, data)
 }
-
-// 停止爬虫
-export function stopSpider(spiderId) {
-  return request.post(`/spiders/${spiderId}/stop`)
-}
-
-// 获取爬虫文件树（只读；后端返回项目当前版本代码包）
-export function getSpiderFileTree(spiderId, path = '') {
-  return request.get(`/spiders/${spiderId}/files/tree`, {
-    params: { path }
-  })
-}
-
-// 获取爬虫文件内容（只读；后端返回项目当前版本代码包）
-export function getSpiderFileContent(spiderId, path) {
-  return request.get(`/spiders/${spiderId}/files/content`, {
-    params: { path }
-  })
-}
-
-// ==================== Git 只读信息 ====================
-
-// 获取仓库状态（只读；镜像同步项目返回 mirror_sync）
-export function getGitStatus(spiderId) {
-  return request.get(`/spiders/${spiderId}/git/status`)
-}
-
-// 获取分支列表（只读）
-export function getGitBranches(spiderId) {
-  return request.get(`/spiders/${spiderId}/git/branches`)
-}

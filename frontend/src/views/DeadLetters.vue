@@ -135,8 +135,10 @@
         </el-table-column>
         <el-table-column label="操作" width="130">
           <template #default="{ row }">
-            <el-button size="small" link type="primary" @click="openConnDialog(row)">编辑</el-button>
-            <el-button size="small" link type="danger" @click="handleDeleteConn(row)">删除</el-button>
+            <template v-if="canEditConn(row)">
+              <el-button size="small" link type="primary" @click="openConnDialog(row)">编辑</el-button>
+              <el-button size="small" link type="danger" @click="handleDeleteConn(row)">删除</el-button>
+            </template>
           </template>
         </el-table-column>
       </el-table>
@@ -165,6 +167,8 @@ import {
 const userStore = useUserStore()
 const teamOptions = computed(() => userStore.teams || [])
 const canManageConnections = computed(() => userStore.isAdmin || userStore.canAny('credential:write'))
+const canEditConn = (row) => (row?.team_id ? userStore.can('credential:write', row.team_id)
+  : userStore.can('platform:credentials'))
 const canRetry = computed(() => userStore.canAny('task:run'))
 const canDiscard = computed(() => userStore.canAny('task:delete'))
 

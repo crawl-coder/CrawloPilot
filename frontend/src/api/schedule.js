@@ -43,11 +43,6 @@ export function previewSchedule(params) {
   return request.get('/schedules/preview', { params })
 }
 
-// 按已保存调度预览下次运行时间（新引擎）
-export function previewScheduleById(scheduleId, params) {
-  return request.post(`/schedules/${scheduleId}/preview`, params || {})
-}
-
 // 调度触发记录（分页）
 export function getScheduleFires(scheduleId, params) {
   return request.get(`/schedules/${scheduleId}/fires`, { params })

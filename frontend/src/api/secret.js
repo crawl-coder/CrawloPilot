@@ -11,10 +11,6 @@ export function getSecrets(params = {}) {
   return request.get('/secrets', { params })
 }
 
-export function getSecret(id) {
-  return request.get(`/secrets/${id}`)
-}
-
 // { name, value, description?, team_id? | project_id?, is_active? }
 export function createSecret(data) {
   return request.post('/secrets', data)

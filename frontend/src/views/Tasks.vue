@@ -236,7 +236,7 @@
 
 <script setup>
 import { ref, reactive, watch, onMounted, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Refresh } from '@element-plus/icons-vue'
@@ -253,6 +253,7 @@ const taskList = ref([])
 const spiders = ref([])
 const stats = ref(null)
 const router = useRouter()
+const route = useRoute()
 
 // 执行时长展示：结束后用 duration，运行中按 started_at 实时估算（随自动刷新更新）
 const displayDuration = (row) => {
@@ -495,6 +496,10 @@ watch(autoRefresh, (enabled) => {
 })
 
 onMounted(() => {
+  // 仪表盘跳转带 ?status=failed,timeout 等：作为初始状态筛选
+  if (typeof route.query.status === 'string' && route.query.status) {
+    filters.status = route.query.status.split(',').filter(Boolean)
+  }
   loadTasks()
   loadSpiders()
   loadServers()

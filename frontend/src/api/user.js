@@ -9,11 +9,6 @@ export function getUsers(params) {
   return request.get('/users', { params })
 }
 
-// 获取用户详情
-export function getUser(id) {
-  return request.get(`/users/${id}`)
-}
-
 // 创建用户：{ username, password, email?, full_name?, is_superuser?, must_change_password?, teams?: [{team_id, role}] }
 export function createUser(data) {
   return request.post('/users', data)
@@ -22,11 +17,6 @@ export function createUser(data) {
 // 更新用户：{ email?, full_name?, status?, is_superuser?, teams?: [{team_id, role}]（整体替换） }
 export function updateUser(id, data) {
   return request.put(`/users/${id}`, data)
-}
-
-// 停用用户（不物理删除）
-export function deleteUser(id) {
-  return request.delete(`/users/${id}`)
 }
 
 // 重置密码（新密码放请求体）；该用户下次登录必须改密

@@ -22,7 +22,6 @@
 
 /* 统计数字等宽，避免抖动 */
 .el-statistic__content,
-.stat-value,
 .el-descriptions__label {
   font-variant-numeric: tabular-nums;
 }
@@ -32,7 +31,8 @@
 }
 
 /* ==================== Element Plus 主题覆写 ==================== */
-:root {
+/* html:root 比 base.css 的 :root 高一级，避免被按需加载的组件样式里的变量定义覆盖 */
+html:root {
   --el-color-primary: var(--cp-primary);
   --el-color-primary-light-3: var(--cp-primary-light);
   --el-color-primary-light-5: #9dbfff;
@@ -45,37 +45,38 @@
   --el-card-border-radius: var(--cp-radius-md);
 }
 
+/* 组件样式按需加载、可能晚于本文件注入，下面的覆写用 html 前缀提高一级优先级，不依赖加载顺序 */
 /* 卡片统一质感 */
-.el-card {
+html .el-card {
   border: 1px solid var(--cp-border-light);
   box-shadow: var(--cp-shadow-1);
   transition: box-shadow var(--cp-motion-base) var(--cp-ease-out),
               transform var(--cp-motion-base) var(--cp-ease-out);
 }
-.el-card.is-hover-shadow:hover {
+html .el-card.is-hover-shadow:hover {
   box-shadow: var(--cp-shadow-2);
 }
 
 /* 按钮微动效 */
-.el-button {
+html .el-button {
   transition: all var(--cp-motion-fast) var(--cp-ease-out);
 }
-.el-button:active {
+html .el-button:active {
   transform: scale(0.97);
 }
 
 /* 表格行悬浮 */
-.el-table .el-table__row {
+html .el-table .el-table__row {
   transition: background var(--cp-motion-fast) ease;
 }
 
 /* 弹窗入场更顺滑 */
-.el-dialog {
+html .el-dialog {
   border-radius: var(--cp-radius-lg);
 }
 
 /* 标签更精致 */
-.el-tag {
+html .el-tag {
   border-radius: 999px;
   font-weight: 500;
 }
@@ -105,14 +106,6 @@ html.dark {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 0.55);
-}
-
-/* 深色终端滚动条 */
-.log-container::-webkit-scrollbar-thumb {
-  background: rgba(201, 209, 217, 0.25);
-}
-.log-container::-webkit-scrollbar-thumb:hover {
-  background: rgba(201, 209, 217, 0.45);
 }
 
 /* ==================== 页面切换过渡 ==================== */
@@ -149,13 +142,3 @@ html.dark {
 .cp-animate-in:nth-child(2) { animation-delay: 0.05s; }
 .cp-animate-in:nth-child(3) { animation-delay: 0.1s; }
 .cp-animate-in:nth-child(4) { animation-delay: 0.15s; }
-
-/* ==================== 通用工具类 ==================== */
-.cp-card-hover {
-  transition: transform var(--cp-motion-base) var(--cp-ease-out),
-              box-shadow var(--cp-motion-base) var(--cp-ease-out);
-}
-.cp-card-hover:hover {
-  transform: translateY(-3px);
-  box-shadow: var(--cp-shadow-2);
-}

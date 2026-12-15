@@ -1,14 +1,16 @@
 """
 监控数据 API 路由
 """
-from fastapi import APIRouter, Depends
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from datetime import datetime, timedelta
 from app.core.time_utils import cn_now
 
+from app.core.audit import no_audit
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require
-from app.core.permissions import Perm
+from app.core.dependencies import get_current_user, get_principal, require
+from app.core.permissions import Perm, Principal, authorize, mark_denied
 from app.models import User
 import logging
 
@@ -69,58 +71,23 @@ async def get_health_detail(
 
 
 @router.get("/dashboard")
+@no_audit("只读：仪表盘汇总")
 async def get_dashboard_data(
+    team_id: Optional[int] = Query(None, description="只统计该团队；不传 = 调用者可见的全部团队"),
+    range_key: str = Query("24h", alias="range", pattern="^(24h|7d|30d)$",
+                           description="时间范围：24h 按小时分桶，7d / 30d 按天分桶"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    principal: Principal = Depends(get_principal),
 ):
-    """获取 Dashboard 综合数据"""
-    from app.models import Project, TaskInstance, TaskStatus, Node
-    
-    # 项目统计
-    total_projects = db.query(Project).count()
-    
-    # 任务统计
-    total_tasks = db.query(TaskInstance).count()
-    today_tasks = db.query(TaskInstance).filter(
-        TaskInstance.created_at >= cn_now() - timedelta(days=1)
-    ).count()
-    success_rate = 0
-    if total_tasks > 0:
-        success_tasks = db.query(TaskInstance).filter(TaskInstance.status == TaskStatus.SUCCESS).count()
-        success_rate = (success_tasks / total_tasks * 100)
-    
-    # 部署统计：V3 删除。Deploy 表只由已删除的部署模块写入，不再统计，字段固定为 0 以兼容旧前端
-    total_deploys = 0
-    recent_deploys = 0
-    
-    # 节点统计
-    total_nodes = db.query(Node).count()
-    online_nodes = db.query(Node).filter(Node.status == 'online').count()
-    
-    # 容器统计：V3 删除。Container 表同上，不再统计
-    total_containers = 0
-    running_containers = 0
-    
-    return {
-        "projects": {
-            "total": total_projects
-        },
-        "tasks": {
-            "total": total_tasks,
-            "today": today_tasks,
-            "running": db.query(TaskInstance).filter(TaskInstance.status == TaskStatus.RUNNING).count(),
-            "success_rate": round(success_rate, 2)
-        },
-        "deployments": {
-            "total": total_deploys,
-            "recent_7d": recent_deploys
-        },
-        "nodes": {
-            "total": total_nodes,
-            "online": online_nodes
-        },
-        "containers": {
-            "total": total_containers,
-            "running": running_containers
-        }
-    }
+    """仪表盘（V3 P5）：运行汇总与趋势、失败最多的爬虫、长时间未成功的爬虫、服务器 / 调度 / 告警概况、最近运行。
+
+    只统计调用者可见团队的数据（各板块按各自的读权限：task / node / schedule / alert:read）；
+    平台管理员可看全部或按 team_id 过滤。指定的团队看不见时返回 404（与不存在不可区分）。
+    字段说明见 app/services/dashboard_service.py。"""
+    from app.services.dashboard_service import build_dashboard
+
+    authorize(principal, Perm.TASK_READ)
+    if team_id is not None and not principal.has(Perm.TASK_READ, team_id):
+        mark_denied(principal, Perm.TASK_READ, team_id)
+        raise HTTPException(status_code=404, detail="团队不存在")
+    return build_dashboard(db, principal, team_id=team_id, range_key=range_key)

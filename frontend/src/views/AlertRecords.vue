@@ -88,8 +88,8 @@
       </el-table-column>
       <el-table-column v-if="canWrite" label="操作" width="150" fixed="right">
         <template #default="{ row }">
-          <el-button v-if="!row.acknowledged" size="small" type="primary" plain @click="handleAck(row)">确认</el-button>
-          <el-button v-if="row.status !== 'resolved'" size="small" type="success" plain @click="handleResolve(row)">解决</el-button>
+          <el-button v-if="!row.acknowledged && canEditRecord(row)" size="small" type="primary" plain @click="handleAck(row)">确认</el-button>
+          <el-button v-if="row.status !== 'resolved' && canEditRecord(row)" size="small" type="success" plain @click="handleResolve(row)">解决</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -117,6 +117,7 @@ import {
 
 const userStore = useUserStore()
 const canWrite = computed(() => userStore.canAny('alert:write'))
+const canEditRecord = (row) => (row?.team_id ? userStore.can('alert:write', row.team_id) : userStore.can('platform:alerts'))
 const teamOptions = computed(() => userStore.teams || [])
 
 const records = ref([])

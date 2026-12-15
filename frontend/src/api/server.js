@@ -27,18 +27,6 @@ export function deleteServer(id) {
   return request.delete(`/servers/${id}`)
 }
 
-export function probeServer(id) {
-  return request.post(`/servers/${id}/probe`)
-}
-
-export function enterMaintenance(id) {
-  return request.post(`/servers/${id}/maintenance`)
-}
-
-export function recoverServer(id) {
-  return request.post(`/servers/${id}/recover`)
-}
-
 // 批量安装 Agent v1：每台创建一个后台作业，立即返回作业 ID
 export function batchDeployAgent(data) {
   return request.post('/servers/batch-deploy-agent', data)
