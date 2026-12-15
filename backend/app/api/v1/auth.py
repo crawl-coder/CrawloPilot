@@ -13,7 +13,7 @@ from app.core.dependencies import ApiError, get_current_user_optional, get_princ
 from app.core.permissions import Perm, Principal, normalize_scopes
 from app.core.security import get_password_hash, verify_password
 from app.core.time_utils import cn_now
-from app.models import ApiToken, LoginLog, Team, User, UserStatus
+from app.models import ApiToken, GitCredential, LoginLog, Team, User, UserStatus
 from app.schemas.user import (
     ApiTokenCreate, ApiTokenCreated, ApiTokenOut, ChangePasswordRequest, GitCredentialInfo,
     GitCredentialPayload, ProfileUpdate, RegisterRequest, Token, UserOut,
@@ -368,15 +368,24 @@ def revoke_my_token(
 
 @router.get("/me/git-credentials", response_model=GitCredentialInfo)
 def get_my_git_credentials(
-    current_user: Principal = Depends(get_principal)
+    db: Session = Depends(get_db),
+    current_user: Principal = Depends(get_principal),
 ):
-    """获取当前用户的个人 Git 凭据（脱敏，不回传秘密本体）"""
-    from app.services.credential_service import mask_user_credentials
+    """获取当前用户的个人 Git 凭据（V3 P3：读 git_credential(scope='personal')，脱敏不回传秘密）"""
+    from app.services.credential_service import (
+        get_personal_credential, mask_credential_fields, mask_git_credential,
+    )
 
-    masked = mask_user_credentials(current_user.user)
-    if masked is None:
-        return GitCredentialInfo(configured=False)
-    return GitCredentialInfo(configured=True, **masked)
+    user = current_user.user
+    row = get_personal_credential(db, user.id)
+    if row is not None:
+        return GitCredentialInfo(configured=True, **mask_git_credential(row))
+    # 兼容：尚未迁移的旧 user.git_credentials 加密 JSON（只读）
+    from app.services.credential_service import unpack_user_credentials
+    legacy = unpack_user_credentials(user)
+    if legacy:
+        return GitCredentialInfo(configured=True, **mask_credential_fields(legacy))
+    return GitCredentialInfo(configured=False)
 
 
 @router.put("/me/git-credentials", response_model=GitCredentialInfo)
@@ -387,40 +396,101 @@ def save_my_git_credentials(
     current_user: Principal = Depends(get_principal),
     audit: AuditContext = Depends(get_audit),
 ):
-    """
-    保存/更新当前用户的个人 Git 凭据（加密落库）
-    秘密字段（password/ssh_key/passphrase）留空表示保留原值
-    """
+    """保存/更新当前用户的个人 Git 凭据（写入 git_credential(scope='personal')，秘密字段留空保留原值）"""
+    from app.core.crypto import encrypt_text
     from app.services.credential_service import (
-        pack_user_credentials, unpack_user_credentials, mask_user_credentials,
+        get_personal_credential, mask_git_credential, normalize_host,
+        unpack_user_credentials, unique_credential_name,
     )
 
     user = current_user.user
     if payload.auth_type not in ("password", "ssh"):
         raise HTTPException(status_code=400, detail="认证方式仅支持 password 或 ssh")
 
-    existing = unpack_user_credentials(user) or {}
+    row = get_personal_credential(db, user.id)
+    legacy = (unpack_user_credentials(user) or {}) if row is None else {}
 
-    new_password = payload.password if payload.password else existing.get("password")
-    new_ssh_key = payload.ssh_key if payload.ssh_key else existing.get("ssh_key")
-    if payload.auth_type == "password" and not new_password:
+    has_password = bool(payload.password) or bool(row.password if row else legacy.get("password"))
+    has_ssh_key = bool(payload.ssh_key) or bool(row.ssh_key if row else legacy.get("ssh_key"))
+    if payload.auth_type == "password" and not has_password:
         raise HTTPException(status_code=400, detail="密码/Token 不能为空")
-    if payload.auth_type == "ssh" and not new_ssh_key:
+    if payload.auth_type == "ssh" and not has_ssh_key:
         raise HTTPException(status_code=400, detail="SSH 私钥不能为空")
 
-    user.git_credentials = pack_user_credentials({
-        "auth_type": payload.auth_type,
-        "username": payload.username if payload.username is not None else existing.get("username"),
-        "password": new_password,
-        "ssh_key": new_ssh_key,
-        "passphrase": payload.passphrase if payload.passphrase else existing.get("passphrase"),
-        "default_branch": payload.default_branch if payload.default_branch is not None else existing.get("default_branch"),
-    })
-    audit.log(resource=user, changes={"auth_type": payload.auth_type, "git_password": "***"})
-    db.commit()
+    if payload.host is not None:
+        try:
+            host = normalize_host(payload.host)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    else:
+        host = row.host if row is not None else None
 
-    masked = mask_user_credentials(user)
-    return GitCredentialInfo(configured=True, **masked)
+    if payload.password:
+        password_enc = encrypt_text(payload.password)
+    elif row is not None:
+        password_enc = row.password
+    elif legacy.get("password"):
+        password_enc = encrypt_text(legacy.get("password"))
+    else:
+        password_enc = None
+    if payload.ssh_key:
+        ssh_key_enc = encrypt_text(payload.ssh_key)
+    elif row is not None:
+        ssh_key_enc = row.ssh_key
+    elif legacy.get("ssh_key"):
+        ssh_key_enc = encrypt_text(legacy.get("ssh_key"))
+    else:
+        ssh_key_enc = None
+    if payload.passphrase:
+        passphrase_enc = encrypt_text(payload.passphrase)
+    elif row is not None:
+        passphrase_enc = row.passphrase
+    elif legacy.get("passphrase"):
+        passphrase_enc = encrypt_text(legacy.get("passphrase"))
+    else:
+        passphrase_enc = None
+
+    username = payload.username if payload.username is not None else (
+        row.username if row is not None else legacy.get("username"))
+    default_branch = payload.default_branch if payload.default_branch is not None else (
+        row.default_branch if row is not None else legacy.get("default_branch"))
+
+    if row is None:
+        row = GitCredential(
+            name=unique_credential_name(db, f"personal:{user.username or user.id}"),
+            description="个人 Git 凭据",
+            scope="personal",
+            owner_user_id=user.id,
+            team_id=None,
+            host=host,
+            auth_type=payload.auth_type,
+            username=username,
+            password=password_enc,
+            ssh_key=ssh_key_enc,
+            passphrase=passphrase_enc,
+            default_branch=default_branch,
+            is_active=True,
+            created_by=user.id,
+        )
+        db.add(row)
+        db.flush()
+    else:
+        row.host = host
+        row.auth_type = payload.auth_type
+        row.username = username
+        row.password = password_enc
+        row.ssh_key = ssh_key_enc
+        row.passphrase = passphrase_enc
+        row.default_branch = default_branch
+        row.is_active = True
+
+    # 旧列保留但清空（下一版删除）
+    user.git_credentials = None
+    audit.log(resource=user, changes={"auth_type": payload.auth_type, "scope": "personal",
+                                      "git_password": "***"})
+    db.commit()
+    db.refresh(row)
+    return GitCredentialInfo(configured=True, **mask_git_credential(row))
 
 
 @router.delete("/me/git-credentials")
@@ -430,8 +500,14 @@ def delete_my_git_credentials(
     current_user: Principal = Depends(get_principal),
     audit: AuditContext = Depends(get_audit),
 ):
-    """清除当前用户的个人 Git 凭据"""
-    current_user.user.git_credentials = None
-    audit.log(resource=current_user.user)
+    """清除当前用户的个人 Git 凭据（删除 scope='personal' 行；兼容列一并清空）"""
+    user = current_user.user
+    rows = (db.query(GitCredential)
+            .filter(GitCredential.scope == "personal", GitCredential.owner_user_id == user.id)
+            .all())
+    for row in rows:
+        db.delete(row)
+    user.git_credentials = None
+    audit.log(resource=user, changes={"scope": {"from": "personal", "to": None}})
     db.commit()
     return {"message": "已清除个人 Git 凭据"}

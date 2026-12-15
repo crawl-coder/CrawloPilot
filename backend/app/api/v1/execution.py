@@ -339,6 +339,11 @@ async def get_task_logs(
         except Exception as e:
             logger.warning(f"获取执行器日志失败: {e}")
 
+    # V3 P3：输出时按运行 env 中引用的密钥值掩码
+    from app.services.run_params import mask_text, secret_values_for_run
+    mask_values = secret_values_for_run(db, task)
+    if mask_values:
+        lines = [mask_text(ln, mask_values) for ln in lines]
     return TaskLogResponse(
         task_id=task_id,
         logs='\n'.join(lines),

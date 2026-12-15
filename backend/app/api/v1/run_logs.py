@@ -29,6 +29,7 @@ from app.core.permissions import Perm
 from app.models import RunWorker, TaskInstance, TaskStatus
 from app.services.log_query import WorkerReader, download_stream, encode_cursor, query_logs
 from app.services.log_store import get_log_store, valid_worker
+from app.services.run_params import mask_text, secret_values_for_run
 
 router = APIRouter(prefix="/runs", tags=["运行"])
 spider_router = APIRouter(prefix="/spiders", tags=["运行"])
@@ -74,10 +75,12 @@ async def get_run_logs(
     run = get_task_for_user(db, current_user, run_id)
     store = get_log_store()
     final = _val(run.status) in {_val(s) for s in TERMINAL}
+    # V3 P3：按运行 env 中引用的密钥值做读取时掩码（不改写日志文件、不影响 offset）
+    mask_values = secret_values_for_run(db, run)
     try:
         return await asyncio.to_thread(
             query_logs, store, run.id, created_at=run.created_at, worker=worker, offset=offset,
-            direction=direction, limit=limit, level=level, q=q, final=final,
+            direction=direction, limit=limit, level=level, q=q, final=final, mask_values=mask_values,
         )
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
@@ -93,8 +96,10 @@ async def download_run_logs(
     """流式 gzip 下载（合并视图每行前加 ``[worker] `` 标签，按行首时间戳归并）"""
     run = get_task_for_user(db, current_user, run_id)
     store = get_log_store()
+    mask_values = secret_values_for_run(db, run)
     try:
-        stream, filename = download_stream(store, run.id, worker, created_at=run.created_at)
+        stream, filename = download_stream(store, run.id, worker, created_at=run.created_at,
+                                           mask_values=mask_values)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     headers = {
@@ -179,8 +184,10 @@ async def _event_stream(request: Request, run_id: int, worker: Optional[str], of
         created_at = run.created_at
         status = _run_snapshot(db, run_id)
         stats = _stats_snapshot(db, run_id)
+        mask_values = secret_values_for_run(db, run) if run is not None else []
     finally:
         db.close()
+    mask_values = mask_values or []
     positions = _parse_positions(store, run_id, created_at, worker, offset)
     last_status = status
     last_stats = stats
@@ -221,6 +228,8 @@ async def _event_stream(request: Request, run_id: int, worker: Optional[str], of
             if page.next != positions[wid]:
                 positions[wid] = page.next
             if page.lines:
+                for ln in page.lines:
+                    ln.text = mask_text(ln.text, mask_values)
                 yield _sse("log", {
                     "worker": wid,
                     "lines": [ln.as_dict() for ln in page.lines],
@@ -248,6 +257,8 @@ async def _event_stream(request: Request, run_id: int, worker: Optional[str], of
                     page = await asyncio.to_thread(reader.forward, positions[wid], 1000, None, True)
                     positions[wid] = page.next
                     if page.lines:
+                        for ln in page.lines:
+                            ln.text = mask_text(ln.text, mask_values)
                         yield _sse("log", {"worker": wid, "lines": [ln.as_dict() for ln in page.lines],
                                            "next_offset": page.next, "cursor": encode_cursor(positions),
                                            "size": reader.size})

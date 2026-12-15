@@ -36,6 +36,12 @@ class SpiderBase(BaseModel):
     enabled: Optional[bool] = None
     config: Optional[Dict[str, Any]] = None  # 运行配置 (超时/重试等)
     max_concurrent: int = 1  # 爬虫级并发上限（0=不限，默认 1）
+    # V3 P3：爬虫级默认运行参数与超时
+    default_args: Optional[Dict[str, Any]] = None
+    default_settings: Optional[Dict[str, Any]] = None
+    default_env: Optional[Dict[str, Any]] = None
+    timeout_seconds: Optional[int] = None
+    retry_policy: Optional[Dict[str, Any]] = None
 
     # Git相关（V3 P3：代码源在项目上，这些字段忽略）
     git_url: Optional[str] = None
@@ -68,6 +74,11 @@ class SpiderUpdate(BaseModel):
     enabled: Optional[bool] = None
     config: Optional[Dict[str, Any]] = None
     max_concurrent: Optional[int] = None  # 爬虫级并发上限（不传=不修改）
+    default_args: Optional[Dict[str, Any]] = None
+    default_settings: Optional[Dict[str, Any]] = None
+    default_env: Optional[Dict[str, Any]] = None
+    timeout_seconds: Optional[int] = None
+    retry_policy: Optional[Dict[str, Any]] = None
     git_credential_id: Optional[int] = None  # 更新引用的共享凭据（不传=不修改；显式传 null=清除引用）
 
 
@@ -114,6 +125,11 @@ class SpiderOut(BaseModel):
     enabled: bool = True
     config: Optional[Dict[str, Any]] = None
     max_concurrent: Optional[int] = None
+    default_args: Optional[Dict[str, Any]] = None
+    default_settings: Optional[Dict[str, Any]] = None
+    default_env: Optional[Dict[str, Any]] = None
+    timeout_seconds: Optional[int] = None
+    retry_policy: Optional[Dict[str, Any]] = None
 
     git_url: Optional[str] = None
     git_auth_type: Optional[str] = None
@@ -152,6 +168,11 @@ class SpiderOut(BaseModel):
             enabled=bool(getattr(spider, "enabled", True)) if getattr(spider, "enabled", None) is not None else True,
             config=spider.config,
             max_concurrent=spider.max_concurrent,
+            default_args=getattr(spider, "default_args", None),
+            default_settings=getattr(spider, "default_settings", None),
+            default_env=getattr(spider, "default_env", None),
+            timeout_seconds=getattr(spider, "timeout_seconds", None),
+            retry_policy=getattr(spider, "retry_policy", None),
             git_url=spider.git_url,
             git_auth_type=spider.git_auth_type,
             git_username=spider.git_username,

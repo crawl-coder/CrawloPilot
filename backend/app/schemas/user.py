@@ -155,6 +155,7 @@ class GitCredentialPayload(BaseModel):
     ssh_key: Optional[str] = None       # 留空=保留原值
     passphrase: Optional[str] = None    # 留空=保留原值
     default_branch: Optional[str] = None
+    host: Optional[str] = None          # 允许使用的主机（V3 P3）
 
 
 class GitCredentialInfo(BaseModel):
@@ -163,6 +164,7 @@ class GitCredentialInfo(BaseModel):
     auth_type: Optional[str] = None
     username: Optional[str] = None
     default_branch: Optional[str] = None
+    host: Optional[str] = None
     has_password: bool = False
     has_ssh_key: bool = False
     has_passphrase: bool = False

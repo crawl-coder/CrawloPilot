@@ -442,14 +442,19 @@ class SchedulerService:
                 _record_fire(schedule_id, fire_slot, "skipped_overlap", message=reason)
                 return {"ok": False, "reason": reason, "blocked": True}
             from app.services.run_service import create_run
-            # 任务参数：优先调度自身的附加配置（args/env），兼容旧 spider.schedule_config
-            sched_cfg = sched.retry_strategy or {}
-            if not isinstance(sched_cfg, dict):
-                sched_cfg = {}
-            if not any(sched_cfg.get(k) for k in ("args", "env", "settings", "spider_args")) and sched.spider:
+            from app.services.run_params import schedule_effective_params
+            # 任务参数（V3 P3）：调度新列优先（spider_args / settings / env），旧 retry_strategy 只读兼容；
+            # 都没有时沿用旧 spider.schedule_config
+            sched_spider_args, sched_settings, sched_env = schedule_effective_params(sched)
+            legacy_cfg = sched.retry_strategy if isinstance(sched.retry_strategy, dict) else {}
+            legacy_args = legacy_cfg.get("args")
+            if not any((sched_spider_args, sched_settings, sched_env, legacy_args)) and sched.spider:
                 spider_cfg = sched.spider.schedule_config or {}
                 if isinstance(spider_cfg, dict):
-                    sched_cfg = spider_cfg
+                    sched_spider_args = spider_cfg.get("spider_args") if isinstance(spider_cfg.get("spider_args"), dict) else None
+                    sched_settings = spider_cfg.get("settings") if isinstance(spider_cfg.get("settings"), dict) else None
+                    sched_env = spider_cfg.get("env") if isinstance(spider_cfg.get("env"), dict) else None
+                    legacy_args = spider_cfg.get("args")
             # 本地执行的权限按调度创建人判断（调度器没有登录用户）
             actor = None
             if sched.created_by:
@@ -463,10 +468,10 @@ class SchedulerService:
                 node_id=sched.node_id,
                 schedule_id=sched.id,
                 scheduled_for=expected_run_at,
-                legacy_args=sched_cfg.get("args"),
-                env=sched_cfg.get("env"),
-                settings=sched_cfg.get("settings") if isinstance(sched_cfg.get("settings"), dict) else None,
-                spider_args=sched_cfg.get("spider_args") if isinstance(sched_cfg.get("spider_args"), dict) else None,
+                legacy_args=legacy_args,
+                env=sched_env if isinstance(sched_env, dict) else None,
+                settings=sched_settings if isinstance(sched_settings, dict) else None,
+                spider_args=sched_spider_args if isinstance(sched_spider_args, dict) else None,
                 # Schedule.timeout_seconds 下发（0 表示不限；为空时按爬虫配置 / 全局默认）
                 timeout_seconds=sched.timeout_seconds,
                 actor=actor,

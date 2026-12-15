@@ -97,10 +97,13 @@ def _to_seconds(value) -> Optional[int]:
 def resolve_timeout(timeout=None, spider=None) -> Optional[int]:
     """解析任务超时（秒）。返回 None 表示不限。
 
-    优先级：显式传入 → 爬虫配置 spider.config.timeout_seconds（表单"超时时间"，兼容 timeout 键）
-    → 环境变量 DEFAULT_TASK_TIMEOUT_SECONDS（默认 3600）。任一层取到 0 表示不限。
+    优先级：显式传入 → 爬虫 ``spider.timeout_seconds``（V3 P3 新列，旧 config 只读兼容
+    ``spider.config.timeout_seconds`` / ``timeout``）→ 环境变量 DEFAULT_TASK_TIMEOUT_SECONDS（默认 3600）。
+    任一层取到 0 表示不限。
     """
     value = _to_seconds(timeout)
+    if value is None and spider is not None:
+        value = _to_seconds(getattr(spider, "timeout_seconds", None))
     if value is None and spider is not None:
         cfg = spider.config if isinstance(getattr(spider, "config", None), dict) else {}
         value = _to_seconds(cfg.get("timeout_seconds"))

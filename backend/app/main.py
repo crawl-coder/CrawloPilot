@@ -179,9 +179,10 @@ app.include_router(projects.router, prefix=settings.API_PREFIX)
 app.include_router(project_revisions.router, prefix=settings.API_PREFIX)
 
 # 爬虫管理
-from app.api.v1 import spiders, git_credentials
+from app.api.v1 import spiders, git_credentials, secrets
 app.include_router(spiders.router, prefix=settings.API_PREFIX)
 app.include_router(git_credentials.router, prefix=settings.API_PREFIX)
+app.include_router(secrets.router, prefix=settings.API_PREFIX)
 
 # 部署与节点
 from app.api.v1 import nodes, agent, servers

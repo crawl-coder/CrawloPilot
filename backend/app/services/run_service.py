@@ -140,6 +140,10 @@ def _check_mapping(name: str, data: Optional[dict], key_re: re.Pattern, scalar_o
         k = str(k)
         if not key_re.match(k):
             raise RunCreateError(f"{name} 的键不合法：{k!r}", 422)
+        if v is None:
+            # V3 P3：None 表示删除该 key（墓碑），保留到分层合并阶段处理
+            out[k] = None
+            continue
         if scalar_only and isinstance(v, (dict, list)):
             raise RunCreateError(f"{name}.{k} 必须是字符串", 422)
         if len(setting_value(v)) > MAX_VALUE_LEN:
@@ -250,6 +254,10 @@ def create_run(
 
     tgt = normalize_target(target, node_id)
     settings, spider_args, env = check_params(settings, spider_args, env)
+    from app.services.run_params import merge_run_params
+    settings, spider_args, env = merge_run_params(
+        db, spider_id=spider_id, schedule_id=schedule_id,
+        settings=settings, spider_args=spider_args, env=env)
     mem, cpus = check_resources(resources)
     memory_limit = mem or memory_limit
     cpu_limit = cpus if cpus is not None else cpu_limit
@@ -303,6 +311,16 @@ def create_run(
             revision_id=revision_id,
         )
         result.setdefault("run_id", result.get("task_id"))
+        # 最终合并快照（旧执行器路径：env 已随任务落库，补写结构化 settings / spider_args）
+        run_id = result.get("task_id")
+        if run_id:
+            legacy_run = db.get(TaskInstance, int(run_id))
+            if legacy_run is not None:
+                legacy_run.settings = settings
+                legacy_run.spider_args = spider_args
+                if env:
+                    legacy_run.env = env
+                db.commit()
         if hint:
             result["hint"] = hint
         return result

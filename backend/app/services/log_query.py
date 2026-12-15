@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from app.services.log_store import LocalLogStore, valid_worker
+from app.services.run_params import mask_text
 
 LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "WARN": 30, "ERROR": 40, "CRITICAL": 50, "FATAL": 50}
 _LEVEL_RE = re.compile(r" - (DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)(?::| - )|\[(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)\]")
@@ -345,9 +346,17 @@ def _ts_key(line: Line):
 
 # ==================== 查询入口 ====================
 
+def _apply_mask(lines: List[Line], values: Optional[List[str]]) -> List[Line]:
+    if values:
+        for ln in lines:
+            ln.text = mask_text(ln.text, values)
+    return lines
+
+
 def query_logs(store: LocalLogStore, run_id: int, *, created_at=None, worker: Optional[str] = None,
                offset=None, direction: Optional[str] = None, limit: int = 200, level: Optional[str] = None,
-               q: Optional[str] = None, final: bool = True, workers: Optional[List[str]] = None) -> dict:
+               q: Optional[str] = None, final: bool = True, workers: Optional[List[str]] = None,
+               mask_values: Optional[List[str]] = None) -> dict:
     limit = max(1, min(int(limit or 200), MAX_LIMIT))
     pred = make_predicate(level, q)
     all_workers = workers if workers is not None else store.workers(run_id, created_at=created_at)
@@ -356,7 +365,8 @@ def query_logs(store: LocalLogStore, run_id: int, *, created_at=None, worker: Op
     if worker in (None, "") and len(all_workers) <= 1:
         worker = all_workers[0] if all_workers else "w0"
     if worker in (None, "", "all", "*"):
-        return _query_merged(store, run_id, created_at, all_workers, offset, direction, limit, pred, final)
+        return _query_merged(store, run_id, created_at, all_workers, offset, direction, limit, pred, final,
+                             mask_values=mask_values)
     worker = valid_worker(worker)
     reader = WorkerReader(store, run_id, worker, created_at)
     if offset in (None, ""):
@@ -370,6 +380,7 @@ def query_logs(store: LocalLogStore, run_id: int, *, created_at=None, worker: Op
             page = reader.forward(off, limit, pred, final)
         else:
             page = reader.backward(off, limit, pred, final)
+    _apply_mask(page.lines, mask_values)
     return {
         "run_id": run_id, "worker": worker, "workers": all_workers or [worker],
         "lines": [ln.as_dict() for ln in page.lines],
@@ -378,7 +389,8 @@ def query_logs(store: LocalLogStore, run_id: int, *, created_at=None, worker: Op
     }
 
 
-def _query_merged(store, run_id, created_at, workers, offset, direction, limit, pred, final) -> dict:
+def _query_merged(store, run_id, created_at, workers, offset, direction, limit, pred, final,
+                  mask_values: Optional[List[str]] = None) -> dict:
     readers = {w: WorkerReader(store, run_id, w, created_at) for w in workers}
     cursor = decode_cursor(offset, workers) if offset not in (None, "") else None
     backward = cursor is None or (direction or "forward") == "backward"
@@ -434,6 +446,7 @@ def _query_merged(store, run_id, created_at, workers, offset, direction, limit, 
     for ln in reversed(merged):
         bound[ln.worker] = ln.offset
         ln.cursor = encode_cursor(bound)
+    _apply_mask(merged, mask_values)
     return {
         "run_id": run_id, "worker": "all", "workers": workers,
         "lines": [ln.as_dict() for ln in merged],
@@ -465,7 +478,8 @@ def follow(store: LocalLogStore, run_id: int, positions: Dict[str, int], *, crea
 
 # ==================== 下载 ====================
 
-def iter_merged_text(store: LocalLogStore, run_id: int, workers: List[str], created_at=None) -> Iterator[bytes]:
+def iter_merged_text(store: LocalLogStore, run_id: int, workers: List[str], created_at=None,
+                     mask_values: Optional[List[str]] = None) -> Iterator[bytes]:
     """多 worker 按行首时间戳多路归并，行前加 ``[worker] `` 标签"""
     def keyed(w):
         ts = ""
@@ -474,7 +488,7 @@ def iter_merged_text(store: LocalLogStore, run_id: int, workers: List[str], crea
                 ts = ln.ts
             yield (ts, workers.index(w), ln.offset, ln)
     for _ts, _i, _o, ln in heapq.merge(*(keyed(w) for w in workers)):
-        yield f"[{ln.worker}] {ln.text}\n".encode("utf-8")
+        yield f"[{ln.worker}] {mask_text(ln.text, mask_values)}\n".encode("utf-8")
 
 
 def gzip_stream(chunks: Iterable[bytes], level: int = 6) -> Iterator[bytes]:
@@ -493,16 +507,22 @@ def gzip_stream(chunks: Iterable[bytes], level: int = 6) -> Iterator[bytes]:
     yield b"".join(buf)
 
 
-def download_stream(store: LocalLogStore, run_id: int, worker: Optional[str], created_at=None
-                    ) -> Tuple[Iterator[bytes], str]:
-    """(gzip 字节流, 文件名)"""
+def download_stream(store: LocalLogStore, run_id: int, worker: Optional[str], created_at=None,
+                    mask_values: Optional[List[str]] = None) -> Tuple[Iterator[bytes], str]:
+    """(gzip 字节流, 文件名)。mask_values 非空时逐行读取并掩码后再压缩。"""
     workers = store.workers(run_id, created_at=created_at)
     if worker in (None, "") and len(workers) <= 1:
         worker = workers[0] if workers else "w0"
     if worker in (None, "", "all", "*"):
-        return gzip_stream(iter_merged_text(store, run_id, workers, created_at)), f"run_{run_id}.log.gz"
+        return gzip_stream(iter_merged_text(store, run_id, workers, created_at,
+                                            mask_values=mask_values)), f"run_{run_id}.log.gz"
     worker = valid_worker(worker)
     name = f"run_{run_id}.log.gz" if len(workers) <= 1 else f"run_{run_id}_{worker}.log.gz"
+    if mask_values:
+        def masked_lines():
+            for ln in WorkerReader(store, run_id, worker, created_at).iter_lines(0, final=True):
+                yield f"{mask_text(ln.text, mask_values)}\n".encode("utf-8")
+        return gzip_stream(masked_lines()), name
     path, is_gz = store.locate(run_id, worker, created_at=created_at)
     if path is not None and is_gz:
         def raw():

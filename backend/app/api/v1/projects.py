@@ -53,19 +53,25 @@ def _check_subdir(subdir: Optional[str]) -> Optional[str]:
     return value or None
 
 
-def _check_git_credential(db: Session, cred_id: Optional[int]):
+def _check_git_credential(db: Session, cred_id: Optional[int], *, actor=None,
+                          team_id: Optional[int] = None, git_url: Optional[str] = None):
     if not cred_id:
         return
     from app.models import GitCredential
+    from app.services.credential_service import CredentialError, validate_credential_reference
     cred = db.query(GitCredential).filter(
         GitCredential.id == cred_id,
         GitCredential.is_active == True,  # noqa: E712
     ).first()
     if not cred:
         raise HTTPException(status_code=400, detail="所选 Git 凭据不存在或已停用")
+    try:
+        validate_credential_reference(db, actor, cred, project_team_id=team_id, git_url=git_url)
+    except CredentialError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
 
 
-def _validate_source_fields(db: Session, data: dict, existing: Optional[Project] = None):
+def _validate_source_fields(db: Session, data: dict, existing: Optional[Project] = None, *, actor=None):
     if "git_url" in data and data.get("git_url"):
         _check_git_url(data["git_url"])
     if "git_ref" in data:
@@ -74,7 +80,11 @@ def _validate_source_fields(db: Session, data: dict, existing: Optional[Project]
         else:
             data["git_ref"] = _check_git_ref(data["git_ref"])
     if "git_credential_id" in data and data["git_credential_id"]:
-        _check_git_credential(db, data["git_credential_id"])
+        _check_git_credential(
+            db, data["git_credential_id"], actor=actor,
+            team_id=data.get("team_id", getattr(existing, "team_id", None)),
+            git_url=data.get("git_url", getattr(existing, "git_url", None)),
+        )
     if "subdir" in data and data["subdir"] is not None:
         data["subdir"] = _check_subdir(data["subdir"])
     if "source_type" in data:
@@ -93,6 +103,25 @@ def _validate_source_fields(db: Session, data: dict, existing: Optional[Project]
         raise HTTPException(status_code=400, detail="Git 代码源必须配置 git_url")
     if existing is None and not data.get("git_ref"):
         data["git_ref"] = "main"
+
+
+def _validate_project_params(data: dict) -> None:
+    """项目默认参数（V3 P3）：default_settings / default_env 必须是合法键值映射。"""
+    if "default_settings" not in data and "default_env" not in data:
+        return
+    from app.services.run_service import RunCreateError, check_params
+    try:
+        settings, _, env = check_params(
+            data.get("default_settings") if "default_settings" in data else None,
+            None,
+            data.get("default_env") if "default_env" in data else None,
+        )
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    if "default_settings" in data:
+        data["default_settings"] = settings
+    if "default_env" in data:
+        data["default_env"] = env
 
 
 @router.get("")
@@ -136,7 +165,8 @@ def create_project(
     # 调用者必须在所选团队有 project:write（maintainer 起；平台管理员不限）
     ensure_team_permission(db, current_user, project_data.team_id, Perm.PROJECT_WRITE)
     data = project_data.model_dump()
-    _validate_source_fields(db, data)
+    _validate_project_params(data)
+    _validate_source_fields(db, data, actor=current_user)
     new_project = Project(**data)
     db.add(new_project)
     db.flush()
@@ -158,6 +188,7 @@ def get_project(
 
 
 @router.put("/{project_id}", response_model=ProjectInDB)
+@router.patch("/{project_id}", response_model=ProjectInDB)
 @audit_action("project.update", "project")
 def update_project(
     project_id: int,
@@ -169,10 +200,11 @@ def update_project(
     project = get_project_for_user(db, current_user, project_id, Perm.PROJECT_WRITE)
 
     update_data = project_data.model_dump(exclude_unset=True)
+    _validate_project_params(update_data)
     if update_data.get("status") == ProjectStatus.DELETED.value:
         # 改为"已删除"等同于删除，需要 project:delete
         get_project_for_user(db, current_user, project_id, Perm.PROJECT_DELETE)
-    _validate_source_fields(db, update_data, existing=project)
+    _validate_source_fields(db, update_data, existing=project, actor=current_user)
     if update_data.get("status") is not None:
         update_data["status"] = ProjectStatus(update_data["status"])
     changes = diff_changes(project, update_data)

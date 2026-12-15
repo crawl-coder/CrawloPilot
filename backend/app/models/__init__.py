@@ -225,6 +225,7 @@ class Project(Base):
     auto_sync = Column(Boolean, nullable=False, default=False, server_default=false())
     current_revision_id = Column(BigInteger, ForeignKey("code_revision.id", name="fk_project_current_revision_id"),
                                  nullable=True)
+    # V3 P3：项目级默认运行参数（四层合并的第一层）；值为 None 表示删除下层同名键
     default_settings = Column(JSON, nullable=True)
     default_env = Column(JSON, nullable=True)
     status = Column(Enum(ProjectStatus), default=ProjectStatus.ACTIVE)
@@ -238,7 +239,10 @@ class Project(Base):
 
 
 class GitCredential(Base):
-    """共享 Git 凭据（团队机器人账号 / Deploy Key），由管理员维护，创建爬虫时引用"""
+    """Git 凭据（V3 P3 合并为单表）：platform（平台共享，管理员维护）/ team（团队）/ personal（个人）。
+
+    host 为凭据允许使用的主机；为空表示仅管理员可用。旧共享凭据默认 scope=platform。
+    """
     __tablename__ = "git_credential"
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
@@ -250,13 +254,41 @@ class GitCredential(Base):
     ssh_key = Column(Text)                   # SSH 私钥（Fernet 加密）
     passphrase = Column(Text)                # SSH 私钥密码（Fernet 加密）
     default_branch = Column(String(128))     # 默认分支（可选，仅作创建时建议值）
+    # V3 P3：作用域与归属
+    scope = Column(String(16), nullable=False, default="platform", server_default="platform")  # personal|team|platform
+    owner_user_id = Column(BigInteger, ForeignKey("user.id", name="fk_git_credential_owner_user_id"), nullable=True)
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_git_credential_team_id"), nullable=True)
+    host = Column(String(256), nullable=True)  # 允许使用的主机（小写）；空 = 仅管理员可用
     is_active = Column(Boolean, default=True)
     created_by = Column(BigInteger, ForeignKey("user.id"))
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
     # Relationships
-    creator = relationship("User")
+    creator = relationship("User", foreign_keys=[created_by])
+    owner = relationship("User", foreign_keys=[owner_user_id])
+
+
+class Secret(Base):
+    """运行参数密钥（V3 P3，计划 4.2）：Fernet 加密存储，只写不读；env 中用 ``secret:<name>`` 引用。
+
+    project_id 为空 = 团队级；同一作用域内 name 唯一（应用层校验；数据库唯一约束含可空 project_id）。
+    """
+    __tablename__ = "secret"
+    __table_args__ = (
+        UniqueConstraint("team_id", "project_id", "name", name="uq_secret_scope_name"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_secret_team_id"), nullable=False)
+    project_id = Column(BigInteger, ForeignKey("project.id", name="fk_secret_project_id"), nullable=True)
+    name = Column(String(128), nullable=False)
+    value_enc = Column(Text, nullable=False)
+    description = Column(String(512), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default=true())
+    created_by = Column(BigInteger, ForeignKey("user.id", name="fk_secret_created_by"), nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
 
 class SpiderType(str, enum.Enum):
@@ -310,9 +342,15 @@ class Spider(Base):
     enabled = Column(Boolean, nullable=False, default=True, server_default=true())
     
     # 配置
-    config = Column(JSON)  # 爬虫配置
-    schedule_config = Column(JSON)  # 调度配置
+    config = Column(JSON)  # 爬虫配置（只读；timeout_seconds 已迁出到 timeout_seconds 列）
+    schedule_config = Column(JSON)  # 调度配置（旧字段，只读兼容）
     max_concurrent = Column(Integer, default=1)  # 爬虫级并发上限（0=不限，默认 1）
+    # V3 P3：爬虫级默认运行参数（四层合并的第二层）
+    default_args = Column(JSON, nullable=True)      # 爬虫参数默认值（-a）
+    default_settings = Column(JSON, nullable=True)  # Crawlo 设置默认值（-s）
+    default_env = Column(JSON, nullable=True)       # 环境变量默认值
+    timeout_seconds = Column(Integer, nullable=True)  # 爬虫默认超时（秒，0=不限；空=未配置）
+    retry_policy = Column(JSON, nullable=True)      # P4 重试策略（预留列）
     
     # 统计
     last_run_at = Column(DateTime)
@@ -361,7 +399,11 @@ class Schedule(Base):
     priority = Column(Integer, default=5)
     max_concurrency = Column(Integer, default=1)
     timeout_seconds = Column(Integer, default=3600)
-    retry_strategy = Column(JSON)
+    retry_strategy = Column(JSON)  # 旧字段：只读兼容（args / 旧 env / settings / spider_args）
+    # V3 P3：调度级参数覆盖（四层合并的第三层）
+    spider_args = Column(JSON, nullable=True)
+    settings = Column(JSON, nullable=True)
+    env = Column(JSON, nullable=True)
     enabled = Column(Boolean, default=True)
     next_run_time = Column(DateTime)
     last_run_at = Column(DateTime)

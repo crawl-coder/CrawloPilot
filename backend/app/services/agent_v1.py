@@ -691,7 +691,10 @@ def build_run_spec(db, run: TaskInstance) -> dict:
         forced_settings={"STATS_RECORD_DIR": f"{RUN_DIR_PLACEHOLDER}/stats", "CRON_ENABLED": False},
     )
     timeout = int(run.timeout_seconds or 0)
-    env = {str(k): str(v) for k, v in (run.env or {}).items()}
+    # V3 P3：env 里的 secret:<name> 引用在构造 run spec（领取时）解析为真实值；
+    # 只放进发往 Agent 的 spec，不写回 run.env。解析失败抛 ValueError（_spec_or_fail 记为 env_error）。
+    from app.services.run_params import resolve_run_env
+    env = resolve_run_env(db, run)
     env.update({
         "CRAWLOPILOT_RUN_ID": str(run.id),
         "CRAWLOPILOT_RUN_ATTEMPT": str(run.attempt or 1),

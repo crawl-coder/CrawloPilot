@@ -65,22 +65,57 @@ def _check_branch(branch: Optional[str]) -> Optional[str]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _check_shared_credential(db: Session, current_user: Principal, cred_id: int):
-    """共享 Git 凭据引用（A.2）：共享凭据目前是全平台的（还没有团队归属），只有拥有
-    platform:credentials 的平台管理员能引用；其他人用个人凭据（use_my_git_credential）或手动填写。
-    凭据归属团队后改为 credential:use（P3）。"""
-    if not current_user.has(Perm.PLATFORM_CREDENTIALS):
-        from app.core.permissions import mark_denied
-        mark_denied(current_user, Perm.PLATFORM_CREDENTIALS)
-        raise HTTPException(status_code=403, detail="共享 Git 凭据只能由管理员引用，请使用个人凭据或手动填写")
+def _check_shared_credential(db: Session, current_user: Principal, cred_id: int, *,
+                             project_team_id: Optional[int] = None,
+                             git_url: Optional[str] = None):
+    """Git 凭据引用校验（V3 P3，规则在 credential_service.validate_credential_reference）：
+    - platform：仅平台管理员可引用（沿用 P0 规则）
+    - team：仅该团队成员（credential:use）可引用，且项目团队一致
+    - personal：只有所有者可用
+    - host 必须与仓库主机一致；空 host 仅管理员可用"""
     from app.models import GitCredential
+    from app.services.credential_service import CredentialError, validate_credential_reference
     cred = db.query(GitCredential).filter(
         GitCredential.id == cred_id,
         GitCredential.is_active == True,  # noqa: E712
     ).first()
     if not cred:
-        raise HTTPException(status_code=400, detail="所选共享 Git 凭据不存在或已停用")
+        raise HTTPException(status_code=400, detail="所选 Git 凭据不存在或已停用")
+    try:
+        validate_credential_reference(db, current_user, cred,
+                                      project_team_id=project_team_id, git_url=git_url)
+    except CredentialError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     return cred
+
+
+def _validate_spider_params(db: Session, data: dict) -> None:
+    """校验 default_args / default_settings / default_env / timeout_seconds（V3 P3）。"""
+    from app.services.run_service import RunCreateError, check_params
+    keys = ("default_args", "default_settings", "default_env")
+    if any(k in data for k in keys):
+        try:
+            settings, args, env = check_params(
+                data.get("default_settings") if "default_settings" in data else None,
+                data.get("default_args") if "default_args" in data else None,
+                data.get("default_env") if "default_env" in data else None,
+            )
+        except RunCreateError as e:
+            raise HTTPException(status_code=e.status_code, detail=str(e))
+        if "default_settings" in data:
+            data["default_settings"] = settings
+        if "default_args" in data:
+            data["default_args"] = args
+        if "default_env" in data:
+            data["default_env"] = env
+    if "timeout_seconds" in data and data["timeout_seconds"] is not None:
+        try:
+            timeout = int(data["timeout_seconds"])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="timeout_seconds 必须是整数")
+        if timeout < 0:
+            raise HTTPException(status_code=422, detail="timeout_seconds 不能为负数（0 = 不限）")
+        data["timeout_seconds"] = timeout
 
 
 # ==================== 爬虫管理 ====================
@@ -187,6 +222,8 @@ async def create_spider(
     if existing:
         raise HTTPException(status_code=400, detail="该项目下已存在同名爬虫")
 
+    _param_data = spider_data.model_dump(exclude_unset=True)
+    _validate_spider_params(db, _param_data)
     new_spider = Spider(
         name=name,
         project_id=project.id,
@@ -200,6 +237,11 @@ async def create_spider(
         enabled=True if spider_data.enabled is None else bool(spider_data.enabled),
         max_concurrent=spider_data.max_concurrent,
         config=spider_data.config,
+        default_args=_param_data.get("default_args"),
+        default_settings=_param_data.get("default_settings"),
+        default_env=_param_data.get("default_env"),
+        timeout_seconds=_param_data.get("timeout_seconds"),
+        retry_policy=_param_data.get("retry_policy"),
         # 旧字段仅兼容回显
         spider_name=spider_data.spider_name,
         entry_file=spider_data.entry_file,
@@ -218,6 +260,7 @@ async def create_spider(
 
 
 @router.put("/{spider_id}", response_model=SpiderOut)
+@router.patch("/{spider_id}", response_model=SpiderOut)
 @audit_action("spider.update", "spider")
 async def update_spider(
     spider_id: int,
@@ -231,11 +274,16 @@ async def update_spider(
 
     # 更新字段
     update_data = spider_data.dict(exclude_unset=True)
+    _validate_spider_params(db, update_data)
 
-    # 校验共享凭据引用（显式传 null 表示清除引用；引用共享凭据需要管理员）
+    # 校验 Git 凭据引用（显式传 null 表示清除引用）
     if "git_credential_id" in update_data and update_data["git_credential_id"] \
             and update_data["git_credential_id"] != spider.git_credential_id:
-        _check_shared_credential(db, current_user, update_data["git_credential_id"])
+        team_id = spider.project.team_id if spider.project is not None else spider.team_id
+        git_url = update_data.get("git_url") or spider.git_url or (
+            spider.project.git_url if spider.project is not None else None)
+        _check_shared_credential(db, current_user, update_data["git_credential_id"],
+                                 project_team_id=team_id, git_url=git_url)
 
     changes = diff_changes(spider, update_data)
     for key, value in update_data.items():
@@ -577,7 +625,9 @@ async def clone_spider_alias(
 def _get_git_service(spider_id: int, db: Session, current_user: Principal, perm: str = Perm.CODE_READ):
     """旧工作区 GitService（只读状态 / 分支）：仅当旧代码目录存在时可用"""
     from app.services.git_service import GitService
-    from app.services.credential_service import resolve_spider_git_credentials
+    from app.services.credential_service import (
+        CredentialError, resolve_spider_git_credentials,
+    )
 
     spider = get_spider_for_user(db, current_user, spider_id, perm)
 
@@ -585,7 +635,11 @@ def _get_git_service(spider_id: int, db: Session, current_user: Principal, perm:
     if not code_dir:
         raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
 
-    return spider, GitService(resolve_spider_git_credentials(db, spider), code_dir)
+    try:
+        git_cred = resolve_spider_git_credentials(db, spider, actor=current_user)
+    except CredentialError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    return spider, GitService(git_cred, code_dir)
 
 
 @router.get("/{spider_id}/git/status")

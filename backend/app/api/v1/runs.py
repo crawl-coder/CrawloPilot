@@ -17,7 +17,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
 
 from app.core.access import get_spider_for_user, get_task_for_user, scope_tasks
-from app.core.audit import AuditContext, audit_action, get_audit, is_sensitive
+from app.core.audit import AuditContext, audit_action, get_audit
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.core.permissions import Perm
@@ -236,9 +236,9 @@ async def list_runs(
 
 
 def _mask_env(env) -> Optional[dict]:
-    if not isinstance(env, dict):
-        return None
-    return {k: ("******" if is_sensitive(k) else v) for k, v in env.items()}
+    # 敏感键名与 secret:<name> 引用都显示 ******（V3 P3）
+    from app.services.run_params import masked_env
+    return masked_env(env)
 
 
 def _detail(db: Session, run_id: int) -> dict:

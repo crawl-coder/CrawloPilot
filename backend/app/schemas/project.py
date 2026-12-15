@@ -14,6 +14,9 @@ class ProjectBase(BaseModel):
     name: str
     description: Optional[str] = None
     git_url: Optional[str] = None
+    # V3 P3：项目级默认运行参数（四层合并第一层；PATCH 全量替换）
+    default_settings: Optional[Dict[str, Any]] = None
+    default_env: Optional[Dict[str, Any]] = None
 
 
 class ProjectCreate(ProjectBase):

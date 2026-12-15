@@ -212,10 +212,10 @@ def _serialize(sched: Schedule) -> ScheduleOut:
         last_run_task_id=sched.last_run_task_id,
         run_count=sched.run_count or 0,
         description=sched.description,
-        args=(sched.retry_strategy or {}).get("args"),
-        env=(sched.retry_strategy or {}).get("env"),
-        settings=(sched.retry_strategy or {}).get("settings"),
-        spider_args=(sched.retry_strategy or {}).get("spider_args"),
+        args=(sched.retry_strategy or {}).get("args") if isinstance(sched.retry_strategy, dict) else None,
+        env=_sched_params(sched)[2],
+        settings=_sched_params(sched)[1],
+        spider_args=_sched_params(sched)[0],
         created_at=sched.created_at,
         updated_at=sched.updated_at,
     )
@@ -246,16 +246,29 @@ def _resolve_target(db, target, team_id, node_id):
     return None, None, None
 
 
-def _extra_params(args, env, settings, spider_args) -> Optional[dict]:
-    """调度触发时的运行参数（存在 retry_strategy JSON 里，沿用 P1 的存放位置）"""
+def _sched_params(sched: Schedule):
+    """调度参数 (spider_args, settings, env)：新列优先，旧 retry_strategy 只读兼容"""
+    from app.services.run_params import schedule_effective_params
+    return schedule_effective_params(sched)
+
+
+def _validate_schedule_params(env, settings, spider_args):
+    """校验调度参数并返回规范的 (spider_args, settings, env)。"""
     from app.services.run_service import RunCreateError, check_params
     try:
         settings, spider_args, env = check_params(settings, spider_args, env)
     except RunCreateError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e))
-    extra = {k: v for k, v in (("args", args), ("env", env), ("settings", settings),
-                                ("spider_args", spider_args)) if v not in (None, "", {})}
-    return extra or None
+    return spider_args, settings, env
+
+
+def _legacy_args_json(sched: Schedule) -> Optional[dict]:
+    """retry_strategy 只保留旧字段 args（新参数已迁到独立列）"""
+    legacy = dict(sched.retry_strategy) if isinstance(sched.retry_strategy, dict) else {}
+    legacy.pop("env", None)
+    legacy.pop("settings", None)
+    legacy.pop("spider_args", None)
+    return legacy or None
 
 
 def _reload_schedule(schedule_id: int) -> Schedule:
@@ -369,7 +382,9 @@ async def create_schedule(
         raise HTTPException(status_code=404, detail="爬虫不存在")
     team_id = spider.project.team_id if spider.project else spider.team_id
     target, target_server_id, node_id = _resolve_target(db, data.target, team_id, data.node_id)
-    extra = _extra_params(data.args, data.env, data.settings, data.spider_args)
+    sched_spider_args, sched_settings, sched_env = _validate_schedule_params(
+        data.env, data.settings, data.spider_args)
+    legacy = {"args": data.args} if data.args not in (None, "") else None
 
     _validate_payload(
         data.schedule_type, data.cron_expr, data.interval_seconds, data.run_at, data.timezone,
@@ -395,7 +410,10 @@ async def create_schedule(
         enabled=data.enabled,
         description=data.description,
         created_by=current_user.id,
-        retry_strategy=extra,
+        retry_strategy=legacy,
+        spider_args=sched_spider_args,
+        settings=sched_settings,
+        env=sched_env,
     )
     db.add(sched)
     db.flush()
@@ -418,6 +436,7 @@ async def get_schedule(
 
 
 @router.put("/{schedule_id}", response_model=ScheduleOut)
+@router.patch("/{schedule_id}", response_model=ScheduleOut)
 @audit_action("schedule.update", "schedule")
 async def update_schedule(
     schedule_id: int,
@@ -432,10 +451,13 @@ async def update_schedule(
         raise HTTPException(status_code=410, detail="调度已删除，不可修改")
     payload = data.dict(exclude_unset=True)
     extra_keys = ("args", "env", "settings", "spider_args")
+    old_params = {"spider_args": _sched_params(sched)[0], "settings": _sched_params(sched)[1],
+                  "env": _sched_params(sched)[2],
+                  "args": (sched.retry_strategy or {}).get("args") if isinstance(sched.retry_strategy, dict) else None}
     changes = diff_changes(sched, {k: v for k, v in payload.items() if k not in extra_keys + ("target",)})
     for k in extra_keys:
         if k in payload:
-            changes[k] = {"from": (sched.retry_strategy or {}).get(k), "to": payload[k]}
+            changes[k] = {"from": old_params[k], "to": payload[k]}
     if "target" in payload:
         changes["target"] = {"from": sched.target, "to": payload["target"]}
         team_id = sched.project.team_id if sched.project else sched.team_id
@@ -450,12 +472,25 @@ async def update_schedule(
     if not sched.target:
         sched.server_id = _node_server_id(db, sched.node_id)
     if any(k in payload for k in extra_keys):
-        extra = dict(sched.retry_strategy or {})
-        for k in extra_keys:
-            if k in payload:
-                extra[k] = payload[k]
-        _extra_params(extra.get("args"), extra.get("env"), extra.get("settings"), extra.get("spider_args"))
-        sched.retry_strategy = {k: v for k, v in extra.items() if v not in (None, "", {})} or None
+        # V3 P3：新参数写独立列。旧 retry_strategy 里被挪用的 env/settings/spider_args
+        # 先整体提升到新列（未修改的 key 保留旧值），retry_strategy 只剩旧 args。
+        legacy = dict(sched.retry_strategy) if isinstance(sched.retry_strategy, dict) else {}
+        if "env" in payload:
+            sched.env = payload["env"]
+        elif sched.env is None:
+            sched.env = old_params["env"]
+        if "settings" in payload:
+            sched.settings = payload["settings"]
+        elif sched.settings is None:
+            sched.settings = old_params["settings"]
+        if "spider_args" in payload:
+            sched.spider_args = payload["spider_args"]
+        elif sched.spider_args is None:
+            sched.spider_args = old_params["spider_args"]
+        legacy_args = payload["args"] if "args" in payload else old_params["args"]
+        sched.retry_strategy = {"args": legacy_args} if legacy_args not in (None, "", {}) else None
+        sched.spider_args, sched.settings, sched.env = _validate_schedule_params(
+            sched.env, sched.settings, sched.spider_args)
     # 更新后按最新类型/字段整体校验
     _validate_payload(
         sched.schedule_type.value,
