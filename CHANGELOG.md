@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+### V3 P4 调度、告警、分布式与运行环境（2026-12-15）
+
+升级须知见 [docs/releases/upgrade-v3-p4.md](docs/releases/upgrade-v3-p4.md)。迁移 `p4_schedule`、`p4_alerts`、`p4_distributed`、`p4_runtime`（head 为 `p4_runtime`）。
+
+#### Added
+- **调度引擎重做**：`schedule.next_fire_at`（UTC）为唯一事实来源，调度进程每 5 秒查询到期并用条件更新占槽，同一事务内推进下一次触发、创建运行、写 `schedule_fire`；移除 APScheduler 内存 job 与选主锁。新增重叠策略（skip / queue / allow）、错过补偿（skip / run_once，含 `misfire_grace_seconds`）、间隔锚点 `anchor_at`、版本策略 `revision_policy`；`GET /schedules/{id}/fires` 触发记录分页、`POST /schedules/{id}/preview`；爬虫级自动重试（`retry_policy`，默认关闭，线性退避，按条件重试，唯一键防重）。
+- **告警引擎重做**：调度进程消费 `event_outbox` 并周期扫描 `schedule_fire`、长时间未成功爬虫、离线服务器；14 种规则类型与团队 / 项目 / 爬虫 / 服务器标签作用域，参数在 `config`；记录按规则 + 对象指纹去重并有 `firing` / `resolved` 状态、命中次数、冷却、静默、服务器维护自动静默、可选恢复通知。通知渠道：钉钉 / 飞书（加签）、企微、邮件 SMTP、通用 webhook（HMAC），配置加密脱敏、规则绑定渠道、测试发送、`alert_outbox` 失败指数退避重试；删除旧的进程内订阅与全局 `ALERT_WEBHOOK_URL`。
+- **分布式运行**：集群连接（团队级 / 平台级，Redis 地址加密）；`POST /runs`、调度与重试支持 `mode=distributed` 与 `worker_count`，一次运行 N 个 `run_worker`（`w0..w{N-1}`），Agent 按 worker 领取与上报；状态聚合（全部成功→成功，部分失败→成功且 `degraded=true`，全失败 / 超时 / 丢失对应失败态）；暂停 / 恢复 / 停止通过 `cluster` 指令执行 `crawlo cluster pause|resume|shutdown`。
+- **死信管理**：`/api/v1/dead-letter/*` 按集群连接、项目、爬虫列出 Redis Stream 死信、分页消息、重投（与 `crawlo dead-letter retry` 一致）、丢弃；前端「死信管理」页、集群连接管理、运行详情 worker 列表与集群控制、调度模式与 worker 数。
+- **运行环境**：项目 / 爬虫 `runtime`（venv / docker、Python 版本、extras、允许列表内 Crawlo 版本覆盖）与能力匹配；Agent v1 Docker 运行时（官方 runner 镜像与依赖层 `crawlopilot/env:<env_key>` 缓存、代码只读挂载 `/app`、`/work` 工作目录、`--env-file`、`docker logs` 采集与脱敏、按标签重启接管、容器清理与镜像 LRU）；venv 支持 extras 并纳入环境缓存键；`docker/runner/` 镜像源。新增配置 `CRAWLO_DEFAULT_VERSION`、`CRAWLO_ALLOWED_VERSIONS`、`DOCKER_RUNNER_IMAGE_PREFIX` 等。
+- **断点续爬**：爬虫 `checkpoint_enabled` 开启后注入 Crawlo `CHECKPOINT_*` 配置与固定检查点目录；`POST /runs/{id}/stop`（`keep_checkpoint=true`，发 SIGINT）与 `POST /runs/{id}/resume`（固定同服务器、同版本，不带 `--fresh`）；`has_checkpoint` 字段。
+- Agent 协议 v1 可选扩展（`worker_id`、`cluster` 指令、`runtime.extras`、`spec.checkpoint`、`stop.signal` 等），旧 Agent 忽略未知字段。
+
+#### Changed
+- 运行详情 / 列表新增 `runtime`、`has_checkpoint`、`checkpoint_enabled`、`resume_from_run_id`、`degraded`、`workers` 等字段。
+- 告警规则与记录列表改为 `{total, items}` 分页；规则与记录按团队隔离，告警渠道必须绑定到规则。
+- 调度触发后先推进 `next_fire_at`（重叠跳过 / 失败也消费当前槽位）；`run-now` 返回 `run_id`，失败返回原因。
+- 分布式 + Docker、分布式 + 断点续爬在 P4 不支持（创建时拒绝）。
+
+#### Removed
+- 旧进程内告警订阅、`services/alert_service.py` 与 `ALERT_WEBHOOK_URL`；APScheduler 内存调度 job 与调度选主锁。
+
 ### V3 P3 项目与代码（2026-12-15）
 
 升级须知见 [docs/releases/upgrade-v3-p3.md](docs/releases/upgrade-v3-p3.md)。含迁移 `p3_code`、`p3_params`（head 为 `p3_params`）。
