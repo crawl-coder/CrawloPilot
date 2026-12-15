@@ -60,19 +60,29 @@ def test_project_create_logged_with_changes(client, user_token, db_session, seed
 
 def test_spider_changes_mask_secrets(client, user_token, make_project, db_session, seed):
     project = make_project(team_id=seed["team_a"])
+    # V3 P3：爬虫上的 git_* 字段忽略（代码源在项目上）；敏感键仍按字段名脱敏
     resp = client.post(f"{API}/spiders", json={"name": "s1", "project_id": project["id"],
                                                "git_url": "https://example.com/r.git",
                                                "git_username": "u", "git_password": "hunter2"},
                        headers=auth(user_token))
     assert resp.status_code == 201, resp.text
     row = _rows(db_session, action="spider.create")[-1]
-    assert row.changes["git_password"]["to"] == "***"
     assert "hunter2" not in str(row.changes)
+    assert "git_password" not in row.changes
 
     resp = client.put(f"{API}/spiders/{resp.json()['id']}", json={"description": "d"}, headers=auth(user_token))
     assert resp.status_code == 200, resp.text
     row = _rows(db_session, action="spider.update")[-1]
     assert row.changes == {"description": {"from": None, "to": "d"}}
+
+    # 项目默认环境变量里的 token 类键在审计 changes 中脱敏
+    created = client.post(f"{API}/projects", json={
+        "name": "audit-mask", "team_id": seed["team_a"], "default_env": {"API_TOKEN": "hunter2"},
+    }, headers=auth(user_token))
+    assert created.status_code == 201, created.text
+    row = _rows(db_session, action="project.create")[-1]
+    assert row.changes["default_env"]["to"]["API_TOKEN"] == "***"
+    assert "hunter2" not in str(row.changes)
 
 
 def test_user_management_logged(client, admin_token, db_session, seed):

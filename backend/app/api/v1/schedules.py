@@ -381,7 +381,7 @@ async def create_schedule(
         project_id=spider.project_id,
         team_id=spider.project.team_id if spider.project else spider.team_id,
         spider_id=spider.id,
-        spider_name=spider.spider_name or spider.name,
+        spider_name=spider.name,
         node_id=node_id,
         target=target,
         server_id=target_server_id,

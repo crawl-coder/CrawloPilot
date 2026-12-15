@@ -173,9 +173,10 @@ app.include_router(users.router, prefix=settings.API_PREFIX)
 app.include_router(teams.router, prefix=settings.API_PREFIX)
 app.include_router(tokens.router, prefix=settings.API_PREFIX)
 
-# 项目管理
-from app.api.v1 import projects
+# 项目管理（V3 P3：项目代码版本 / Git 同步 / 发布回滚 / 发现）
+from app.api.v1 import projects, project_revisions
 app.include_router(projects.router, prefix=settings.API_PREFIX)
+app.include_router(project_revisions.router, prefix=settings.API_PREFIX)
 
 # 爬虫管理
 from app.api.v1 import spiders, git_credentials

@@ -424,8 +424,8 @@ def e2e(live_backend, make_spider, upload_dir, db_session, seed, tmp_path):
             self.enroll_token, _ = svc.issue_enroll_token(db_session, server)
             db_session.commit()
 
-        def spider(self, files, entry_file=None):
-            sp = make_spider(max_concurrent=0, entry_file=entry_file)
+        def spider(self, files, entry_file=None, name=None):
+            sp = make_spider(max_concurrent=0, entry_file=entry_file, **({"name": name} if name else {}))
             code = upload_dir / f"project_{sp['project_id']}" / f"spider_{sp['id']}"
             for rel, text in files.items():
                 p = code / rel
@@ -519,7 +519,7 @@ def _assert_log_complete(e2e, rid):
 @needs_crawlo
 def test_e2e_crawlo_run_success(e2e, mock_site):
     t0 = time.time()
-    sp, rev = e2e.spider(CRAWLO_PROJECT)
+    sp, rev = e2e.spider(CRAWLO_PROJECT, name="news")
     rid = e2e.run(sp, rev, spider_name="news", env={"MOCK_BASE": mock_site}, timeout_seconds=300)
     proc = e2e.start_agent()
     e2e.wait_agent(proc, 120)

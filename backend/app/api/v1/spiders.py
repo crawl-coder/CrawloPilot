@@ -166,57 +166,52 @@ async def create_spider(
     current_user: Principal = Depends(get_current_user),
     audit: AuditContext = Depends(get_audit),
 ):
-    """创建爬虫（需要项目所属团队的 spider:create）"""
-    # 验证项目存在且调用者有权访问（看不见与不存在同样返回 404，看得见但无权 403）
+    """手工登记一个爬虫（V3 P3：爬虫由版本静态发现；这里只登记 spider name）。
+
+    - 需要项目所属团队的 spider:create；
+    - 兼容旧前端：未给 name 时使用 spider_name 作为 name；git_* 字段忽略（代码源在项目上）。
+    """
     project = get_project_for_user(db, current_user, spider_data.project_id, Perm.SPIDER_CREATE)
 
-    # 检查爬虫名称是否重复
+    raw_name = spider_data.name or spider_data.spider_name
+    name = (raw_name or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="缺少爬虫名称（name）")
+    if len(name) > 128:
+        raise HTTPException(status_code=400, detail="爬虫名称过长")
+
     existing = db.query(Spider).filter(
         Spider.project_id == spider_data.project_id,
-        Spider.name == spider_data.name
+        Spider.name == name
     ).first()
     if existing:
         raise HTTPException(status_code=400, detail="该项目下已存在同名爬虫")
 
-    # 解析 Git 凭据来源：共享凭据池 > 个人凭据 > 手动填写
-    data = spider_data.dict(exclude={"use_my_git_credential"})
-    data["git_url"] = _check_git_url(data.get("git_url"))
-    data["git_branch"] = _check_branch(data.get("git_branch")) or "main"
-    if data.get("git_credential_id"):
-        _check_shared_credential(db, current_user, data["git_credential_id"])
-        # 使用共享凭据时清空内联凭据，避免双份凭据歧义
-        data["git_username"] = None
-        data["git_password"] = None
-        data["git_ssh_key"] = None
-        data["git_passphrase"] = None
-    elif spider_data.use_my_git_credential and data.get("git_url"):
-        from app.services.credential_service import unpack_user_credentials
-        my_cred = unpack_user_credentials(current_user.user)
-        if not my_cred:
-            raise HTTPException(status_code=400, detail="您还未配置个人 Git 凭据，请先在个人中心配置")
-        data["git_auth_type"] = my_cred.get("auth_type") or "password"
-        data["git_username"] = my_cred.get("username") or None
-        data["git_password"] = my_cred.get("password") or None
-        data["git_ssh_key"] = my_cred.get("ssh_key") or None
-        data["git_passphrase"] = my_cred.get("passphrase") or None
-        if not data.get("git_branch") and my_cred.get("default_branch"):
-            data["git_branch"] = my_cred["default_branch"]
-
-    # 内联 Git 凭据加密落库（幂等：已是密文不重复加密）
-    from app.core.crypto import encrypt_if_plain
-    for field in ("git_password", "git_ssh_key", "git_passphrase"):
-        data[field] = encrypt_if_plain(data.get(field))
-
-    # 创建爬虫（冗余 team_id = 项目所属团队）
     new_spider = Spider(
-        **data,
+        name=name,
+        project_id=project.id,
         team_id=project.team_id,
-        status="active"
+        description=spider_data.description,
+        spider_type=spider_data.spider_type or "crawlo",
+        status="active",
+        module=spider_data.module,
+        class_name=spider_data.class_name,
+        missing=False,
+        enabled=True if spider_data.enabled is None else bool(spider_data.enabled),
+        max_concurrent=spider_data.max_concurrent,
+        config=spider_data.config,
+        # 旧字段仅兼容回显
+        spider_name=spider_data.spider_name,
+        entry_file=spider_data.entry_file,
     )
-
     db.add(new_spider)
     db.flush()
-    audit.log(resource=new_spider, changes={k: {"from": None, "to": v} for k, v in data.items() if v is not None})
+    data = {k: v for k, v in {
+        "name": name, "project_id": project.id, "description": spider_data.description,
+        "module": spider_data.module, "class_name": spider_data.class_name,
+        "enabled": new_spider.enabled, "spider_type": "crawlo",
+    }.items() if v is not None}
+    audit.log(resource=new_spider, changes={k: {"from": None, "to": v} for k, v in data.items()})
     db.commit()
     db.refresh(new_spider)
     return SpiderOut.from_spider(new_spider)
@@ -247,11 +242,11 @@ async def update_spider(
         setattr(spider, key, value)
     audit.log(resource=spider, changes=changes)
 
-    # 生命周期同步：爬虫改名 → 同步冗余展示列 schedule.spider_name
+    # 生命周期同步：爬虫改名 → 同步冗余展示列 schedule.spider_name（统一用 name）
     if "name" in update_data:
         from app.models import Schedule
         db.query(Schedule).filter(Schedule.spider_id == spider.id).update(
-            {"spider_name": spider.spider_name or spider.name}
+            {"spider_name": spider.name}
         )
 
     db.commit()
@@ -393,7 +388,14 @@ async def stop_spider(
     }
 
 
-# ==================== 爬虫代码管理 ====================
+# ==================== 爬虫代码管理（V3 P3：只读浏览 + 旧上传 / 克隆转调项目版本） ====================
+
+def _current_revision(db: Session, project):
+    if project is None or not getattr(project, "current_revision_id", None):
+        return None
+    from app.models import CodeRevision
+    return db.query(CodeRevision).filter(CodeRevision.id == project.current_revision_id).first()
+
 
 @router.get("/{spider_id}/files/tree")
 async def get_spider_file_tree(
@@ -402,21 +404,26 @@ async def get_spider_file_tree(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """获取爬虫文件树"""
-    from app.services.file_service import FileService
+    """获取爬虫文件树（V3 P3：读项目当前版本的代码包，只读；无当前版本时兼容旧代码目录）"""
+    from app.services import code_revision as revisions
+    from app.services import project_revisions as pr
 
     spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_READ)
+    rev = _current_revision(db, spider.project)
+    if rev is not None:
+        try:
+            return pr.browse_tree(rev, path=path, max_depth=3)
+        except revisions.RevisionUnavailable as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
-    # 获取爬虫代码目录（精确路径，不回退到项目目录）
+    # 兼容 P1/P2 遗留项目（没有项目当前版本）
+    from app.services.file_service import FileService
     spider_code_dir = existing_spider_code_dir(spider.project_id, spider.id)
-
     if not spider_code_dir or not os.path.exists(spider_code_dir):
-        return {"error": "爬虫代码目录不存在，请先上传代码"}
-
+        return {"error": "项目还没有当前版本，也没有旧代码目录，请先上传代码包或同步 Git"}
     try:
         file_service = FileService(spider_code_dir)
-        tree = file_service.get_file_tree(path, max_depth=3)
-        return tree
+        return file_service.get_file_tree(path, max_depth=3)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -428,281 +435,30 @@ async def get_spider_file_content(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """获取爬虫文件内容"""
-    from app.services.file_service import FileService
+    """获取爬虫文件内容（只读；项目当前版本优先，无版本时兼容旧代码目录）"""
+    from app.services import code_revision as revisions
+    from app.services import project_revisions as pr
 
     spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_READ)
+    rev = _current_revision(db, spider.project)
+    if rev is not None:
+        try:
+            return pr.browse_content(rev, path)
+        except revisions.RevisionUnavailable as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
+    from app.services.file_service import FileService
     spider_code_dir = existing_spider_code_dir(spider.project_id, spider.id)
-
     if not spider_code_dir:
         raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
-
     file_service = FileService(spider_code_dir)
     result = file_service.read_file(path)
-
     if "error" in result:
         raise HTTPException(status_code=400, detail=result["error"])
-
     return result
 
 
-@router.post("/{spider_id}/files/content")
-@audit_action("code.file.write", "spider")
-async def save_spider_file_content(
-    spider_id: int,
-    request: dict,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """保存爬虫文件内容"""
-    from app.services.file_service import FileService
-    path = request.get("path")
-    content = request.get("content")
-    if not path:
-        raise HTTPException(status_code=422, detail="缺少 path 参数")
-    if content is None:
-        raise HTTPException(status_code=422, detail="缺少 content 参数")
-
-    spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_WRITE)
-
-    spider_code_dir = existing_spider_code_dir(spider.project_id, spider.id)
-
-    if not spider_code_dir:
-        raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
-
-    file_service = FileService(spider_code_dir)
-    result = file_service.write_file(path, content)
-
-    if not result["success"]:
-        raise HTTPException(status_code=400, detail=result["message"])
-
-    audit.log(resource=spider, detail=f"path={path}")
-    db.commit()
-    return result
-
-
-@router.post("/{spider_id}/files/create")
-@audit_action("code.file.create", "spider")
-async def create_spider_file(
-    spider_id: int,
-    path: str,
-    is_directory: bool = False,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """创建爬虫文件或目录"""
-    from app.services.file_service import FileService
-
-    spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_WRITE)
-
-    spider_code_dir = existing_spider_code_dir(spider.project_id, spider.id)
-
-    if not spider_code_dir:
-        raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
-
-    file_service = FileService(spider_code_dir)
-    result = file_service.create_file(path, is_directory)
-
-    if not result["success"]:
-        raise HTTPException(status_code=400, detail=result["message"])
-
-    audit.log(resource=spider, detail=f"path={path} dir={is_directory}")
-    db.commit()
-    return result
-
-
-@router.delete("/{spider_id}/files")
-@audit_action("code.file.delete", "spider")
-async def delete_spider_file(
-    spider_id: int,
-    path: str,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """删除爬虫文件或目录"""
-    from app.services.file_service import FileService
-
-    spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_WRITE)
-
-    spider_code_dir = existing_spider_code_dir(spider.project_id, spider.id)
-
-    if not spider_code_dir:
-        raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
-
-    file_service = FileService(spider_code_dir)
-    result = file_service.delete_file(path)
-
-    if not result["success"]:
-        raise HTTPException(status_code=400, detail=result["message"])
-
-    audit.log(resource=spider, detail=f"path={path}")
-    db.commit()
-    return result
-
-
-@router.post("/{spider_id}/git/clone")
-@audit_action("code.git.clone", "spider")
-async def clone_spider_git_repo(
-    spider_id: int,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """
-    从 Git 仓库克隆代码到爬虫代码目录
-
-    - 只支持 https / ssh / user@host:path（S4），凭据仓库支持密码/Token 或 SSH 私钥
-    - 克隆到 uploads/project_{id}/spider_{id}/，保留 .git（remote URL 去掉凭据）
-    """
-    from urllib.parse import urlparse, urlunparse, quote
-    import subprocess, tempfile, shutil, signal
-    from app.services.file_service import FileService
-    from app.services.git_service import git_base_cmd, git_env, redact_git_output
-    from app.services.safe_archive import copy_tree_no_follow
-
-    def _run_git_clone(cmd, timeout=180):
-        """运行 git clone，超时/失败时清理整个进程组"""
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except OSError:
-                pass
-            proc.communicate()
-            return "Git 克隆超时（180 秒）"
-        if proc.returncode != 0:
-            return (stderr or stdout).strip() or "git clone 失败"
-        return None
-
-    spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_WRITE)
-    if not spider.git_url:
-        raise HTTPException(status_code=400, detail="该爬虫未配置 Git 仓库地址")
-
-    # 统一校验（S4）：只允许 https / ssh / 严格的 user@host:path
-    git_url = _check_git_url(spider.git_url)
-    branch = _check_branch((spider.git_branch or "main").strip()) or "main"
-    parsed = urlparse(git_url)
-
-    # 解析实际使用的凭据（共享凭据池 > 爬虫内联凭据）
-    from app.services.credential_service import resolve_spider_git_credentials
-    git_cred = resolve_spider_git_credentials(db, spider)
-    secrets = [git_cred.git_password, git_cred.git_passphrase]
-
-    # 组装克隆 URL / SSH 环境
-    clone_url = git_url
-    env = git_env()
-    key_path = None
-    askpass_path = None
-    if git_cred.git_auth_type == "password" and (git_cred.git_username or git_cred.git_password):
-        if parsed.scheme == "https":
-            username = quote(git_cred.git_username or "x-access-token", safe="")
-            password = quote(git_cred.git_password or "", safe="")
-            netloc = f"{username}:{password}@{parsed.netloc.rsplit('@', 1)[-1]}"
-            clone_url = urlunparse(
-                (parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
-            )
-    elif git_cred.git_auth_type == "ssh" and git_cred.git_ssh_key:
-        try:
-            key_fd, key_path = tempfile.mkstemp(prefix="crawlo_git_key_")
-            os.close(key_fd)
-            with open(key_path, "w", encoding="utf-8") as f:
-                f.write(git_cred.git_ssh_key)
-            os.chmod(key_path, 0o600)
-            env["GIT_SSH_COMMAND"] = (
-                f"ssh -i {key_path} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-            )
-            # 私钥密码：SSH_ASKPASS 方式提供（密码走环境变量，不落明文脚本）
-            if git_cred.git_passphrase:
-                ask_fd, askpass_path = tempfile.mkstemp(prefix="crawlo_git_askpass_", text=True)
-                with os.fdopen(ask_fd, "w", encoding="utf-8") as f:
-                    f.write('#!/bin/sh\nprintf "%s" "$CRAWLO_GIT_PASS"\n')
-                os.chmod(askpass_path, 0o700)
-                env["SSH_ASKPASS"] = askpass_path
-                env["SSH_ASKPASS_REQUIRE"] = "force"  # OpenSSH 8.4+
-                env["CRAWLO_GIT_PASS"] = git_cred.git_passphrase
-        except OSError as e:
-            if key_path:
-                os.unlink(key_path)
-            raise HTTPException(status_code=500, detail=f"SSH 私钥写入失败: {e}")
-
-    spider_code_dir = spider_code_path(spider.project_id, spider.id)
-    # 目录非空时不覆盖，避免误删已有代码
-    if os.path.isdir(spider_code_dir) and any(os.scandir(spider_code_dir)):
-        raise HTTPException(status_code=400, detail="爬虫代码目录非空，请先清空代码目录或删除爬虫后重试")
-
-    tmp_dir = tempfile.mkdtemp(prefix="crawlo_git_clone_")
-    try:
-        # 完整克隆（不用 --depth），保留分支历史以支持切换分支/提交/推送；URL 前加 --
-        cmds = [
-            git_base_cmd() + ["clone", "--branch", branch, "--", clone_url, tmp_dir],
-            git_base_cmd() + ["clone", "--", clone_url, tmp_dir],
-        ]
-        last_err = ""
-        for i, cmd in enumerate(cmds):
-            # 上一次尝试失败可能留下半成品，先清空
-            if i > 0:
-                for item in os.listdir(tmp_dir):
-                    p = os.path.join(tmp_dir, item)
-                    if os.path.isdir(p) and not os.path.islink(p):
-                        shutil.rmtree(p, ignore_errors=True)
-                    else:
-                        os.unlink(p)
-            last_err = _run_git_clone(cmd) or ""
-            if not last_err:
-                break
-
-        if last_err:
-            detail = redact_git_output(last_err, secrets)[-500:]
-            raise HTTPException(status_code=500, detail=f"Git 克隆失败: {detail}")
-
-        # 复制时不跟随符号链接（仓库里的链接按链接本身保存）
-        copy_tree_no_follow(tmp_dir, spider_code_dir)
-
-        # 保留 .git 元数据（代码目录即完整仓库，支持提交/推送/切分支）
-        # 但需清理 remote URL 中的凭据，避免密码/Token 落盘到 .git/config
-        from app.services.git_service import sanitize_remote_url, set_repo_identity
-        sanitize_remote_url(spider_code_dir, git_url)
-        set_repo_identity(
-            spider_code_dir,
-            name=current_user.username or "CrawloPilot",
-            email=current_user.email or "bot@crawlo.local",
-        )
-
-        file_service = FileService(spider_code_dir)
-        tree = file_service.get_file_tree("", max_depth=3)
-        audit.log(resource=spider, detail=f"branch={branch}")
-        db.commit()
-        return {
-            "message": "Git 仓库克隆成功",
-            "code_dir": spider_code_dir,
-            "files": tree,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Git 克隆失败: {redact_git_output(str(e), secrets)}")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        for p in (key_path, askpass_path):
-            if p:
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
-
+# ==================== 旧上传 / 克隆：转调项目版本（兼容过渡） ====================
 
 @router.post("/{spider_id}/upload")
 @audit_action("code.upload", "spider")
@@ -713,100 +469,113 @@ async def upload_spider_code(
     current_user: Principal = Depends(get_current_user),
     audit: AuditContext = Depends(get_audit),
 ):
-    """
-    上传爬虫代码包，解压到 uploads/project_{id}/spider_{id}/
-
-    - 支持 .zip / .tar / .tar.gz / .tgz / .tar.bz2（与前端一致）
-    - 流式读取，超过 100 MB 立即中止
-    - 安全解压（S3）：拒绝链接 / 设备 / FIFO / 绝对路径 / ..，累计大小与文件数设上限，
-      跳过 .git 与 __MACOSX
-    - 解压后若根目录只有一个文件夹（常见 ZIP 外层目录），自动拍平一层
-    """
-    import tempfile, shutil
-    from app.services.file_service import FileService
-    from app.services.safe_archive import (
-        ALLOWED_SUFFIXES, MAX_UPLOAD_BYTES, ArchiveError,
-        archive_suffix, copy_tree_no_follow, safe_extract,
-    )
+    """旧接口兼容：上传代码包 → 在爬虫所属项目上创建版本（项目无当前版本时自动发布）。"""
+    from app.services.project_revisions import browse_tree, create_revision_from_upload, revision_detail
 
     spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_WRITE)
-
+    project = spider.project
+    if project is None:
+        raise HTTPException(status_code=400, detail="爬虫所属项目不存在")
     filename = file.filename or ""
-    ext = archive_suffix(filename)
-    if not ext:
-        raise HTTPException(
-            status_code=400,
-            detail=f"不支持的文件类型: {os.path.splitext(filename)[1].lower()}，支持: {list(ALLOWED_SUFFIXES)}",
-        )
-
-    spider_code_dir = spider_code_path(spider.project_id, spider.id)
-    # 目录非空时不覆盖，避免误删已有代码
-    if os.path.isdir(spider_code_dir) and any(os.scandir(spider_code_dir)):
-        raise HTTPException(status_code=400, detail="爬虫代码目录非空，请先清空代码目录或删除爬虫后重试")
-
-    tmp_dir = tempfile.mkdtemp(prefix="crawlo_upload_")
+    rev, created = await create_revision_from_upload(
+        db, project, file, filename, created_by=getattr(current_user, "id", None), actor=current_user,
+        auto_publish=True,
+    )
+    audit.log(resource=spider, detail=f"project={project.id} revision={rev.id} digest={rev.digest[:12]} "
+                                      f"file={filename[:128]}")
+    db.commit()
+    db.refresh(project)
     try:
-        # 流式读取：边读边写临时文件，超过上限立即中止
-        archive_path = os.path.join(tmp_dir, "code" + ext)
-        total = 0
-        with open(archive_path, "wb") as f:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="文件大小不能超过 100MB")
-                f.write(chunk)
-        if total == 0:
-            raise HTTPException(status_code=400, detail="上传文件为空")
+        tree = browse_tree(rev)
+    except Exception:
+        tree = None
+    return {
+        "message": "代码上传成功",
+        "revision": revision_detail(rev, project.current_revision_id),
+        "created": created,
+        "files": tree,
+    }
 
-        extract_dir = os.path.join(tmp_dir, "extracted")
-        os.makedirs(extract_dir)
-        safe_extract(archive_path, ext, extract_dir)
 
-        # 解压后只有一个顶层文件夹时拍平一层（ZIP 常见结构）
-        entries = [e for e in os.listdir(extract_dir) if e != ".DS_Store"]
-        if len(entries) == 1 and os.path.isdir(os.path.join(extract_dir, entries[0])):
-            extract_dir = os.path.join(extract_dir, entries[0])
+def _clone_compat(db: Session, current_user: Principal, audit: AuditContext, spider_id: int):
+    from types import SimpleNamespace
+    from app.services.git_mirror import GitSyncError, sync_project_git
+    from app.services.git_service import validate_git_url
+    from app.services.project_revisions import browse_tree, publish_revision, revision_detail
 
-        copy_tree_no_follow(extract_dir, spider_code_dir)
-
-        file_service = FileService(spider_code_dir)
-        tree = file_service.get_file_tree("", max_depth=3)
-        audit.log(resource=spider, detail=f"file={filename[:128]} bytes={total}")
-        db.commit()
-        return {
-            "message": "代码上传成功",
-            "code_dir": spider_code_dir,
-            "files": tree,
-        }
-    except HTTPException:
-        raise
-    except ArchiveError as e:
+    spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_WRITE)
+    project = spider.project
+    if project is None:
+        raise HTTPException(status_code=400, detail="爬虫所属项目不存在")
+    git_url = (project.git_url if (project.source_type or "upload") == "git" else None) or spider.git_url
+    if not git_url:
+        raise HTTPException(status_code=400, detail="该爬虫未配置 Git 仓库地址")
+    try:
+        validate_git_url(git_url)
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.exception("代码上传失败")
-        raise HTTPException(status_code=500, detail=f"代码上传失败: {type(e).__name__}")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if (project.source_type or "upload") == "git" and project.git_url:
+        target = project
+        ref = project.git_ref or "main"
+    else:
+        ref = spider.git_branch or "main"
+        target = SimpleNamespace(
+            id=project.id, git_url=git_url, git_ref=ref, subdir=None,
+            git_credential_id=spider.git_credential_id or project.git_credential_id,
+        )
+    try:
+        result = sync_project_git(
+            db, target, ref=ref, created_by=getattr(current_user, "id", None),
+            actor=current_user, validate_url=bool(project.git_url and (project.source_type or "upload") == "git"),
+        )
+    except GitSyncError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    rev = result["revision"]
+    if project.current_revision_id is None and rev.status == "ready":
+        publish_revision(db, project, rev, actor=current_user)
+    audit.log(resource=spider, detail=f"project={project.id} revision={rev.id} commit={result['commit'][:12]}")
+    db.commit()
+    db.refresh(project)
+    try:
+        tree = browse_tree(rev)
+    except Exception:
+        tree = None
+    return {
+        "message": "Git 仓库克隆成功",
+        "revision": revision_detail(rev, project.current_revision_id),
+        "created": result["created"],
+        "files": tree,
+    }
 
 
-# ==================== Git 工作流（提交/推送/拉取/分支） ====================
+@router.post("/{spider_id}/git/clone")
+@audit_action("code.git.clone", "spider")
+async def clone_spider_git_repo(
+    spider_id: int,
+    db: Session = Depends(get_db),
+    current_user: Principal = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
+):
+    """旧接口兼容：从 Git 同步项目代码（生成项目版本；项目无当前版本时自动发布）。"""
+    return _clone_compat(db, current_user, audit, spider_id)
 
-class GitCommitRequest(BaseModel):
-    """提交改动请求"""
-    message: str
+
+@router.post("/{spider_id}/clone")
+@audit_action("code.git.clone", "spider")
+async def clone_spider_alias(
+    spider_id: int,
+    db: Session = Depends(get_db),
+    current_user: Principal = Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
+):
+    """旧接口别名（/{id}/clone）"""
+    return _clone_compat(db, current_user, audit, spider_id)
 
 
-class GitCheckoutRequest(BaseModel):
-    """切换分支请求"""
-    branch: str
-    create: bool = False
-
+# ==================== Git 只读信息（写操作已下线） ====================
 
 def _get_git_service(spider_id: int, db: Session, current_user: Principal, perm: str = Perm.CODE_READ):
-    """获取爬虫对应的 GitService，校验归属、权限、存在性与仓库状态（凭据走统一解析）"""
+    """旧工作区 GitService（只读状态 / 分支）：仅当旧代码目录存在时可用"""
     from app.services.git_service import GitService
     from app.services.credential_service import resolve_spider_git_credentials
 
@@ -825,10 +594,13 @@ async def get_git_status(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """获取仓库状态：当前分支/改动文件数/领先落后远程"""
+    """获取仓库状态（只读）：当前分支/改动文件数/领先落后远程"""
     from app.services.git_service import GitOperationError
 
-    spider, git = _get_git_service(spider_id, db, current_user)
+    spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_READ)
+    if not existing_spider_code_dir(spider.project_id, spider.id):
+        return {"is_repo": False, "detail": "项目使用 Git 镜像同步（无本地工作区）", "mirror_sync": True}
+    _, git = _get_git_service(spider_id, db, current_user)
     if not git.is_repo():
         return {"is_repo": False, "detail": "代码目录不是 Git 仓库"}
     try:
@@ -843,105 +615,19 @@ async def get_git_branches(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """获取分支列表：当前/本地/远程"""
+    """获取分支列表（只读）"""
     from app.services.git_service import GitOperationError
 
+    spider = get_spider_for_user(db, current_user, spider_id, Perm.CODE_READ)
+    if not existing_spider_code_dir(spider.project_id, spider.id):
+        project = spider.project
+        if project is not None and (project.source_type or "upload") == "git":
+            from app.services import git_mirror
+            data = git_mirror.branches(project.id)
+            return {"current": project.git_ref, "local": data["branches"], "remote": [], "tags": data["tags"]}
+        raise HTTPException(status_code=400, detail="爬虫代码目录不存在")
     _, git = _get_git_service(spider_id, db, current_user)
     try:
         return git.branches()
     except GitOperationError as e:
         raise HTTPException(status_code=400, detail=str(e))
-
-
-@router.post("/{spider_id}/git/commit")
-@audit_action("code.git.commit", "spider")
-async def git_commit(
-    spider_id: int,
-    body: GitCommitRequest,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """提交全部改动（提交人为当前登录用户）"""
-    from app.services.git_service import GitOperationError
-
-    spider, git = _get_git_service(spider_id, db, current_user, Perm.CODE_WRITE)
-    try:
-        result = git.commit(
-            body.message,
-            author_name=current_user.username or "CrawloPilot",
-            author_email=current_user.email or "bot@crawlo.local",
-        )
-    except GitOperationError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    audit.log(resource=spider, detail=f"message={body.message[:200]}")
-    db.commit()
-    return result
-
-
-@router.post("/{spider_id}/git/push")
-@audit_action("code.git.push", "spider")
-async def git_push(
-    spider_id: int,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """推送当前分支到远程（自动使用爬虫配置的凭据）"""
-    from app.services.git_service import GitOperationError
-
-    spider, git = _get_git_service(spider_id, db, current_user, Perm.CODE_WRITE)
-    if not spider.git_url:
-        raise HTTPException(status_code=400, detail="该爬虫未配置 Git 仓库地址")
-    try:
-        result = git.push()
-    except GitOperationError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    audit.log(resource=spider)
-    db.commit()
-    return result
-
-
-@router.post("/{spider_id}/git/pull")
-@audit_action("code.git.pull", "spider")
-async def git_pull(
-    spider_id: int,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """从远程拉取当前分支（有未提交改动时拒绝，冲突时提示手动处理）"""
-    from app.services.git_service import GitOperationError
-
-    spider, git = _get_git_service(spider_id, db, current_user, Perm.CODE_WRITE)
-    if not spider.git_url:
-        raise HTTPException(status_code=400, detail="该爬虫未配置 Git 仓库地址")
-    try:
-        result = git.pull()
-    except GitOperationError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    audit.log(resource=spider)
-    db.commit()
-    return result
-
-
-@router.post("/{spider_id}/git/checkout")
-@audit_action("code.git.checkout", "spider")
-async def git_checkout(
-    spider_id: int,
-    body: GitCheckoutRequest,
-    db: Session = Depends(get_db),
-    current_user: Principal = Depends(get_current_user),
-    audit: AuditContext = Depends(get_audit),
-):
-    """切换分支（create=true 时基于当前分支新建）"""
-    from app.services.git_service import GitOperationError
-
-    spider, git = _get_git_service(spider_id, db, current_user, Perm.CODE_WRITE)
-    try:
-        result = git.checkout(body.branch, create=body.create)
-    except GitOperationError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    audit.log(resource=spider, detail=f"branch={body.branch} create={body.create}")
-    db.commit()
-    return result

@@ -177,6 +177,7 @@ def create_and_run_task(
         任务信息 dict（message / task_id / mode / revision_id / ...）
     """
     from app.services import code_revision as revisions
+    from app.services.run_service import resolve_run_revision
 
     scheduled_for = scheduled_for if scheduled_for is not None else expected_run_at
     if distribution_mode and distribution_mode != "standalone":
@@ -187,14 +188,13 @@ def create_and_run_task(
         raise ValueError("爬虫不存在")
     if spider.status == SpiderStatus.DISABLED:
         raise ValueError("爬虫已禁用，无法运行")
+    if not getattr(spider, "enabled", True) or getattr(spider, "missing", False):
+        raise ValueError("爬虫已禁用或在当前版本中已不存在，无法运行")
     if not node_id:
         check_local_execution_allowed(actor)
     effective_timeout = resolve_timeout(
         timeout_seconds if timeout_seconds is not None else timeout, spider
     )
-
-    if revision_id is None and not existing_spider_code_dir(spider.project_id, spider.id):
-        raise ValueError("爬虫代码目录不存在，请先上传代码或克隆Git仓库")
 
     node = None
     if node_id:
@@ -211,29 +211,21 @@ def create_and_run_task(
             if server and (server.admin_state or "active") != "active":
                 raise ValueError(f"服务器 {server.name} 当前为 {server.admin_state}，暂不能分配任务")
 
-    # 代码版本：指定了就校验可用（重试沿用），否则把当前代码目录打包（相同内容复用同一版本）
-    if revision_id is not None:
-        rev = revisions.get_revision(db, revision_id)
-        if not rev or (rev.spider_id is not None and rev.spider_id != spider.id):
-            raise ValueError("代码版本不存在")
-        try:
-            revisions.ensure_available(rev)
-        except revisions.RevisionUnavailable as e:
-            raise ValueError(f"{e}，请使用最新代码重试（use_latest_code=true）")
-        revisions.touch_revision(db, rev)
-        db.commit()
-    else:
-        rev = revisions.snapshot_spider(db, spider, created_by=getattr(actor, "id", None))
+    # 代码版本：项目当前版本优先（V3 P3）；没有当前版本时回退按爬虫目录打包（P1/P2 兼容）
+    project = db.query(Project).filter(Project.id == spider.project_id).first()
+    rev = resolve_run_revision(
+        db, spider, project, revision_id=revision_id, use_latest_code=(revision_id is None),
+        created_by=getattr(actor, "id", None),
+    )
 
     # 按节点类型确定部署模式，供 executor_registry 分发 stop/status/logs
     deploy_mode = DeployMode.from_connect_type(node.connect_type if node else None)
-    project = db.query(Project).filter(Project.id == spider.project_id).first()
     now = cn_now()
     task = TaskInstance(
         team_id=project.team_id if project else None,
         project_id=spider.project_id,
         spider_id=spider.id,
-        spider_name=spider.spider_name or spider.name,
+        spider_name=spider.name,
         schedule_id=schedule_id,
         trigger=trigger or ("schedule" if schedule_id else "manual"),
         triggered_by=getattr(actor, "id", None),
@@ -261,7 +253,7 @@ def create_and_run_task(
     db.commit()
     db.refresh(task)
 
-    spider_name = spider.spider_name or spider.name
+    spider_name = spider.name
     task_args = task.legacy_args
     task_env = dict(task.env or {})
     code_dir = None

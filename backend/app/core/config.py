@@ -199,6 +199,9 @@ class Settings(BaseSettings):
     EVENT_OUTBOX_RETENTION_DAYS: int = 7       # event_outbox 保留天数（P1 无消费者）
     ARTIFACT_GC_INTERVAL_SECONDS: int = 3600   # 代码包 / 工作目录 / outbox 回收周期
 
+    # V3 P3 项目 Git 自动同步周期（app/worker.py 周期任务；只检查 auto_sync 项目）
+    PROJECT_SYNC_INTERVAL_SECONDS: int = 600
+
     # V3 P2 Agent 协议 v1（docs/designs/agent-protocol-v1.md，app/api/agent_v1）
     AGENT_MIN_VERSION: str = "1.0.0"              # 低于该版本的 Agent：hello / heartbeat / claim / enroll 返回 426
     AGENT_HEARTBEAT_INTERVAL_SECONDS: int = 15     # 下发给 Agent 的心跳间隔

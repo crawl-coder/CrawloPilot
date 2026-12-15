@@ -115,8 +115,6 @@ def _matrix(w):
         ("查看调度", "get", f"/schedules/{sc}", None, V),
         ("调度历史", "get", f"/schedules/{sc}/history", None, V),
         ("改爬虫设置", "put", f"/spiders/{s}", {"description": "x"}, D),
-        ("改文件", "post", f"/spiders/{s}/files/content", {"path": "run.py", "content": "print(1)\n"}, D),
-        ("新建文件", "post", f"/spiders/{s}/files/create?path=new.py", None, D),
         ("运行爬虫", "post", f"/spiders/{s}/run", {}, D),
         ("停止爬虫", "post", f"/spiders/{s}/stop", None, D),
         ("新建任务", "post", "/execution/tasks", {"spider_id": str(s)}, D),

@@ -1,5 +1,5 @@
 from app.core.database import Base
-from sqlalchemy import Column, BigInteger, String, Text, DateTime, Enum, Boolean, ForeignKey, JSON, DECIMAL, Integer, UniqueConstraint, Float, Index, false
+from sqlalchemy import Column, BigInteger, String, Text, DateTime, Enum, Boolean, ForeignKey, JSON, DECIMAL, Integer, UniqueConstraint, Float, Index, false, true
 from sqlalchemy.orm import relationship, validates
 from datetime import datetime
 from app.core.time_utils import cn_now
@@ -204,45 +204,37 @@ class ProjectStatus(str, enum.Enum):
 
 
 class Project(Base):
+    """项目 = 一个 Crawlo 代码源（V3 P3，计划 4.2）。
+
+    代码源可以是 Git 仓库（git_url / git_ref / git_credential_id / subdir）或上传的代码包；
+    版本是不可变的 code_revision，current_revision_id 是"发布"指针（回滚 = 指回旧版本）。
+    """
     __tablename__ = "project"
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128), nullable=False, index=True)
     team_id = Column(BigInteger, ForeignKey("team.id"), nullable=False)
     description = Column(Text)
     git_url = Column(String(512))
+    # ---- V3 P3：代码源 ----
+    source_type = Column(String(16), nullable=False, default="upload", server_default="upload")  # git | upload
+    git_ref = Column(String(128), nullable=False, default="main", server_default="main")  # 分支 / tag / commit
+    git_credential_id = Column(BigInteger, ForeignKey("git_credential.id", name="fk_project_git_credential_id"),
+                               nullable=True, index=True)
+    subdir = Column(String(512), nullable=True)  # crawlo.cfg 所在子目录（空 = 仓库根）
+    auto_sync = Column(Boolean, nullable=False, default=False, server_default=false())
+    current_revision_id = Column(BigInteger, ForeignKey("code_revision.id", name="fk_project_current_revision_id"),
+                                 nullable=True)
+    default_settings = Column(JSON, nullable=True)
+    default_env = Column(JSON, nullable=True)
     status = Column(Enum(ProjectStatus), default=ProjectStatus.ACTIVE)
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
-    
+
     # Relationships
     team = relationship("Team", back_populates="projects")
-    versions = relationship("ProjectVersion", back_populates="project")
     schedules = relationship("Schedule", back_populates="project")
     spiders = relationship("Spider", back_populates="project")
-
-
-class ProjectVersionStatus(str, enum.Enum):
-    BUILDING = "building"
-    READY = "ready"
-    DEPLOYED = "deployed"
-
-
-class ProjectVersion(Base):
-    # V3 删除：项目版本接口已删除。P0 不加迁移，表与模型暂留，代码中已无读写；P1 随迁移一并删除（见 docs/v3-refactor-plan.md）
-    __tablename__ = "project_version"
-    
-    id = Column(BigInteger, primary_key=True, autoincrement=True)
-    project_id = Column(BigInteger, ForeignKey("project.id"), nullable=False)
-    version = Column(String(32), nullable=False, index=True)
-    package_url = Column(String(512))
-    config_snapshot = Column(JSON)
-    image_tag = Column(String(128))
-    status = Column(Enum(ProjectVersionStatus), default=ProjectVersionStatus.BUILDING)
-    created_at = Column(DateTime, default=cn_now)
-    
-    # Relationships
-    project = relationship("Project", back_populates="versions")
 
 
 class GitCredential(Base):
@@ -308,8 +300,14 @@ class Spider(Base):
     
     # 代码相关
     code_path = Column(String(512))  # 代码目录路径
+    # entry_file / spider_name 保留列不删（兼容旧执行器与旧脚本入口）；爬虫名统一用 name
     entry_file = Column(String(256))  # 入口文件 (如 run.py)
-    spider_name = Column(String(128))  # 爬虫名称 (用于 crawlo run)
+    spider_name = Column(String(128))  # 旧字段：兼容保留，新代码不写
+    # ---- V3 P3：由版本静态发现/手工登记 ----
+    module = Column(String(256), nullable=True)       # 如 hello_crawlo.spiders.hello
+    class_name = Column(String(128), nullable=True)   # 如 HelloSpider
+    missing = Column(Boolean, nullable=False, default=False, server_default=false())  # 当前版本中已找不到
+    enabled = Column(Boolean, nullable=False, default=True, server_default=true())
     
     # 配置
     config = Column(JSON)  # 爬虫配置
@@ -593,43 +591,83 @@ class EventOutbox(Base):
 
 
 class CodeRevision(Base):
-    """代码版本（计划 4.2，内容不可变）。
+    """代码版本（计划 4.2，内容不可变，V3 P3 改为按项目编号）。
 
-    P1 代码仍挂在爬虫上，按爬虫记录（spider_id + seq）；P3 上移到项目。
-    代码包：{UPLOAD_DIR}/artifacts/<digest>.tar.gz（确定性打包，相同内容共用一个文件）。
+    - 唯一键 (project_id, digest) 与 (project_id, seq)；spider_id 保留可空列供历史（P1 按爬虫版本），不再新写。
+    - 代码包：{UPLOAD_DIR}/artifacts/<digest>.tar.gz（确定性打包，相同内容共用一个文件）。
+    - spiders / check_result：静态发现的爬虫与校验结果；status：ready / failed / purged。
     """
     __tablename__ = "code_revision"
     __table_args__ = (
-        UniqueConstraint("spider_id", "digest", name="uq_code_revision_spider_digest"),
-        UniqueConstraint("spider_id", "seq", name="uq_code_revision_spider_seq"),
+        UniqueConstraint("project_id", "digest", name="uq_code_revision_project_digest"),
+        UniqueConstraint("project_id", "seq", name="uq_code_revision_project_seq"),
     )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
-    project_id = Column(BigInteger, nullable=True, index=True)
-    spider_id = Column(BigInteger, nullable=True)
+    project_id = Column(BigInteger, nullable=False, index=True)
+    spider_id = Column(BigInteger, nullable=True)  # 历史兼容：P1 按爬虫版本的行保留，新版本不写
     seq = Column(Integer, nullable=False)
     digest = Column(String(64), nullable=False, index=True)  # sha256（未压缩的确定性 tar 流）
     artifact_key = Column(String(255), nullable=False)  # 相对 UPLOAD_DIR：artifacts/<digest>.tar.gz
     size = Column(BigInteger, nullable=True)  # 代码包字节数（压缩后）
-    source = Column(String(16), nullable=False, default="snapshot")  # migrated|snapshot|upload|git
+    source = Column(String(16), nullable=False, default="snapshot")  # migrated|snapshot|upload|git|template
     git_commit = Column(String(64), nullable=True)
+    message = Column(String(512), nullable=True)
     requirements_digest = Column(String(64), nullable=True)
-    status = Column(String(16), nullable=False, default="ready", server_default="ready")  # ready|purged
+    python_version = Column(String(32), nullable=True)
+    crawlo_version = Column(String(32), nullable=True)
+    spiders = Column(JSON, nullable=True)       # 发现结果：[{name, class, module, allowed_domains}]
+    check_result = Column(JSON, nullable=True)  # 校验结果（crawlo.cfg / 冲突 / 警告）
+    build_log = Column(Text, nullable=True)
+    status = Column(String(16), nullable=False, default="ready", server_default="ready")  # ready|failed|purged
     created_by = Column(BigInteger, nullable=True)
     created_at = Column(DateTime, default=cn_now)
     last_used_at = Column(DateTime, nullable=True)  # 最近一次被运行钉住（回收按此计算保留期）
 
 
-class EnvironmentConfig(Base):
-    __tablename__ = "environment_config"
-    
+class RevisionEvent(Base):
+    """版本发布 / 回滚 / 同步 / 上传事件（V3 P3）"""
+    __tablename__ = "revision_event"
+    __table_args__ = (
+        Index("ix_revision_event_project_created", "project_id", "created_at"),
+    )
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
-    project_id = Column(BigInteger, ForeignKey("project.id"), nullable=False)
-    env_name = Column(String(32), nullable=False)  # dev/test/prod
-    config = Column(JSON)
-    is_active = Column(Boolean, default=False)
+    project_id = Column(BigInteger, ForeignKey("project.id", name="fk_revision_event_project_id", ondelete="CASCADE"),
+                        nullable=False)
+    from_revision_id = Column(BigInteger, ForeignKey("code_revision.id", name="fk_revision_event_from_revision_id"),
+                              nullable=True)
+    to_revision_id = Column(BigInteger, ForeignKey("code_revision.id", name="fk_revision_event_to_revision_id"),
+                            nullable=True)
+    action = Column(String(16), nullable=False)  # publish | rollback | sync | upload
+    actor = Column(String(128), nullable=True)
     created_at = Column(DateTime, default=cn_now)
-    updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
+
+
+class ProjectJob(Base):
+    """项目代码后台作业（V3 P3）：sync（Git 镜像同步）/ build（发现与校验）。
+
+    由 app/services/project_jobs.py 在后台线程执行；log 为逐行追加的文本日志（不含凭据明文）。
+    """
+    __tablename__ = "project_job"
+    __table_args__ = (
+        Index("ix_project_job_project_created", "project_id", "created_at"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    project_id = Column(BigInteger, ForeignKey("project.id", name="fk_project_job_project_id", ondelete="CASCADE"),
+                        nullable=False)
+    type = Column(String(16), nullable=False)  # sync | build
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")  # pending|running|succeeded|failed
+    params = Column(JSON, nullable=True)
+    log = Column(Text, nullable=True)
+    message = Column(String(512), nullable=True)
+    revision_id = Column(BigInteger, ForeignKey("code_revision.id", name="fk_project_job_revision_id"),
+                         nullable=True)
+    created_by = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
 
 
 # ==================== Phase 2: 部署引擎（V3 删除，模型暂留） ====================
@@ -650,12 +688,13 @@ class DeployStrategy(str, enum.Enum):
 
 
 class Deploy(Base):
-    # V3 删除：部署模块（deploy.py / deploy_service.py）已删除。P0 不加迁移，表与模型暂留，代码中已无读写；P1 随迁移一并删除（见 docs/v3-refactor-plan.md）
+    # V3 删除：部署模块（deploy.py / deploy_service.py）已删除。表与模型暂留（3.1 删除）；
+    # P3 已删除 project_version 表，version_id 保留普通列（无外键）。
     __tablename__ = "deploy"
-    
+
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     project_id = Column(BigInteger, ForeignKey("project.id"), nullable=False)
-    version_id = Column(BigInteger, ForeignKey("project_version.id"), nullable=False)
+    version_id = Column(BigInteger, nullable=False)
     strategy = Column(Enum(DeployStrategy), nullable=False, default=DeployStrategy.RECREATE)
     status = Column(Enum(DeployStatus), default=DeployStatus.PENDING)
     target_env = Column(String(32), default="production")  # production/staging
@@ -669,7 +708,6 @@ class Deploy(Base):
     
     # Relationships
     project = relationship("Project")
-    version = relationship("ProjectVersion")
     node = relationship("Node")
     deployer = relationship("User")
 
@@ -853,7 +891,7 @@ class Container(Base):
     name = Column(String(256), nullable=False, index=True)
     node_id = Column(BigInteger, ForeignKey("node.id"), nullable=False)
     project_id = Column(BigInteger, ForeignKey("project.id"), nullable=False)
-    version_id = Column(BigInteger, ForeignKey("project_version.id"))
+    version_id = Column(BigInteger)  # P3 删除 project_version 表后保留普通列
     image = Column(String(256), nullable=False)
     status = Column(Enum(ContainerStatus), default=ContainerStatus.CREATED)
     ports = Column(JSON)  # 端口映射
@@ -867,7 +905,6 @@ class Container(Base):
     # Relationships
     node = relationship("Node", back_populates="containers")
     project = relationship("Project")
-    version = relationship("ProjectVersion")
 
 
 # ==================== 告警（Wave C） ====================

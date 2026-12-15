@@ -85,6 +85,20 @@ async def _artifact_gc_loop():
         await asyncio.sleep(max(60, settings.ARTIFACT_GC_INTERVAL_SECONDS))
 
 
+async def _project_sync_loop():
+    """项目 Git 自动同步（V3 P3）：每 PROJECT_SYNC_INTERVAL_SECONDS 秒检查 auto_sync 项目是否需要同步。"""
+    from app.services import git_mirror
+    while True:
+        try:
+            result = await asyncio.to_thread(git_mirror.auto_sync_tick)
+            if result.get("synced") or result.get("errors"):
+                logger.info(f"项目自动同步: checked={result.get('checked')} synced={result.get('synced')} "
+                            f"errors={result.get('errors')}")
+        except Exception as e:
+            logger.warning(f"项目自动同步失败: {e}")
+        await asyncio.sleep(max(1, int(settings.PROJECT_SYNC_INTERVAL_SECONDS)))
+
+
 async def _node_health_monitor_loop():
     """后台节点健康检查：每 60 秒轻量探活一次"""
     while True:
@@ -217,6 +231,7 @@ def start_background_tasks() -> BackgroundTasks:
     # 运行回收（reaper）：首轮即启动对账（原 task_reconciler），之后周期执行
     bg.tasks.append(asyncio.create_task(_run_reaper_loop()))
     bg.tasks.append(asyncio.create_task(_artifact_gc_loop()))
+    bg.tasks.append(asyncio.create_task(_project_sync_loop()))
     bg.tasks.append(asyncio.create_task(_node_health_monitor_loop()))
     bg.tasks.append(asyncio.create_task(_task_log_cleanup_loop()))
     bg.tasks.append(asyncio.create_task(_maintenance_loop()))

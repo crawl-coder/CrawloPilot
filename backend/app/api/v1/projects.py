@@ -12,6 +12,8 @@ from app.core.access import ensure_team_permission, get_project_for_user, scope_
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
+SOURCE_TYPES = ("git", "upload")
+
 
 def _check_git_url(url: str):
     from app.services.git_service import validate_git_url
@@ -19,6 +21,78 @@ def _check_git_url(url: str):
         validate_git_url(url)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+def _check_source_type(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    value = str(value).strip().lower()
+    if value not in SOURCE_TYPES:
+        raise HTTPException(status_code=400, detail="source_type 只能是 git 或 upload")
+    return value
+
+
+def _check_git_ref(ref: Optional[str]) -> Optional[str]:
+    if ref is None:
+        return None
+    from app.services.git_mirror import validate_ref
+    try:
+        return validate_ref(ref)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _check_subdir(subdir: Optional[str]) -> Optional[str]:
+    if subdir is None:
+        return None
+    from app.services.git_mirror import validate_subdir
+    try:
+        value = validate_subdir(subdir)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return value or None
+
+
+def _check_git_credential(db: Session, cred_id: Optional[int]):
+    if not cred_id:
+        return
+    from app.models import GitCredential
+    cred = db.query(GitCredential).filter(
+        GitCredential.id == cred_id,
+        GitCredential.is_active == True,  # noqa: E712
+    ).first()
+    if not cred:
+        raise HTTPException(status_code=400, detail="所选 Git 凭据不存在或已停用")
+
+
+def _validate_source_fields(db: Session, data: dict, existing: Optional[Project] = None):
+    if "git_url" in data and data.get("git_url"):
+        _check_git_url(data["git_url"])
+    if "git_ref" in data:
+        if data["git_ref"] is None:
+            data["git_ref"] = "main"
+        else:
+            data["git_ref"] = _check_git_ref(data["git_ref"])
+    if "git_credential_id" in data and data["git_credential_id"]:
+        _check_git_credential(db, data["git_credential_id"])
+    if "subdir" in data and data["subdir"] is not None:
+        data["subdir"] = _check_subdir(data["subdir"])
+    if "source_type" in data:
+        data["source_type"] = _check_source_type(data["source_type"])
+        if data["source_type"] is None:
+            data.pop("source_type")
+    if "source_type" not in data:
+        if existing is None:
+            data["source_type"] = "git" if data.get("git_url") else "upload"
+        elif data.get("git_url") and (existing.source_type or "upload") == "upload":
+            # 给上传型项目补 Git 地址：视为配置 Git 代码源
+            data["source_type"] = "git"
+    final_source = data.get("source_type", getattr(existing, "source_type", None) or "upload")
+    final_url = data.get("git_url", getattr(existing, "git_url", None))
+    if final_source == "git" and not final_url:
+        raise HTTPException(status_code=400, detail="Git 代码源必须配置 git_url")
+    if existing is None and not data.get("git_ref"):
+        data["git_ref"] = "main"
 
 
 @router.get("")
@@ -61,13 +135,13 @@ def create_project(
 ):
     # 调用者必须在所选团队有 project:write（maintainer 起；平台管理员不限）
     ensure_team_permission(db, current_user, project_data.team_id, Perm.PROJECT_WRITE)
-    if project_data.git_url:
-        _check_git_url(project_data.git_url)
-    new_project = Project(**project_data.model_dump())
+    data = project_data.model_dump()
+    _validate_source_fields(db, data)
+    new_project = Project(**data)
     db.add(new_project)
     db.flush()
     audit.log(resource=new_project, changes={k: {"from": None, "to": v}
-                                             for k, v in project_data.model_dump().items() if v is not None})
+                                             for k, v in data.items() if v is not None})
     db.commit()
     db.refresh(new_project)
     return new_project
@@ -95,11 +169,12 @@ def update_project(
     project = get_project_for_user(db, current_user, project_id, Perm.PROJECT_WRITE)
 
     update_data = project_data.model_dump(exclude_unset=True)
-    if update_data.get("git_url"):
-        _check_git_url(update_data["git_url"])
     if update_data.get("status") == ProjectStatus.DELETED.value:
         # 改为"已删除"等同于删除，需要 project:delete
         get_project_for_user(db, current_user, project_id, Perm.PROJECT_DELETE)
+    _validate_source_fields(db, update_data, existing=project)
+    if update_data.get("status") is not None:
+        update_data["status"] = ProjectStatus(update_data["status"])
     changes = diff_changes(project, update_data)
     for key, value in update_data.items():
         setattr(project, key, value)

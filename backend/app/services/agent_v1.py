@@ -35,8 +35,8 @@ from sqlalchemy.exc import IntegrityError
 from app.core.config import settings
 from app.core.time_utils import cn_now
 from app.models import (
-    CodeRevision, DeployMode, EventOutbox, RunEvent, RunWorker, Server, ServerStatus, Spider, TaskInstance,
-    TaskStatus,
+    CodeRevision, DeployMode, EventOutbox, Project, RunEvent, RunWorker, Server, ServerStatus, Spider,
+    TaskInstance, TaskStatus,
 )
 from app.services import run_state
 from app.services.crawlo_command import RUN_DIR_PLACEHOLDER, build_command_spec, project_subdir_from_names
@@ -656,11 +656,16 @@ def _revision_for(db, run: TaskInstance) -> Optional[CodeRevision]:
     rev = revisions.get_revision(db, run.revision_id)
     if rev is None and run.spider is not None:
         try:
-            rev = revisions.snapshot_spider(db, run.spider)
+            # V3 P3：优先项目当前版本；没有时回退按爬虫目录打包（P1/P2 兼容）
+            project = db.query(Project).filter(Project.id == run.spider.project_id).first()
+            if project is not None and project.current_revision_id:
+                rev = revisions.get_revision(db, project.current_revision_id)
+            if rev is None:
+                rev = revisions.snapshot_spider(db, run.spider)
             run.revision_id = rev.id
             db.commit()
         except Exception as e:
-            logger.warning(f"[run {run.id}] 打包代码版本失败: {e}")
+            logger.warning(f"[run {run.id}] 解析代码版本失败: {e}")
             db.rollback()
             return None
     return rev
@@ -677,7 +682,7 @@ def build_run_spec(db, run: TaskInstance) -> dict:
     spider = run.spider
     entry_file = spider.entry_file if spider else None
     command = build_command_spec(
-        run.spider_name or ((spider.spider_name or spider.name) if spider else ""),
+        (spider.name if spider is not None else "") or run.spider_name or "",
         entry_file,
         settings=run.settings if isinstance(run.settings, dict) else None,
         spider_args=run.spider_args if isinstance(run.spider_args, dict) else None,

@@ -24,17 +24,20 @@ class SpiderStatus(str, Enum):
 
 
 class SpiderBase(BaseModel):
-    """爬虫基础信息"""
-    name: str
+    """爬虫基础信息（V3 P3：爬虫由版本静态发现；手工创建 = 登记一个 spider name）"""
+    name: Optional[str] = None
     project_id: int
     description: Optional[str] = None
     spider_type: SpiderType = SpiderType.CRAWLO
-    entry_file: Optional[str] = None  # 入口文件 (如 run.py)
-    spider_name: Optional[str] = None  # 爬虫名称 (用于 crawlo run)
+    entry_file: Optional[str] = None  # 入口文件 (如 run.py，兼容旧脚本入口)
+    spider_name: Optional[str] = None  # 旧字段：兼容前端，未给 name 时作为 name
+    module: Optional[str] = None
+    class_name: Optional[str] = None
+    enabled: Optional[bool] = None
     config: Optional[Dict[str, Any]] = None  # 运行配置 (超时/重试等)
     max_concurrent: int = 1  # 爬虫级并发上限（0=不限，默认 1）
 
-    # Git相关
+    # Git相关（V3 P3：代码源在项目上，这些字段忽略）
     git_url: Optional[str] = None
     git_auth_type: str = "password"
     git_username: Optional[str] = None
@@ -42,7 +45,7 @@ class SpiderBase(BaseModel):
     git_ssh_key: Optional[str] = None
     git_passphrase: Optional[str] = None
     git_branch: str = "main"
-    # 引用的共享 Git 凭据（团队机器人凭据）ID
+    # 引用的共享 Git 凭据（团队机器人凭据）ID（V3 P3：忽略）
     git_credential_id: Optional[int] = None
 
 
@@ -60,6 +63,9 @@ class SpiderUpdate(BaseModel):
     status: Optional[SpiderStatus] = None
     entry_file: Optional[str] = None
     spider_name: Optional[str] = None  # 运行名称 (用于 crawlo run)
+    module: Optional[str] = None
+    class_name: Optional[str] = None
+    enabled: Optional[bool] = None
     config: Optional[Dict[str, Any]] = None
     max_concurrent: Optional[int] = None  # 爬虫级并发上限（不传=不修改）
     git_credential_id: Optional[int] = None  # 更新引用的共享凭据（不传=不修改；显式传 null=清除引用）
@@ -71,6 +77,8 @@ class SpiderInDB(SpiderBase):
     status: SpiderStatus
     code_path: Optional[str] = None
     config: Optional[Dict[str, Any]] = None
+    missing: bool = False
+    enabled: bool = True
 
     # 统计
     last_run_at: Optional[datetime] = None
@@ -100,6 +108,10 @@ class SpiderOut(BaseModel):
     status: Optional[SpiderStatus] = None
     entry_file: Optional[str] = None
     spider_name: Optional[str] = None
+    module: Optional[str] = None
+    class_name: Optional[str] = None
+    missing: bool = False
+    enabled: bool = True
     config: Optional[Dict[str, Any]] = None
     max_concurrent: Optional[int] = None
 
@@ -134,6 +146,10 @@ class SpiderOut(BaseModel):
             status=spider.status,
             entry_file=spider.entry_file,
             spider_name=spider.spider_name,
+            module=getattr(spider, "module", None),
+            class_name=getattr(spider, "class_name", None),
+            missing=bool(getattr(spider, "missing", False)),
+            enabled=bool(getattr(spider, "enabled", True)) if getattr(spider, "enabled", None) is not None else True,
             config=spider.config,
             max_concurrent=spider.max_concurrent,
             git_url=spider.git_url,

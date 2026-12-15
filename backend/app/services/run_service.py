@@ -317,12 +317,82 @@ def create_run(
 
 def _latest_revision_id(db, spider_id: int) -> int:
     from app.models import CodeRevision
-    rev = (db.query(CodeRevision)
-           .filter(CodeRevision.spider_id == spider_id, CodeRevision.status == "ready")
-           .order_by(CodeRevision.seq.desc()).first())
+    spider = db.query(Spider).filter(Spider.id == spider_id).first()
+    project = db.query(Project).filter(Project.id == spider.project_id).first() if spider else None
+    if project is not None and project.current_revision_id:
+        rev = db.query(CodeRevision).filter(CodeRevision.id == project.current_revision_id).first()
+        if rev is not None and rev.status == "ready":
+            return rev.id
+    q = db.query(CodeRevision).filter(CodeRevision.status == "ready")
+    if project is not None:
+        q = q.filter(CodeRevision.project_id == project.id)
+    else:
+        q = q.filter(CodeRevision.spider_id == spider_id)
+    rev = q.order_by(CodeRevision.seq.desc()).first()
     if rev is None:
         raise RunCreateError("该爬虫还没有代码版本，请使用最新代码运行（use_latest_code=true）", 400)
     return rev.id
+
+
+def resolve_run_revision(db, spider, project, *, revision_id: Optional[int] = None,
+                         use_latest_code: bool = True, created_by: Optional[int] = None):
+    """解析运行使用的代码版本（V3 P3）：
+
+    1. 显式 revision_id：校验归属（项目 / 旧按爬虫版本）与代码包可用；
+    2. 项目有 current_revision_id（已发布版本）：固定使用当前版本（不再打包爬虫目录）；
+    3. 项目没有当前版本（P1/P2 遗留的按爬虫版本）：回退到 snapshot_spider（按爬虫目录打包，保持兼容）。
+    """
+    from app.services import code_revision as revisions
+    from app.services.code_dir import existing_spider_code_dir
+
+    if revision_id is not None:
+        rev = revisions.get_revision(db, revision_id)
+        if not rev:
+            raise RunCreateError("代码版本不存在", 400)
+        if rev.project_id is not None and project is not None and int(rev.project_id) != int(project.id):
+            raise RunCreateError("代码版本不存在", 400)
+        if rev.spider_id is not None and int(rev.spider_id) != int(spider.id):
+            raise RunCreateError("代码版本不存在", 400)
+        try:
+            revisions.ensure_available(rev)
+        except revisions.RevisionUnavailable as e:
+            raise RunCreateError(f"{e}，请使用最新代码运行（use_latest_code=true）", 400)
+        revisions.touch_revision(db, rev)
+        db.commit()
+        return rev
+
+    if project is not None and project.current_revision_id:
+        rev = revisions.get_revision(db, project.current_revision_id)
+        if rev is None:
+            raise RunCreateError("项目当前版本不存在，请重新发布版本", 400)
+        try:
+            revisions.ensure_available(rev)
+        except revisions.RevisionUnavailable as e:
+            raise RunCreateError(f"项目当前版本不可用：{e}", 400)
+        revisions.touch_revision(db, rev)
+        db.commit()
+        return rev
+
+    # 兼容 P1/P2：没有项目当前版本 → 按爬虫目录打包（相同内容复用；use_latest_code=False 先用已有版本）
+    if not use_latest_code:
+        latest = (db.query(revisions.CodeRevision)
+                  .filter(revisions.CodeRevision.project_id == spider.project_id,
+                          revisions.CodeRevision.status == "ready")
+                  .order_by(revisions.CodeRevision.seq.desc()).first())
+        if latest is not None:
+            try:
+                revisions.ensure_available(latest)
+                revisions.touch_revision(db, latest)
+                db.commit()
+                return latest
+            except revisions.RevisionUnavailable:
+                pass
+    if not existing_spider_code_dir(spider.project_id, spider.id):
+        raise RunCreateError("项目还没有当前版本，且旧爬虫代码目录不存在；请上传代码包或同步 Git", 400)
+    try:
+        return revisions.snapshot_spider(db, spider, created_by=created_by)
+    except ValueError as e:
+        raise RunCreateError(str(e), 400)
 
 
 def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_args, timeout_seconds,
@@ -338,6 +408,8 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         raise RunCreateError("爬虫不存在", 404)
     if spider.status == SpiderStatus.DISABLED:
         raise RunCreateError("爬虫已禁用，无法运行", 400)
+    if not getattr(spider, "enabled", True) or getattr(spider, "missing", False):
+        raise RunCreateError("爬虫已禁用或在当前版本中已不存在，无法运行", 400)
     project = db.query(Project).filter(Project.id == spider.project_id).first()
     team_id = project.team_id if project else spider.team_id
 
@@ -347,20 +419,10 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         if server.is_local and not task_service._is_admin(actor):
             raise RunCreateError(LOCAL_SERVER_ADMIN_ONLY_MESSAGE, 403)
 
-    if revision_id is not None:
-        rev = revisions.get_revision(db, revision_id)
-        if not rev or (rev.spider_id is not None and rev.spider_id != spider.id):
-            raise RunCreateError("代码版本不存在", 400)
-        try:
-            revisions.ensure_available(rev)
-        except revisions.RevisionUnavailable as e:
-            raise RunCreateError(f"{e}，请使用最新代码运行（use_latest_code=true）", 400)
-        revisions.touch_revision(db, rev)
-        db.commit()
-    else:
-        if not existing_spider_code_dir(spider.project_id, spider.id):
-            raise RunCreateError("爬虫代码目录不存在，请先上传代码或克隆Git仓库", 400)
-        rev = revisions.snapshot_spider(db, spider, created_by=getattr(actor, "id", None))
+    rev = resolve_run_revision(
+        db, spider, project, revision_id=revision_id, use_latest_code=True,
+        created_by=getattr(actor, "id", None),
+    )
 
     effective_timeout = task_service.resolve_timeout(timeout_seconds, spider)
     now = cn_now()
@@ -368,7 +430,7 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         team_id=team_id,
         project_id=spider.project_id,
         spider_id=spider.id,
-        spider_name=spider.spider_name or spider.name,
+        spider_name=spider.name,
         schedule_id=schedule_id,
         trigger=trigger or ("schedule" if schedule_id else "api"),
         triggered_by=getattr(actor, "id", None),

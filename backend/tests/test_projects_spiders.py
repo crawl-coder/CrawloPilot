@@ -126,27 +126,32 @@ def test_spider_create_requires_existing_project(client, admin_token):
 
 def test_spider_inline_git_secret_is_encrypted_and_not_returned(client, admin_token, make_spider, db_session):
     from app.models import Spider
+    # V3 P3：爬虫上的 git_* 字段忽略（代码源移到项目）；响应仍不含秘密字段
     spider = make_spider(git_url="https://example.com/r.git", git_username="u", git_password="plain-secret")
 
     stored = db_session.query(Spider).filter(Spider.id == spider["id"]).one()
-    assert stored.git_password and stored.git_password != "plain-secret"
+    assert stored.git_password is None and stored.git_url is None
 
     detail = client.get(f"{API}/spiders/{spider['id']}", headers=auth(admin_token)).json()
-    # P0 脱敏：秘密字段不再出现在响应里，改为 has_* 布尔
     assert "git_password" not in detail
-    assert detail["has_git_password"] is True
+    assert detail["has_git_password"] is False
 
 
-def test_spider_upload_zip_lands_in_upload_dir(client, admin_token, make_spider, upload_dir):
-    """multipart 上传（python-multipart / starlette 升级后的回归点）+ 临时 UPLOAD_DIR。"""
+def test_spider_upload_zip_creates_project_revision(client, admin_token, make_spider, upload_dir, db_session):
+    """旧 /spiders/{id}/upload 兼容转调：在项目上创建版本（含 crawlo.cfg），首个版本自动发布。"""
     import io
     import zipfile
+    from app.models import CodeRevision, Project
 
     spider = make_spider()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("run.py", "print('hi')\n")
-        zf.writestr("spiders/demo.py", "# demo\n")
+        zf.writestr("proj/crawlo.cfg", "[settings]\ndefault = hello.settings\n")
+        zf.writestr("proj/hello/__init__.py", "")
+        zf.writestr("proj/hello/settings.py", "SPIDER_MODULES = ['hello.spiders']\n")
+        zf.writestr("proj/hello/spiders/__init__.py", "")
+        zf.writestr("proj/hello/spiders/demo.py",
+                    "from crawlo import Spider\nclass DemoSpider(Spider):\n    name = 'demo'\n")
 
     resp = client.post(
         f"{API}/spiders/{spider['id']}/upload",
@@ -154,10 +159,15 @@ def test_spider_upload_zip_lands_in_upload_dir(client, admin_token, make_spider,
         headers=auth(admin_token),
     )
     assert resp.status_code == 200, resp.text
-
-    code_dir = upload_dir / f"project_{spider['project_id']}" / f"spider_{spider['id']}"
-    assert (code_dir / "run.py").read_text() == "print('hi')\n"
-    assert (code_dir / "spiders" / "demo.py").is_file()
+    body = resp.json()
+    rev = db_session.get(CodeRevision, body["revision"]["id"])
+    assert rev is not None and rev.source == "upload"
+    project = db_session.get(Project, spider["project_id"])
+    assert project.current_revision_id == rev.id
+    assert "demo" in [s["name"] for s in (rev.spiders or [])]
+    got = client.get(f"{API}/projects/{project.id}/revisions/{rev.id}/content",
+                     params={"path": "crawlo.cfg"}, headers=auth(admin_token))
+    assert got.status_code == 200 and "default = hello.settings" in got.json()["content"]
 
 
 def test_spider_upload_rejects_unknown_extension(client, admin_token, make_spider, upload_dir):

@@ -48,20 +48,13 @@ def _id_routes(w):
         ("delete", f"/spiders/{s}", None),
         ("post", f"/spiders/{s}/run", {}),
         ("post", f"/spiders/{s}/stop", None),
-        # 文件
+        # 文件（V3 P3 只读浏览；写接口已下线）
         ("get", f"/spiders/{s}/files/tree", None),
         ("get", f"/spiders/{s}/files/content?path=run.py", None),
-        ("post", f"/spiders/{s}/files/content", {"path": "run.py", "content": "x"}),
-        ("post", f"/spiders/{s}/files/create?path=new.py", None),
-        ("delete", f"/spiders/{s}/files?path=run.py", None),
-        # Git
+        # Git（只读；写操作已下线，clone / upload 兼容转调项目版本）
         ("post", f"/spiders/{s}/git/clone", None),
         ("get", f"/spiders/{s}/git/status", None),
         ("get", f"/spiders/{s}/git/branches", None),
-        ("post", f"/spiders/{s}/git/commit", {"message": "x"}),
-        ("post", f"/spiders/{s}/git/push", None),
-        ("post", f"/spiders/{s}/git/pull", None),
-        ("post", f"/spiders/{s}/git/checkout", {"branch": "main"}),
         # 任务
         ("post", "/execution/tasks", {"spider_id": str(s)}),
         ("get", f"/execution/tasks/{t}", None),

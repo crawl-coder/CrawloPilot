@@ -159,19 +159,21 @@ def test_checkout_rejects_option_like_branch(evil_repo):
 # ---------------------------- 接口层 ----------------------------
 
 @pytest.mark.parametrize("url", ["file:///etc", "--upload-pack=x", "ext::sh -c x", "git://h/r.git", "/srv/repo"])
-def test_spider_create_rejects_bad_git_url(client, admin_token, make_project, url):
+def test_spider_create_ignores_legacy_git_fields(client, admin_token, make_project, url):
+    """V3 P3：爬虫上的 git_* 字段忽略（代码源在项目上）；项目接口仍严格校验 Git URL"""
     project = make_project()
     resp = client.post(f"{API}/spiders", json={"name": "s", "project_id": project["id"], "git_url": url},
                        headers=auth(admin_token))
-    assert resp.status_code == 400
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["git_url"] is None
 
 
-def test_spider_create_rejects_bad_branch(client, admin_token, make_project):
+def test_spider_create_ignores_legacy_git_branch(client, admin_token, make_project):
     project = make_project()
     resp = client.post(f"{API}/spiders", json={"name": "s", "project_id": project["id"],
                                                 "git_url": "https://h/r.git", "git_branch": "--orphan"},
                        headers=auth(admin_token))
-    assert resp.status_code == 400
+    assert resp.status_code == 201, resp.text
 
 
 @pytest.mark.parametrize("url", ["file:///etc", "-x"])
@@ -204,39 +206,32 @@ def shared_cred(db_session, seed):
     return cred.id
 
 
-def test_non_admin_cannot_reference_shared_credential(client, user_token, make_project, make_spider, shared_cred,
-                                                      seed):
+def test_spider_ignores_legacy_shared_credential_field(client, user_token, make_project, seed, shared_cred):
+    """V3 P3：爬虫上的 git_credential_id 忽略；项目上引用凭据需存在且启用"""
     project = make_project(team_id=seed["team_a"])
     h = auth(user_token)
     resp = client.post(f"{API}/spiders", json={"name": "s", "project_id": project["id"],
                                                 "git_url": "https://attacker.example/r.git",
                                                 "git_credential_id": shared_cred}, headers=h)
-    assert resp.status_code == 403
-
-    spider = make_spider(project_id=project["id"], token=user_token)
-    resp = client.put(f"{API}/spiders/{spider['id']}", json={"git_credential_id": shared_cred}, headers=h)
-    assert resp.status_code == 403
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["git_credential_id"] is None
+    assert resp.json()["git_url"] is None
 
 
-def test_admin_can_reference_shared_credential(client, admin_token, make_project, shared_cred):
-    project = make_project()
-    resp = client.post(f"{API}/spiders", json={"name": "s", "project_id": project["id"],
-                                                "git_url": "https://git.example/r.git",
-                                                "git_credential_id": shared_cred}, headers=auth(admin_token))
-    assert resp.status_code == 201
+def test_admin_can_reference_shared_credential_on_project(client, admin_token, shared_cred):
+    resp = client.post(f"{API}/projects", json={"name": "p-cred", "team_id": 1,
+                                                 "git_url": "https://git.example/r.git",
+                                                 "git_credential_id": shared_cred}, headers=auth(admin_token))
+    assert resp.status_code == 201, resp.text
     assert resp.json()["git_credential_id"] == shared_cred
+    assert resp.json()["source_type"] == "git"
 
 
-def test_non_admin_can_keep_existing_reference_when_editing(client, admin_token, user_token, make_project,
-                                                            shared_cred, seed):
-    """管理员已设置的共享凭据引用，普通用户编辑其他字段（表单原样回传 id）时不报错"""
-    project = make_project(team_id=seed["team_a"])
-    created = client.post(f"{API}/spiders", json={"name": "s", "project_id": project["id"],
-                                                   "git_url": "https://git.example/r.git",
-                                                   "git_credential_id": shared_cred}, headers=auth(admin_token)).json()
-    resp = client.put(f"{API}/spiders/{created['id']}",
-                      json={"description": "d", "git_credential_id": shared_cred}, headers=auth(user_token))
-    assert resp.status_code == 200
+def test_project_rejects_unknown_credential(client, admin_token, seed):
+    resp = client.post(f"{API}/projects", json={"name": "p-cred", "team_id": seed["team_a"],
+                                                 "git_url": "https://git.example/r.git",
+                                                 "git_credential_id": 9999}, headers=auth(admin_token))
+    assert resp.status_code == 400
 
 
 # ---------------------------- 爬虫响应脱敏 ----------------------------
@@ -262,7 +257,7 @@ def test_spider_responses_have_no_secrets(client, admin_token, make_project):
     for body in responses:
         for field in SECRET_FIELDS:
             assert field not in body, (field, body)
-        assert body["has_git_ssh_key"] is True
-        assert body["has_git_passphrase"] is True
-        assert body["has_git_password"] is True
+        assert body["has_git_ssh_key"] is False
+        assert body["has_git_passphrase"] is False
+        assert body["has_git_password"] is False
         assert "pp-secret" not in str(body) and "BEGIN KEY" not in str(body)
