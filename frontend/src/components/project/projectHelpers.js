@@ -20,6 +20,16 @@ export const spiderCountOf = (rev) => {
   return 0
 }
 
+/**
+ * 版本事件"从版本 / 到版本"的显示：事件里只有版本 ID，按已加载的版本列表换成版本序号 #seq
+ * （与版本列表"版本"列一致）；不在列表里（其他页）时显示"ID n"，避免把 ID 误当成序号
+ */
+export const revisionRefLabel = (id, revisions = []) => {
+  if (id == null || id === '') return '-'
+  const rev = (revisions || []).find((r) => Number(r.id) === Number(id))
+  return rev ? `#${rev.seq}` : `ID ${id}`
+}
+
 export const jobStatusMeta = (status) => ({
   pending: { label: '排队', type: 'info' },
   running: { label: '同步中', type: 'warning' },

@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+### 测试：前端端到端测试
+
+- 新增 Playwright 端到端测试（`frontend/e2e`）：真实启动后端（SQLite）、前端、本机 Agent v1、Crawlo 演示站点与 mock webhook（可选专用 Redis），15 个栏目 spec 与 8 个关联流程（主流程、参数与密钥、失败与告警、团队与权限、版本发布与回滚、删除项目级联、API Token、服务器维护），共 79 个用例。`npm run e2e` 运行（需 `CRAWLO_TEST_PYTHON`、`CRAWLO_DEMO_SERVER`，见 `frontend/e2e/README.md`），不加入默认 CI，提供手动触发的 `e2e` workflow。`vite.config.js` 支持可选的 `VITE_PORT` / `VITE_PROXY_TARGET`。
+
+### 修复（端到端测试发现）
+
+- SQLite 下删除最新一条任务后，复用同一 ID 的新运行被 Agent 当作"已结束"忽略并最终判为失联：删除任务时一并删除运行事件、worker 记录与日志目录；Agent 遇到同 ID、领取时间不同的已结束运行时按新运行领取。
+- 一次性调度在调度时区与浏览器时区不同时，保存的触发时间与预览不一致（提交改为按调度时区的无时区时间，编辑回显按调度时区换算）。
+- 登录页提交前未做表单校验。
+- 打开不存在或已删除的项目时显示两条英文报错与空白页签，改为"项目不存在或已删除"空状态。
+- 版本事件的"从版本 / 到版本"显示版本 ID，改为与列表一致的 #序号。
+- 团队页新建团队后自动选中新团队。
+
 ### 修复：MySQL 上的迁移回滚与存量库 ENUM 扩充
 
 - 迁移在 MySQL 上回滚失败（errno 1553，外键依赖的索引不能先删）：`p4_distributed` 先建新唯一键再删旧的（回滚反之）；`p1_runs` / `p1_accounts` / `p2_merge` / `p3_code` / `p4_alerts` 回滚时不再在 `drop_table` 前单独删索引，先删外键再删索引，复合索引删除前为外键列补回普通索引。

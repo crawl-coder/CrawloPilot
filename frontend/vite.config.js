@@ -35,11 +35,12 @@ export default defineConfig({
     }
   },
   server: {
-    port: 3000,
+    // E2E 等场景可用环境变量改端口与后端地址（默认不变：3000 → 127.0.0.1:18000）
+    port: Number(process.env.VITE_PORT) || 3000,
     strictPort: true,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:18000',
+        target: process.env.VITE_PROXY_TARGET || 'http://127.0.0.1:18000',
         changeOrigin: true
       }
       // 实时日志改走 SSE（/api/v1/... 事件流，V3 P2），不再有 /ws WebSocket

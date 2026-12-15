@@ -132,10 +132,10 @@
           <template #default="{ row }">{{ row.actor || '-' }}</template>
         </el-table-column>
         <el-table-column label="从版本" width="100">
-          <template #default="{ row }">{{ row.from_revision_id ? '#' + row.from_revision_id : '-' }}</template>
+          <template #default="{ row }">{{ revisionRefLabel(row.from_revision_id, revisions) }}</template>
         </el-table-column>
         <el-table-column label="到版本" width="100">
-          <template #default="{ row }">{{ row.to_revision_id ? '#' + row.to_revision_id : '-' }}</template>
+          <template #default="{ row }">{{ revisionRefLabel(row.to_revision_id, revisions) }}</template>
         </el-table-column>
         <el-table-column label="时间" width="170">
           <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
@@ -156,7 +156,7 @@ import { listRevisions, getRevision, getRevisionEvents, publishRevision } from '
 import { formatDateTime } from '@/utils/common'
 import RevisionFileBrowser from '@/components/RevisionFileBrowser.vue'
 import DiscoveredSpidersTable from './DiscoveredSpidersTable.vue'
-import { sourceLabel, shortDigest, shortCommit, spiderCountOf, useProjectCan } from './projectHelpers'
+import { sourceLabel, shortDigest, shortCommit, spiderCountOf, revisionRefLabel, useProjectCan } from './projectHelpers'
 
 const props = defineProps({
   projectId: { type: [String, Number], required: true },

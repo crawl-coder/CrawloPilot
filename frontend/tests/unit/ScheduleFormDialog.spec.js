@@ -71,6 +71,22 @@ describe('components/schedule/ScheduleFormDialog', () => {
     wrapper.unmount()
   })
 
+  it('编辑一次性调度：北京时间 run_at 按调度时区回显，原样（naive，调度时区）提交', async () => {
+    const row = {
+      id: 9, project_id: 1, spider_id: 2, schedule_type: 'once', run_at: '2027-01-02T10:00:00',
+      timezone: 'America/New_York', target: { any: true }, enabled: true
+    }
+    const { wrapper, visible } = mountDialog(row)
+    visible.value = true
+    await flushPromises()
+    await clickButton('保存')
+    const [, payload] = scheduleApi.updateSchedule.mock.calls[0]
+    // 北京 2027-01-02 10:00 = 纽约 2027-01-01 21:00（EST，UTC-5）；不再转成浏览器时区的 UTC ISO
+    expect(payload.run_at).toBe('2027-01-01T21:00:00')
+    expect(payload.timezone).toBe('America/New_York')
+    wrapper.unmount()
+  })
+
   it('新建：未选爬虫时不提交', async () => {
     const { wrapper, visible } = mountDialog(null)
     visible.value = true

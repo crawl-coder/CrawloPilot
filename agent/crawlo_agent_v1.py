@@ -1684,8 +1684,15 @@ class Agent:
             if (run_dir / "run.json").exists():
                 meta = read_json(run_dir / "run.json") or {}
                 if meta.get("state") == "done":
-                    log(f"[run {key[0]} {worker_id}] 已在本机结束过，忽略重复下发", "WARN")
-                    return
+                    # 同一运行的重复下发 claimed_at 不变；claimed_at 不同说明是另一条运行复用了同一 ID
+                    # （例如 SQLite 删除最新一条运行后自增 ID 被复用），不能忽略，否则新运行被判失联
+                    old_claimed = (meta.get("spec") or {}).get("claimed_at")
+                    new_claimed = spec.get("claimed_at")
+                    if not (old_claimed and new_claimed and old_claimed != new_claimed):
+                        log(f"[run {key[0]} {worker_id}] 已在本机结束过，忽略重复下发", "WARN")
+                        return
+                    log(f"[run {key[0]} {worker_id}] 本机有同 ID 的已结束运行（领取时间不同），"
+                        f"视为新运行，清理旧目录后领取", "WARN")
             rmtree_force(run_dir)
             run_dir.mkdir(parents=True)
             os.chmod(run_dir, 0o700)

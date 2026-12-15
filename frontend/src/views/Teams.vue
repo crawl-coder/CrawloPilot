@@ -372,8 +372,8 @@ async function handleRemove(row) {
   }
 }
 
-async function refreshAfterChange() {
-  const id = current.value?.id
+async function refreshAfterChange(selectId) {
+  const id = selectId ?? current.value?.id
   await loadTeams(id)
   // 自己的角色可能变了：刷新权限
   try { await userStore.fetchUser() } catch (e) { /* 忽略 */ }
@@ -389,16 +389,18 @@ async function handleSaveTeam() {
   try {
     const payload = { name: teamForm.name, description: teamForm.description }
     if (teamForm.slug) payload.slug = teamForm.slug
+    let selectId
     if (editingTeam.value) {
       await updateTeam(editingTeam.value.id, payload)
       ElMessage.success('已保存')
     } else {
       const created = await createTeam(payload)
-      editingTeam.value = created
+      // 新建后直接选中新团队（此前刷新后仍停留在原来选中的团队，需要再去列表里找）
+      selectId = created?.id
       ElMessage.success('团队已创建')
     }
     teamDialogVisible.value = false
-    await refreshAfterChange()
+    await refreshAfterChange(selectId)
   } catch (e) {
     notifyError(e, '保存失败')
   }

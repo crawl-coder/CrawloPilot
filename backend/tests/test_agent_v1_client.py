@@ -270,6 +270,26 @@ def test_gc_retention_and_lru(tmp_path):
     assert left == ["a", "c"]  # b 最久未用且没人用 → 回收；a 在用保留
 
 
+def test_accept_run_reused_id_after_done(tmp_path, monkeypatch):
+    """本机已结束的运行：同一运行重复下发（claimed_at 相同）忽略；
+    另一条运行复用了同一 ID（SQLite 删除最新运行后自增 ID 复用，claimed_at 不同）必须重新领取（E2E 发现）"""
+    agent = agentmod.Agent(agentmod.parse_args(["--server", "http://127.0.0.1:9", "--data-dir", str(tmp_path)]))
+    agent.setup_dirs()
+    started = []
+    monkeypatch.setattr(agent, "start_worker", lambda run: started.append(run))
+    monkeypatch.setattr(agentmod.Run, "add_event", lambda self, *a, **k: None)
+    old = agent.runs_dir / "7-1"
+    old.mkdir()
+    agentmod.write_json(old / "run.json", {"run_id": 7, "attempt": 1, "state": "done",
+                                            "spec": {"run_id": 7, "attempt": 1, "claimed_at": "2026-12-15T10:00:00"}})
+    agent.accept_run({"run_id": 7, "attempt": 1, "claimed_at": "2026-12-15T10:00:00"}, redelivered=True)
+    assert started == [] and (7, 1, "w0") not in agent.runs
+    agent.accept_run({"run_id": 7, "attempt": 1, "claimed_at": "2026-12-15T11:00:00"}, redelivered=False)
+    assert len(started) == 1 and (7, 1, "w0") in agent.runs
+    meta = json.loads((old / "run.json").read_text())
+    assert meta["state"] == "preparing" and meta["spec"]["claimed_at"] == "2026-12-15T11:00:00"
+
+
 def test_server_url_policy():
     assert agentmod.check_server_url("http://127.0.0.1:8000/", False) == "http://127.0.0.1:8000"
     assert agentmod.check_server_url("http://localhost:1", False)

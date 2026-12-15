@@ -8,8 +8,8 @@ export function createProject(data) {
   return request.post('/projects', data)
 }
 
-export function getProject(id) {
-  return request.get(`/projects/${id}`)
+export function getProject(id, config) {
+  return request.get(`/projects/${id}`, config)
 }
 
 // V3 P3：PATCH 支持代码源（source_type / git_url / git_ref / git_credential_id / subdir / auto_sync）

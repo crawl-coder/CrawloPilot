@@ -15,7 +15,14 @@
       </template>
     </el-page-header>
 
-    <el-tabs v-model="activeTab" class="workspace-tabs">
+    <!-- 项目不存在 / 已删除：给出明确的空状态，不再渲染空白页签（也不再让各页签继续请求、重复报错） -->
+    <el-result v-if="notFound" icon="warning" title="项目不存在或已删除" class="not-found">
+      <template #extra>
+        <el-button type="primary" @click="$router.push('/projects')">返回项目列表</el-button>
+      </template>
+    </el-result>
+
+    <el-tabs v-else v-model="activeTab" class="workspace-tabs">
       <el-tab-pane label="代码" name="code">
         <ProjectCodeTab
           :project-id="projectId"
@@ -112,6 +119,8 @@ const gitSyncRef = ref(null)
 
 const project = ref(null)
 const projectLoading = ref(false)
+// 项目不存在（404，含已删除的项目）
+const notFound = ref(false)
 const uploadVisible = ref(false)
 const syncing = ref(false)
 const syncJob = ref(null)
@@ -168,9 +177,15 @@ const loadCurrentRevision = async () => {
 const loadProject = async () => {
   projectLoading.value = true
   try {
-    project.value = await getProject(projectId)
+    project.value = await getProject(projectId, { silent: true })
+    notFound.value = false
     await loadCurrentRevision()
   } catch (error) {
+    if (error?.response?.status === 404) {
+      notFound.value = true
+      project.value = null
+      return
+    }
     notifyError(error, '加载项目信息失败')
   } finally {
     projectLoading.value = false
@@ -213,6 +228,7 @@ watch(activeTab, (tab) => {
 
 const reloadAll = async () => {
   await loadProject()
+  if (notFound.value) return
   await Promise.all([loadRevisions(), loadSpiders()])
   if (activeTab.value === 'settings') loadCredentials()
 }

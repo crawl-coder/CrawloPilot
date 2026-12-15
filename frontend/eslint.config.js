@@ -57,7 +57,7 @@ export default [
     }
   },
   {
-    files: ['tests/**/*.{js,mjs}', 'src/**/*.{spec,test}.js'],
+    files: ['tests/**/*.{js,mjs}', 'src/**/*.{spec,test}.js', 'e2e/**/*.js'],
     languageOptions: {
       globals: { ...globals.node }
     }

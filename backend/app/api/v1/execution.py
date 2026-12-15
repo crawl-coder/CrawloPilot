@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import shutil
 from datetime import timedelta
 from app.core.time_utils import cn_now
 from typing import List, Optional
@@ -710,7 +711,16 @@ async def delete_task(
     # 删除数据库记录
     audit.log(resource_type="task", resource_id=task.id, resource_name=task.spider_name,
               detail=f"status={getattr(task.status, 'value', task.status)}")
+    # 子表显式删除：MySQL 外键 ON DELETE CASCADE 会处理，SQLite 默认不检查外键会留下孤儿行；
+    # SQLite 删除最新一条运行后自增 ID 会被复用，新运行若继承旧的 run_event（seq 去重）/ run_worker /
+    # 日志文件（按 offset 追加会被当成重叠跳过），会被判失联或日志错乱（E2E 发现）
+    from app.models import RunEvent, RunWorker
+    from app.services.log_store import get_log_store
+    log_dir = get_log_store().run_dir(task.id, task.created_at)
+    db.query(RunEvent).filter(RunEvent.run_id == task.id).delete(synchronize_session=False)
+    db.query(RunWorker).filter(RunWorker.run_id == task.id).delete(synchronize_session=False)
     db.delete(task)
     db.commit()
-    
+    shutil.rmtree(log_dir, ignore_errors=True)
+
     return {"message": "Task deleted successfully"}

@@ -161,6 +161,12 @@ const registerRules = {
 }
 
 const handleLogin = async () => {
+  // 先做表单校验（用户名 / 密码必填）：此前未校验，空表单也会发请求、得到含糊的接口错误
+  try {
+    await loginFormRef.value?.validate()
+  } catch {
+    return
+  }
   try {
     loading.value = true
     const res = await login(loginForm)

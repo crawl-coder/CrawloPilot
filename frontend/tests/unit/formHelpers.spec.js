@@ -1,7 +1,7 @@
 // 本次拆分时抽出的纯函数：调度表单（utils/schedule）、告警规则（alertRuleMeta）、
 // 项目工作台（projectHelpers）、代码高亮回退转义（codeHighlight）
 import { describe, it, expect } from 'vitest'
-import { scheduleTargetKind, buildScheduleTarget, buildTriggerPayload } from '@/utils/schedule'
+import { scheduleTargetKind, buildScheduleTarget, buildTriggerPayload, cnNaiveToZone } from '@/utils/schedule'
 import { buildRulePayload, configSummary, defaultConfig, ruleTypeLabel } from '@/components/alert/alertRuleMeta'
 import { shortDigest, shortCommit, spiderCountOf, sourceLabel, jobStatusMeta, isJobActive } from '@/components/project/projectHelpers'
 import { escapeHtml, getLanguage } from '@/utils/codeHighlight'
@@ -36,6 +36,15 @@ describe('utils/schedule', () => {
     expect(buildTriggerPayload('once', { runAt: '2026-01-01T00:00:00Z' })).toEqual({ run_at: '2026-01-01T00:00:00.000Z' })
     expect(buildTriggerPayload('once', {})).toEqual({ run_at: null })
     expect(buildTriggerPayload('other')).toEqual({})
+  })
+
+  it('cnNaiveToZone：北京时间 naive → 调度时区 naive', () => {
+    expect(cnNaiveToZone('2027-01-02T10:00:00', 'Asia/Shanghai')).toBe('2027-01-02T10:00:00')
+    expect(cnNaiveToZone('2027-01-02 10:00', 'UTC')).toBe('2027-01-02T02:00:00')
+    expect(cnNaiveToZone('2027-01-02T10:00:00.123', 'America/New_York')).toBe('2027-01-01T21:00:00')
+    expect(cnNaiveToZone('2027-07-02T10:00:00', 'America/New_York')).toBe('2027-07-01T22:00:00') // 夏令时
+    expect(cnNaiveToZone('2027-01-02T10:00:00', 'Not/AZone')).toBe('2027-01-02T10:00:00')
+    expect(cnNaiveToZone(null, 'UTC')).toBeNull()
   })
 })
 

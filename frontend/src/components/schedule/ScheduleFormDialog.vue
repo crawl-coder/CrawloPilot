@@ -179,7 +179,7 @@ import { createSchedule, updateSchedule, previewSchedule } from '@/api/schedule'
 import { listRevisions } from '@/api/revision'
 import { formatDateTime } from '@/utils/common'
 import { toRows, toObject } from '@/utils/serverState'
-import { SCHEDULE_TIMEZONES, scheduleTargetKind, buildScheduleTarget } from '@/utils/schedule'
+import { SCHEDULE_TIMEZONES, scheduleTargetKind, buildScheduleTarget, cnNaiveToZone } from '@/utils/schedule'
 import ScheduleTargetFields from './ScheduleTargetFields.vue'
 import ScheduleParamsFields from './ScheduleParamsFields.vue'
 
@@ -290,7 +290,8 @@ const initEdit = (row) => {
   createForm.interval_minutes = row.interval_seconds
     ? Math.max(1, Math.round(row.interval_seconds / 60))
     : 60
-  createForm.run_at = row.run_at ? row.run_at.slice(0, 19) : null
+  // 库里是北京时间 naive；表单按调度时区填写 → 换算成调度时区的本地时间回显
+  createForm.run_at = row.run_at ? cnNaiveToZone(row.run_at, row.timezone || 'Asia/Shanghai') : null
   createForm.timezone = row.timezone || 'Asia/Shanghai'
   createForm.overlap_policy = row.overlap_policy || 'skip'
   createForm.misfire_policy = row.misfire_policy || 'skip'
@@ -423,7 +424,9 @@ const submitCreate = async () => {
       ElMessage.warning('请选择运行时间')
       return
     }
-    payload.run_at = new Date(createForm.run_at).toISOString()
+    // 按调度时区解释的本地时间（naive），与"预览下次触发"一致；此前转成浏览器时区的 UTC 时刻，
+    // 调度时区与浏览器时区不同时，保存的时间与预览不一致（E2E 发现）
+    payload.run_at = createForm.run_at
   }
 
   creating.value = true

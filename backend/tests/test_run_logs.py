@@ -599,3 +599,28 @@ def test_run_detail_legacy_metrics_from_log_parse_and_columns(client, admin_toke
     # 旧接口（/execution/tasks/{id}/logs）也读同一份 LogStore（旧路径兼容）
     old = client.get(f"{API}/execution/tasks/{legacy.id}/logs", params={"tail": 5}, headers=h).json()
     assert old["total_lines"] == 5
+
+
+def test_delete_task_removes_events_workers_and_logs(client, admin_token, db_session, make_spider, upload_dir):
+    """删除任务时一并删除 run_event / run_worker 与日志目录（SQLite 不检查外键；删除最新运行后 ID 会被复用，
+    新运行不能继承旧事件 / 旧日志——E2E 发现：复用 ID 的新运行被 Agent 忽略并判失联）"""
+    from app.models import RunEvent, RunWorker, TaskInstance
+    from app.services.log_store import get_log_store
+    store = get_log_store()
+    spider = make_spider()
+    run = _write_run(db_session, None, spider, created_at=T0)
+    rid = run.id
+    db_session.add(RunWorker(run_id=rid, worker_id="w0", status="success"))
+    db_session.add(RunEvent(run_id=rid, attempt=1, worker_id="w0", seq=1, type="accepted"))
+    db_session.commit()
+    store.append(rid, "w0", 0, b"old log\n", created_at=T0)
+    log_dir = store.run_dir(rid, T0)
+    assert log_dir.is_dir()
+
+    r = client.delete(f"{API}/execution/tasks/{rid}", headers=auth(admin_token))
+    assert r.status_code == 200, r.text
+    db_session.expire_all()
+    assert db_session.get(TaskInstance, rid) is None
+    assert db_session.query(RunEvent).filter(RunEvent.run_id == rid).count() == 0
+    assert db_session.query(RunWorker).filter(RunWorker.run_id == rid).count() == 0
+    assert not log_dir.exists()

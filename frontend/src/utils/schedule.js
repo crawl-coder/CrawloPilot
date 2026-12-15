@@ -46,3 +46,26 @@ export function buildTriggerPayload(type, { cronExpr, intervalMinutes, runAt } =
   if (type === 'once') return { run_at: runAt ? new Date(runAt).toISOString() : null }
   return {}
 }
+
+/**
+ * 库里的 once 调度 run_at 是北京时间（Asia/Shanghai，UTC+8、无夏令时）的 naive 字符串；
+ * 调度表单按"调度时区"的本地时间（naive，YYYY-MM-DDTHH:mm:ss）填写与提交，后端按调度时区解释。
+ * 本函数把北京时间 naive 转成指定时区的 naive，供编辑时回显（时区无效时原样返回）。
+ */
+export function cnNaiveToZone(naive, timeZone) {
+  if (!naive) return null
+  const m = String(naive).match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/)
+  if (!m) return null
+  const base = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}`
+  if (!timeZone || timeZone === 'Asia/Shanghai') return base
+  const epoch = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - 8, +m[5], +(m[6] || 0))
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+      timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit'
+    }).formatToParts(new Date(epoch)).map((p) => [p.type, p.value]))
+    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}`
+  } catch {
+    return base
+  }
+}

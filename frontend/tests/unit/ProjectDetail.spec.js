@@ -61,7 +61,7 @@ describe('views/ProjectDetail（拆分后）', () => {
   it('挂载时加载项目、当前版本、版本列表与爬虫，标题显示当前版本', async () => {
     const w = mountPage()
     await flushPromises()
-    expect(projectApi.getProject).toHaveBeenCalledWith('5')
+    expect(projectApi.getProject).toHaveBeenCalledWith('5', { silent: true })
     expect(revisionApi.getRevision).toHaveBeenCalledWith('5', 11)
     expect(revisionApi.listRevisions).toHaveBeenCalledTimes(1)
     expect(spiderApi.getSpiders).toHaveBeenCalledTimes(1)
@@ -70,6 +70,17 @@ describe('views/ProjectDetail（拆分后）', () => {
     // 设置页签已按项目回填表单
     const nameInput = w.findAll('input').find(i => i.element.value === 'demo')
     expect(nameInput).toBeTruthy()
+  })
+
+  it('项目不存在（404 / 已删除）：显示空状态，不渲染页签、不再加载版本与爬虫', async () => {
+    projectApi.getProject.mockRejectedValue({ isAxiosError: true, config: { silent: true }, response: { status: 404 } })
+    const w = mountPage()
+    await flushPromises()
+    expect(w.text()).toContain('项目不存在或已删除')
+    expect(w.text()).toContain('返回项目列表')
+    expect(w.find('.workspace-tabs').exists()).toBe(false)
+    expect(revisionApi.listRevisions).not.toHaveBeenCalled()
+    expect(spiderApi.getSpiders).not.toHaveBeenCalled()
   })
 
   it('?tab=settings 深链：挂载时加载凭据', async () => {

@@ -1,0 +1,81 @@
+name: E2E (manual)
+
+# 前端端到端测试（Playwright）：真实启动 后端 + 前端 + 本机 Agent v1 + Crawlo 演示站点。
+# 需要 Crawlo 解释器，不加入默认 CI，只能手动触发。说明见 frontend/e2e/README.md。
+on:
+  workflow_dispatch:
+    inputs:
+      crawlo_repo:
+        description: 'Crawlo 仓库（owner/name）'
+        default: 'crawl-coder/Crawlo'
+        required: true
+      crawlo_ref:
+        description: 'Crawlo 分支 / tag / commit'
+        default: 'develop'
+        required: true
+      grep:
+        description: '只跑匹配的用例（playwright --grep，可留空）'
+        default: ''
+        required: false
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout CrawloPilot
+        uses: actions/checkout@v5
+
+      - name: Checkout Crawlo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.crawlo_repo }}
+          ref: ${{ inputs.crawlo_ref }}
+          path: _crawlo
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend / Crawlo / Redis
+        run: |
+          python -m venv /tmp/pilot-venv
+          /tmp/pilot-venv/bin/pip install -q -r backend/requirements.txt
+          python -m venv /tmp/crawlo-venv
+          /tmp/crawlo-venv/bin/pip install -q ./_crawlo aiohttp
+          sudo apt-get update -q && sudo apt-get install -y -q redis-server
+          sudo systemctl stop redis-server || true
+
+      - name: Install frontend deps and Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run E2E
+        working-directory: frontend
+        env:
+          CRAWLOPILOT_PYTHON: /tmp/pilot-venv/bin/python
+          CRAWLO_TEST_PYTHON: /tmp/crawlo-venv/bin/python
+          CRAWLO_DEMO_SERVER: ${{ github.workspace }}/_crawlo/examples/simple_quickstart/demo_server.py
+          E2E_GREP: ${{ inputs.grep }}
+        run: |
+          if [ -n "$E2E_GREP" ]; then npm run e2e -- --grep "$E2E_GREP"; else npm run e2e; fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report
+          path: |
+            /tmp/pilot_e2e/report
+            /tmp/pilot_e2e/test-results
+          retention-days: 7
