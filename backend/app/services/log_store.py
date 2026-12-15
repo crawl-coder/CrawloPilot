@@ -429,4 +429,28 @@ def maintain(db, now: Optional[datetime] = None) -> Dict[str, int]:
     days = settings.RUN_LOG_RETENTION_DAYS
     if days and days > 0:
         out["removed_months"] = store.remove_months_before(now - timedelta(days=days))
+        out["removed_legacy_logs"] = remove_legacy_task_logs(days, logs_dir=store.legacy_dir)
     return out
+
+
+def remove_legacy_task_logs(days: int, now_ts: Optional[float] = None,
+                            logs_dir: Optional[Path] = None) -> int:
+    """旧执行器日志 {UPLOAD_DIR}/_task_logs/task_*.log：修改时间早于保留期的删除（与新路径共用
+    RUN_LOG_RETENTION_DAYS；原 worker._task_log_cleanup_loop 与 TASK_LOG_RETENTION_DAYS 已合并到这里）。"""
+    import time
+
+    if not days or days <= 0:
+        return 0
+    logs_dir = Path(logs_dir) if logs_dir is not None else get_log_store().legacy_dir
+    if not logs_dir.is_dir():
+        return 0
+    cutoff = (now_ts if now_ts is not None else time.time()) - days * 86400
+    removed = 0
+    for f in logs_dir.glob("task_*.log"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed

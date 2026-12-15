@@ -5,7 +5,8 @@ P1 及之前：经服务器下的 SSH 节点，把旧 ``agent/crawlo_agent.py`` 
 ``ExecStart`` 命令行；部署在 async 路由里同步执行（每台最多 90 s，整个 API 被卡住）；重新部署不重启服务。
 
 V3 P2：
-- 作业表 ``server_job``，作业在后台线程执行（路由立即返回作业 ID，不阻塞事件循环：N7）；
+- 作业表 ``server_job``：路由只写库排队并立即返回作业 ID（N7），由 scheduler / all 角色进程领取后在线程中执行
+  （services/job_queue.py；api 角色不执行；陈旧 running / pending 自动置为 failed）；
 - 只用 ``server_access``（SSH 管理通道）连接；首次连接记录主机指纹，之后指纹不符直接失败；
 - 安装：生成一次性注册令牌 → 上传 ``agent/crawlo_agent_v1.py`` 与安装脚本 → 远端以 root（或 ``sudo -n``）执行
   安装脚本：建专用用户 ``crawlo-agent``、令牌文件 0600、写 systemd unit（``KillMode=process``，命令行不含令牌）
@@ -24,7 +25,6 @@ import base64
 import hashlib
 import logging
 import re
-import threading
 import time
 import uuid
 from pathlib import Path
@@ -272,7 +272,6 @@ def ssh_connect(access, server) -> SshSession:
 
 # ==================== 作业 ====================
 
-_THREADS: Dict[int, threading.Thread] = {}
 
 
 class _JobLog:
@@ -292,6 +291,13 @@ def create_job(db, server, job_type: str, params: dict, created_by: Optional[int
     from app.models import ServerJob
     if job_type not in JOB_TYPES:
         raise ValueError(f"未知的作业类型：{job_type}")
+    # 先回收该服务器的陈旧作业（执行进程中断留下的 running / 长期无人领取的 pending），避免服务器永久卡死
+    from app.services import job_queue
+    try:
+        job_queue.recover_stale(db, "server", scope_id=server.id)
+    except Exception as e:  # pragma: no cover
+        db.rollback()
+        logger.warning(f"回收服务器 {server.id} 的陈旧作业失败: {e}")
     running = db.query(ServerJob).filter(ServerJob.server_id == server.id,
                                          ServerJob.status.in_(("pending", "running"))).first()
     if running is not None:
@@ -304,50 +310,50 @@ def create_job(db, server, job_type: str, params: dict, created_by: Optional[int
 
 
 def start_job(job_id: int) -> None:
-    """后台线程执行作业（路由已提交作业行后调用）"""
-    t = threading.Thread(target=run_job, args=(job_id,), daemon=True, name=f"server-job-{job_id}")
-    _THREADS[job_id] = t
-    t.start()
+    """提交作业（路由已提交作业行后调用）：api 角色只排队，scheduler / all 角色领取执行（services/job_queue.py）"""
+    from app.services import job_queue
+    job_queue.submit("server", job_id)
 
 
 def wait_job(job_id: int, timeout: float = 30) -> bool:
-    t = _THREADS.get(job_id)
-    if t is None:
-        return True
-    t.join(timeout)
-    return not t.is_alive()
+    from app.services import job_queue
+    return job_queue.wait("server", job_id, timeout)
 
 
 def run_job(job_id: int) -> None:
+    """同步领取并执行一个作业（条件 UPDATE 领取，已被领取 / 不再 pending 时直接返回）"""
     from app.core.database import SessionLocal
-    from app.models import ServerJob
+    from app.services import job_queue
     db = SessionLocal()
     try:
-        job = db.get(ServerJob, job_id)
-        if job is None or job.status != "pending":
-            return
-        job.status = "running"
-        job.started_at = cn_now()
-        db.commit()
-        log = _JobLog(db, job)
-        try:
-            message = _execute(db, job, log)
-            job.status, job.message = "succeeded", message
-            log(f"成功：{message}")
-        except DeployError as e:
-            db.rollback()
-            job.status, job.message = "failed", str(e)[:500]
-            log(f"失败：{e}")
-        except Exception as e:  # noqa: BLE001  作业不应让线程静默崩溃
-            logger.exception(f"服务器作业 #{job_id} 异常")
-            db.rollback()
-            job.status, job.message = "failed", f"异常：{str(e)[:400]}"
-            log(f"异常：{e}")
-        job.finished_at = cn_now()
-        db.commit()
+        if job_queue.claim(db, "server", job_id):
+            execute_claimed(db, job_id)
     finally:
         db.close()
-        _THREADS.pop(job_id, None)
+
+
+def execute_claimed(db, job_id: int) -> None:
+    """执行已领取（status=running）的作业，写最终状态。由 job_queue 在工作线程中调用。"""
+    from app.models import ServerJob
+    job = db.get(ServerJob, job_id)
+    if job is None or job.status != "running":
+        return
+    log = _JobLog(db, job)
+    try:
+        message = _execute(db, job, log)
+        job.status, job.message = "succeeded", message
+        log(f"成功：{message}")
+    except DeployError as e:
+        db.rollback()
+        job.status, job.message = "failed", str(e)[:500]
+        log(f"失败：{e}")
+    except Exception as e:  # noqa: BLE001  作业不应让线程静默崩溃
+        logger.exception(f"服务器作业 #{job_id} 异常")
+        db.rollback()
+        job.status, job.message = "failed", f"异常：{str(e)[:400]}"
+        log(f"异常：{e}")
+    job.finished_at = cn_now()
+    db.commit()
 
 
 def _display_path(path) -> str:

@@ -127,8 +127,7 @@ def resolve_timeout(timeout=None, spider=None) -> Optional[int]:
 
 
 def _update_spider_run_stats(db, spider):
-    """回写爬虫运行统计"""
-    spider.run_count = (spider.run_count or 0) + 1
+    """回写爬虫"上次运行"字段（run_count 累加列已停止写入，接口从运行表聚合：services/run_counts.py）"""
     spider.last_run_at = cn_now()
     spider.last_run_status = "running"
     db.commit()

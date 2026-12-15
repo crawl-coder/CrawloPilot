@@ -98,7 +98,7 @@ def readiness(role: Optional[str] = None) -> dict:
         from app.services.scheduler_service import get_scheduler_service
         state = get_scheduler_service().state()
         alive = get_scheduler_service().loop_alive()
-        checks["scheduler"] = {"leader": state["leader"], "last_tick": state.get("last_tick"),
+        checks["scheduler"] = {"running": state["running"], "leader": state["leader"], "last_tick": state.get("last_tick"),
                                "status": "ok" if alive else "stalled"}
         if not alive:
             ready = False

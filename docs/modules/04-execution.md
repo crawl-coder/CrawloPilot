@@ -136,4 +136,4 @@ error_message / log_url`。
   ```
 
 - 多实例控制面需把 `UPLOAD_DIR` 指向共享存储（NFS/EFS/云盘），保证代码与日志一致。
-- 任务日志默认保留 30 天（`TASK_LOG_RETENTION_DAYS=0` 关闭），后台每天清理一次。
+- 任务日志默认保留 30 天（`RUN_LOG_RETENTION_DAYS=0` 关闭；旧名 `TASK_LOG_RETENTION_DAYS` 已弃用），由代码包回收周期任务（默认每小时）统一清理新旧两种日志。

@@ -522,6 +522,7 @@ const pagedSchedules = computed(() => {
 })
 
 const outcomeMeta = {
+  pending: { label: '触发中', type: 'info' },
   created: { label: '已触发', type: 'success' },
   retry: { label: '自动重试', type: 'warning' },
   skipped_overlap: { label: '重叠跳过', type: 'info' },

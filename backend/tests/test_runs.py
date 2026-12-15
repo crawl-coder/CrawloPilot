@@ -448,9 +448,9 @@ def test_retry_inherits_schedule_slot_and_bumps_attempt(client, admin_token, db_
                      max_concurrency=5, created_by=seed["admin"])
     db_session.add(sched)
     db_session.commit()
-    from app.services.scheduler_service import SchedulerService
+    from app.services import schedule_engine
     slot = cn_now().replace(microsecond=0)
-    res = SchedulerService()._fire_schedule(sched.id, expected_run_at=slot)
+    res = schedule_engine.fire_direct(sched.id, slot)
     assert res["ok"], res
     origin = _get(res["task_id"])
     assert (origin.trigger, origin.scheduled_for, origin.expected_run_at) == ("schedule", slot, slot)

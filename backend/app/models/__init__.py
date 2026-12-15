@@ -383,6 +383,7 @@ class Spider(Base):
     # 统计
     last_run_at = Column(DateTime)
     last_run_status = Column(String(32))
+    # 累加计数列已停止写入（多实例下会计错），读接口从运行表聚合（services/run_counts.py）；列保留到 3.1 删除
     run_count = Column(Integer, default=0)
     success_count = Column(Integer, default=0)
     error_count = Column(Integer, default=0)
@@ -459,6 +460,7 @@ class Schedule(Base):
     last_run_at = Column(DateTime)
     last_run_status = Column(String(32))
     last_run_task_id = Column(BigInteger)
+    # 累加计数列已停止写入（多实例下会计错），读接口从运行表聚合（services/run_counts.py）；列保留到 3.1 删除
     run_count = Column(Integer, default=0)
     success_count = Column(Integer, default=0)
     fail_count = Column(Integer, default=0)
@@ -672,7 +674,9 @@ class ScheduleFire(Base):
     """调度触发记录（计划 4.3 / 5.5）。
 
     outcome：created / retry / skipped_overlap / skipped_misfire / skipped_retry / failed /
-    paused_no_agent（V3 P5：目标没有 Agent v1，调度被自动暂停）。
+    paused_no_agent（V3 P5：目标没有 Agent v1，调度被自动暂停）/
+    pending（占槽标记：与 next_fire_at 推进同一事务写入，创建运行后原地改为最终结果；中断时由
+    schedule_engine.recover_pending_fires 补记）。
     """
     __tablename__ = "schedule_fire"
     __table_args__ = (
@@ -690,7 +694,8 @@ class ScheduleFire(Base):
 
 
 class EventOutbox(Base):
-    """事件外发箱（计划 5.1）：每次运行状态转换写一条，供告警与前端推送消费（P1 暂无消费者，按保留期清理）。"""
+    """事件外发箱（计划 5.1）：每次运行状态转换写一条；由告警引擎（services/alert_engine.py，scheduler / all
+    角色的周期循环）按 id 顺序消费并写 processed_at，超过 EVENT_OUTBOX_RETENTION_DAYS 的行由代码包回收周期清理。"""
     __tablename__ = "event_outbox"
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
@@ -757,7 +762,8 @@ class RevisionEvent(Base):
 class ProjectJob(Base):
     """项目代码后台作业（V3 P3）：sync（Git 镜像同步）/ build（发现与校验）。
 
-    由 app/services/project_jobs.py 在后台线程执行；log 为逐行追加的文本日志（不含凭据明文）。
+    API 只写库排队（pending），由 scheduler / all 角色进程领取执行（services/job_queue.py + project_jobs.py）；
+    log 为逐行追加的文本日志（不含凭据明文）。
     """
     __tablename__ = "project_job"
     __table_args__ = (
@@ -918,8 +924,8 @@ class ServerAccess(Base):
 class ServerJob(Base):
     """服务器管理通道上的后台作业（计划 6.4）：安装 / 升级 / 诊断 Agent v1。
 
-    由 app/services/server_jobs.py 在后台线程执行（不阻塞事件循环，修 N7）；log 为逐行追加的文本日志
-    （不含任何令牌明文）。"""
+    API 只写库排队（pending），由 scheduler / all 角色进程领取执行（services/job_queue.py +
+    agent_deploy_service.py，不阻塞事件循环，修 N7）；log 为逐行追加的文本日志（不含任何令牌明文）。"""
     __tablename__ = "server_job"
     __table_args__ = (
         Index("ix_server_job_server_created", "server_id", "created_at"),

@@ -315,6 +315,12 @@ def _apply_payload(sched: Schedule, payload: dict):
             sched.run_at = _to_cn_naive(payload["run_at"], sched.timezone or "Asia/Shanghai")
 
 
+def _run_count(sched: Schedule) -> int:
+    """调度运行次数：从运行表聚合（累加列 schedule.run_count 已停止写入）；同会话批量聚合，列表无 N+1"""
+    from app.services.run_counts import counts_for_object
+    return int(counts_for_object(sched).get("run_count") or 0)
+
+
 def _serialize(sched: Schedule) -> ScheduleOut:
     return ScheduleOut(
         id=sched.id,
@@ -348,7 +354,7 @@ def _serialize(sched: Schedule) -> ScheduleOut:
         last_run_at=sched.last_run_at,
         last_run_status=sched.last_run_status,
         last_run_task_id=sched.last_run_task_id,
-        run_count=sched.run_count or 0,
+        run_count=_run_count(sched),
         description=sched.description,
         args=(sched.retry_strategy or {}).get("args") if isinstance(sched.retry_strategy, dict) else None,
         env=_sched_params(sched)[2],

@@ -179,7 +179,7 @@ docker compose --profile local-agent up -d --build
 | `AGENT_PUBLIC_URL` | Agent v1 安装时写入的控制面地址（远程服务器可访问的地址） |
 | `DEFAULT_TASK_TIMEOUT_SECONDS` | 任务默认超时（秒） |
 | `UPLOAD_DIR` | 代码 / 日志根目录；compose 中固定为 `/data/uploads` |
-| `TASK_LOG_RETENTION_DAYS` / `TASK_RETENTION_DAYS` | 任务日志 / 任务记录保留天数 |
+| `RUN_LOG_RETENTION_DAYS` / `TASK_RETENTION_DAYS` | 运行日志 / 任务记录保留天数（旧名 `TASK_LOG_RETENTION_DAYS` 已弃用） |
 | `REDIS_URL` | 可选，Crawlo 分布式模式使用 |
 | `ALERT_WEBHOOK_URL` | 可选，任务失败 / 超时告警 Webhook |
 

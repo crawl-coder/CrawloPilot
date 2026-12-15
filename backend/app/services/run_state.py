@@ -325,27 +325,19 @@ def _after_terminal(db, run_id: int, status: TaskStatus, error_message: Optional
         return
     finished_at = task.finished_at or cn_now()
 
-    # 调度：上次状态与成功 / 失败计数
+    # 调度 / 爬虫：只回写"上次运行"字段。成功 / 失败累加计数已停止写入（读-改-写在多实例 / 重复终态下
+    # 会计错），接口从运行表聚合（services/run_counts.py）
     if task.schedule_id:
         sched = db.query(Schedule).filter(Schedule.id == task.schedule_id).first()
         if sched:
             sched.last_run_status = status.value
             sched.last_run_at = finished_at
             sched.last_run_task_id = task.id
-            if status == S.SUCCESS:
-                sched.success_count = (sched.success_count or 0) + 1
-            elif status in (S.FAILED, S.TIMEOUT, S.LOST):
-                sched.fail_count = (sched.fail_count or 0) + 1
-    # 爬虫：上次运行与成功 / 失败计数（原先分散在四个执行器里，各写一份）
     if task.spider_id:
         spider = db.query(Spider).filter(Spider.id == task.spider_id).first()
         if spider:
             spider.last_run_at = cn_now()
             spider.last_run_status = status.value
-            if status == S.SUCCESS:
-                spider.success_count = (spider.success_count or 0) + 1
-            elif status in (S.FAILED, S.TIMEOUT, S.LOST):
-                spider.error_count = (spider.error_count or 0) + 1
     db.commit()
 
     # V3 P4：告警事件源统一为 event_outbox（transition 在同一事务内写入 run.<status>）；

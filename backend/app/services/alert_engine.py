@@ -7,7 +7,13 @@
   长时间未成功爬虫与离线服务器由周期扫描驱动。
 - 规则类型：run_failed / run_timeout / run_lost / consecutive_failures / zero_items / items_drop /
   error_rate / duration_anomaly / stale_spider / schedule_missed / node_offline / queue_backlog /
-  dead_letter / runtime_alert（后两者依赖运行 stats 中的分布式数据，缺数据时不触发）。
+  dead_letter / runtime_alert。
+  - queue_backlog：读 Crawlo 1.8 统计键 ``queue/backlog``（LogIntervalExtension 周期写入，与 ``queue_size`` 同值），
+    在运行终态事件时评估（反映结束时仍积压的队列，适合发现超时 / 失败时的积压）；
+  - dead_letter / runtime_alert：**暂不可用**（UNAVAILABLE_RULE_TYPES）。Crawlo 1.8 的统计里没有死信计数
+    （死信只在 Redis Stream ``crawlo:{ns}:stream:failed`` 里，TaskTracker 的 dead_letter 计数不进 StatsCollector），
+    平台也没有任何 ``runtime.alert`` 事件来源（Crawlo 的运行时告警直接发到其通知渠道）。创建 / 改成这两类的
+    请求被拒绝；已存在的规则保留、列表标注"暂不可用"，评估逻辑保留但不会触发。
 - 去重：指纹 = 规则 + 对象（爬虫 / 服务器 / 调度），同一指纹 firing 期间只累加 occurrence_count、
   更新 last_seen_at；恢复条件将记录置 resolved；冷却期内（按规则 + 对象）只累加计数不新建记录；
   静默（rule.silent_until）期间不出新记录也不发通知；服务器 admin_state=maintenance 时节点离线告警静默。
@@ -74,6 +80,15 @@ EVENT_ALIASES = {
     "node_offline": "server.offline",
     "runtime_alert": "runtime.alert",
 }
+
+# 暂不可用的规则类型 → 原因（创建 / 更新接口拒绝；列表标注）
+UNAVAILABLE_RULE_TYPES = {
+    "dead_letter": "Crawlo 1.8 的运行统计里没有死信计数（死信只在 Redis Stream stream:failed 中），暂不可用",
+    "runtime_alert": "平台暂无 Crawlo 运行时告警事件来源（runtime.alert），暂不可用",
+}
+
+# Crawlo 1.8 队列积压统计键（crawlo/extensions/log_interval.py 写入）；后两个为旧版 / 自定义兼容键
+QUEUE_BACKLOG_STAT_KEYS = ("queue/backlog", "queue_size", "queue_backlog", "pending_queue")
 
 _initialized = False
 
@@ -744,9 +759,20 @@ def _evaluate_rule(db, rule: AlertRule, ctx: Dict[str, Any], now: datetime):
             return None
         stats = _run_stats(ctx)
         if rtype == "queue_backlog":
-            val = _cfg_any(stats, ("queue_backlog", "queue_size", "pending_queue"))
+            val = _cfg_any(stats, QUEUE_BACKLOG_STAT_KEYS)
             keys = ("threshold", "max", "max_queue_size")
             default = 100.0
+            # 分布式运行的 stats 是各 worker 数值相加（agent_v1 合并），而每个 worker 报告的是同一个共享队列的
+            # 长度 → 按 worker 数取平均还原
+            try:
+                workers = int(stats.get("worker_count") or 1) if isinstance(stats.get("worker_summary"), list) else 1
+            except (TypeError, ValueError):
+                workers = 1
+            if val is not None and workers > 1:
+                try:
+                    val = float(val) / workers
+                except (TypeError, ValueError):
+                    pass
         else:
             val = _cfg_any(stats, ("dead_letter", "dead_letters", "dead_letter_count"))
             keys = ("threshold", "max", "max_dead_letters")
@@ -1102,6 +1128,9 @@ def scan_schedule_fires(db=None, now: Optional[datetime] = None, limit: int = 50
         )
         max_id = last_id
         for row in rows:
+            if row.outcome == "pending":
+                # 占槽标记尚未改为最终结果：游标停在它之前，下轮再扫（中断的标记由调度引擎超时补记）
+                break
             ctx = _schedule_ctx(db, row.schedule_id, {
                 "outcome": row.outcome,
                 "message": row.message,

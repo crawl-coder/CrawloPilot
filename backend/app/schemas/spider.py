@@ -160,7 +160,13 @@ class SpiderOut(BaseModel):
     updated_at: Optional[datetime] = None
 
     @classmethod
-    def from_spider(cls, spider, deploy_nodes: Optional[List[Dict[str, Any]]] = None) -> "SpiderOut":
+    def from_spider(cls, spider, deploy_nodes: Optional[List[Dict[str, Any]]] = None,
+                    counts: Optional[Dict[str, int]] = None) -> "SpiderOut":
+        """counts：调用方批量聚合好的计数（run_counts.spider_counts）；不传时按会话批量聚合并缓存（无 N+1）。
+        run_count / success_count / error_count 从运行表聚合，不再读累加列（字段名保持不变）。"""
+        if counts is None:
+            from app.services.run_counts import counts_for_object
+            counts = counts_for_object(spider)
         return cls(
             id=spider.id,
             name=spider.name,
@@ -196,9 +202,9 @@ class SpiderOut(BaseModel):
             code_path=spider.code_path,
             last_run_at=spider.last_run_at,
             last_run_status=spider.last_run_status,
-            run_count=spider.run_count or 0,
-            success_count=spider.success_count or 0,
-            error_count=spider.error_count or 0,
+            run_count=int(counts.get("run_count") or 0),
+            success_count=int(counts.get("success_count") or 0),
+            error_count=int(counts.get("error_count") or 0),
             deploy_nodes=deploy_nodes or [],
             created_at=spider.created_at,
             updated_at=spider.updated_at,

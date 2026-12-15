@@ -29,7 +29,9 @@ from app.models import (
     AlertScopeType, AlertSeverity,
 )
 from app.services import notification_service
-from app.services.alert_engine import VALID_RULE_TYPES, normalize_rule_type, resolve_record
+from app.services.alert_engine import (
+    UNAVAILABLE_RULE_TYPES, VALID_RULE_TYPES, normalize_rule_type, resolve_record,
+)
 
 router = APIRouter(prefix="/alerts", tags=["告警"])
 
@@ -122,7 +124,11 @@ def _serialize_rule(db: Session, rule: AlertRule, now: Optional[datetime] = None
     silenced = bool(silent_until and silent_until > now)
     remaining = int((silent_until - now).total_seconds()) if silenced else 0
     sev = rule.severity.value if hasattr(rule.severity, "value") else (rule.severity or "warning")
+    rt_value = str(rule.rule_type.value if hasattr(rule.rule_type, "value") else rule.rule_type)
     return {
+        # 暂不可用的规则类型（dead_letter / runtime_alert）：保留但不会触发，前端标注"暂不可用"
+        "available": rt_value not in UNAVAILABLE_RULE_TYPES,
+        "unavailable_reason": UNAVAILABLE_RULE_TYPES.get(rt_value),
         "id": rule.id,
         "name": rule.name,
         "rule_type": str(rule.rule_type.value if hasattr(rule.rule_type, "value") else rule.rule_type),
@@ -427,7 +433,10 @@ async def create_rule(
     rt = normalize_rule_type(data.rule_type)
     if rt is None:
         raise HTTPException(status_code=400,
-                            detail=f"不支持的规则类型: {data.rule_type}，可选: {', '.join(sorted(VALID_RULE_TYPES))}")
+                            detail=f"不支持的规则类型: {data.rule_type}，可选: "
+                                   f"{', '.join(sorted(VALID_RULE_TYPES - set(UNAVAILABLE_RULE_TYPES)))}")
+    if rt in UNAVAILABLE_RULE_TYPES:
+        raise HTTPException(status_code=400, detail=f"规则类型 {rt} {UNAVAILABLE_RULE_TYPES[rt]}")
     try:
         severity = AlertSeverity(data.severity)
     except ValueError:
@@ -489,6 +498,9 @@ async def update_rule(
         rt = normalize_rule_type(payload["rule_type"])
         if rt is None:
             raise HTTPException(status_code=400, detail=f"不支持的规则类型: {payload['rule_type']}")
+        current = str(rule.rule_type.value if hasattr(rule.rule_type, "value") else rule.rule_type)
+        if rt in UNAVAILABLE_RULE_TYPES and rt != current:
+            raise HTTPException(status_code=400, detail=f"规则类型 {rt} {UNAVAILABLE_RULE_TYPES[rt]}")
         rule.rule_type = rt
     if "severity" in payload and payload["severity"] is not None:
         try:

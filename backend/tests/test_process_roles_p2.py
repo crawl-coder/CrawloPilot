@@ -120,7 +120,7 @@ def test_api_role_sync_schedule_only_writes_db(client, admin_token, make_spider,
     spider = make_spider()
     data = _create_schedule(client, admin_token, spider["id"], schedule_type="cron", cron_expr="0 3 * * *")
     svc = get_scheduler_service()
-    assert not svc.is_leader and not hasattr(svc, "scheduler")
+    assert not svc.running and not hasattr(svc, "scheduler")
     assert data["next_fire_at"] and data["next_run_time"]
 
 
@@ -160,12 +160,12 @@ def test_schedule_changes_update_next_fire_at(client, admin_token, make_spider, 
     db_session.expire_all()
     row = db_session.get(Schedule, sid)
     assert row.deleted_at is not None and row.next_fire_at is None
-    assert not get_scheduler_service().is_leader
+    assert not get_scheduler_service().running
 
 
 def test_scheduler_fixture_has_no_memory_jobs(sched_proc):
     sched_proc.start()
-    assert sched_proc.is_leader
+    assert sched_proc.running
     assert sched_proc.state()["jobs"] == 0
     assert not hasattr(sched_proc, "scheduler")
 
@@ -175,7 +175,7 @@ def test_scheduler_tick_writes_state_and_heartbeat(tmp_path, monkeypatch, sched_
     hb = tmp_path / "hb.json"
     monkeypatch.setattr(settings, "SCHEDULER_HEARTBEAT_FILE", str(hb))
     sched_proc.tick()
-    assert sched_proc.is_leader and sched_proc.loop_alive()
+    assert sched_proc.running and sched_proc.loop_alive()
     worker.write_heartbeat_file(settings.scheduler_heartbeat_path, sched_proc.state())
     state = json.loads(hb.read_text())
     assert state["leader"] is True
@@ -203,7 +203,7 @@ def test_run_now_creates_run_in_api_process_without_scheduler(client, admin_toke
     code.mkdir(parents=True, exist_ok=True)
     (code / "main.py").write_text("print(1)\n")
     sid = _create_schedule(client, admin_token, spider["id"])["id"]
-    assert not get_scheduler_service().is_leader
+    assert not get_scheduler_service().running
     resp = client.post(f"{API}/schedules/{sid}/run-now", headers=auth(admin_token))
     assert resp.status_code == 200, resp.text
 

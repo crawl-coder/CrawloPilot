@@ -1,5 +1,6 @@
 import os
 import logging
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Optional
 from pathlib import Path
@@ -162,21 +163,36 @@ class Settings(BaseSettings):
     # 生产环境务必配置绝对路径，如 /data/crawlopilot/uploads
     UPLOAD_DIR: str = "uploads"
 
-    # 后台任务总开关：False 时 lifespan 不做任务对账，不启动调度器、节点健康检查、
-    # 日志清理、数据治理、Redis、心跳 reaper、告警引擎。仅供进程内测试使用。
+    # 后台任务总开关：False 时 lifespan 不做任务对账，不启动调度引擎、reaper、代码包 / 日志回收、
+    # 数据治理、Redis、告警引擎、后台作业循环。仅供进程内测试使用。
     BACKGROUND_TASKS_ENABLED: bool = True
 
     # V3 P2 进程角色（app/worker.py）：
-    #   all（默认）  ：单进程部署，HTTP API + 调度器 + 周期任务（reaper、代码包回收、健康检查、日志清理、维护）
-    #   api          ：只提供 HTTP API；调度定义修改只写库，由 scheduler 进程同步
-    #   scheduler    ：不提供 HTTP（python -m app.worker / scripts/run_scheduler.py），运行调度器与周期任务；单副本
+    #   all（默认）  ：单进程部署，HTTP API + 调度引擎 + 周期任务（reaper、代码包 / 日志回收、告警引擎、
+    #                  项目 / 服务器后台作业执行等）
+    #   api          ：只提供 HTTP API；调度修改只写库（next_fire_at），后台作业只写库排队（pending），
+    #                  均由 scheduler 进程执行
+    #   scheduler    ：不提供 HTTP（python -m app.worker / scripts/run_scheduler.py），运行调度引擎、周期任务与
+    #                  后台作业；触发 / 事件消费 / 作业领取都靠条件 UPDATE 防重，建议单副本
     PROCESS_ROLE: str = "all"
-    # 兼容保留：旧版调度定义增量同步 / 选主重试周期（心跳宽限也参考它）
+    # 仅用于调度心跳文件 / 就绪检查的宽限计算（旧版定义增量同步与选主锁已移除）
     SCHEDULER_SYNC_INTERVAL_SECONDS: int = 15
     # V3 P4 调度引擎周期（app/worker.py 周期任务调用 schedule_engine.tick / retry_tick）
     SCHEDULER_TICK_INTERVAL_SECONDS: int = 5
     # 调度进程心跳文件（compose 健康检查 `python -m app.worker --healthcheck` 读取）；空 = 系统临时目录下的默认文件
     SCHEDULER_HEARTBEAT_FILE: str = ""
+    # 调度触发占槽标记（schedule_fire.outcome=pending）超过该秒数仍未完成 → 视为触发进程中断，补记 created / failed
+    SCHEDULE_FIRE_PENDING_STALE_SECONDS: int = 900
+
+    # 后台作业（project_job：Git 同步 / 构建；server_job：Agent 安装 / 升级 / 诊断，services/job_queue.py）
+    # API 只写库排队（pending），scheduler / all 角色的作业循环用条件 UPDATE 领取并在线程中执行
+    JOB_POLL_INTERVAL_SECONDS: int = 2             # 作业循环领取周期
+    JOB_MAX_CONCURRENT: int = 4                    # 每个进程同时执行的作业数上限（项目 / 服务器作业各自计数）
+    # running 超过该秒数（按 started_at）或 pending 超过该秒数未被领取 → 置为 failed（"执行进程中断"），
+    # 进程启动时与每轮循环都检查；服务器作业因此不会因残留的 running 永久卡死
+    JOB_STALE_SECONDS: int = 1800
+    # 按作业类型覆盖，如 "sync=3600,install=2400"（类型：sync / build / install / upgrade / diagnose）
+    JOB_STALE_SECONDS_BY_TYPE: str = ""
 
     # V3 P2 本机执行（"本地"目标 = 不选服务器 / 节点；仍需 LOCAL_EXECUTOR_ENABLED=true 且仅管理员）：
     #   agent（默认）：有在线的本机服务器（server.is_local）时创建该服务器的 Agent v1 运行；没有时回退旧本地执行器
@@ -206,7 +222,7 @@ class Settings(BaseSettings):
     # V3 P1 代码版本与工作目录（app/services/code_revision.py）
     CODE_REVISION_RETENTION_DAYS: int = 30     # 非最新、无活跃运行引用的版本超过该天数未使用则回收代码包；0 关闭
     RUN_WORKDIR_RETENTION_HOURS: int = 24      # 终态任务的本机工作目录（代码包解出的副本）保留时长
-    EVENT_OUTBOX_RETENTION_DAYS: int = 7       # event_outbox 保留天数（P1 无消费者）
+    EVENT_OUTBOX_RETENTION_DAYS: int = 7       # event_outbox 保留天数（告警引擎消费；超期行不论是否已处理都删除）
     ARTIFACT_GC_INTERVAL_SECONDS: int = 3600   # 代码包 / 工作目录 / outbox 回收周期
 
     # V3 P3 项目 Git 自动同步周期（app/worker.py 周期任务；只检查 auto_sync 项目）
@@ -235,7 +251,11 @@ class Settings(BaseSettings):
     # 终态后压缩为 .log.gz（读取透明解压）；由代码包回收周期任务（run_reaper.gc_tick）执行
     RUN_LOG_GZIP: bool = False
     RUN_LOG_GZIP_DELAY_SECONDS: int = 600          # 运行结束超过该时长才压缩（留给 Agent 补传尾部日志）
-    RUN_LOG_RETENTION_DAYS: int = 30               # 新路径日志按月目录保留；0 关闭（旧 _task_logs 仍由 TASK_LOG_RETENTION_DAYS 管）
+    # 运行日志保留天数（新路径按月目录 + 旧 {UPLOAD_DIR}/_task_logs/task_*.log 按修改时间），0 关闭；
+    # 由代码包回收周期任务（run_reaper.gc_tick → log_store.maintain）统一清理
+    RUN_LOG_RETENTION_DAYS: int = 30
+    # 已弃用的旧变量名：只设置了它（未设置 RUN_LOG_RETENTION_DAYS）时作为别名生效并告警，3.1 移除
+    TASK_LOG_RETENTION_DAYS: Optional[int] = None
     RUN_EVENTS_POLL_SECONDS: float = 1.0           # SSE 跟读日志 / 轮询运行状态的间隔
     RUN_EVENTS_HEARTBEAT_SECONDS: float = 15.0     # SSE 心跳注释行间隔
     RUN_EVENTS_MAX_SECONDS: int = 6 * 3600         # 单条 SSE 连接最长时长（之后客户端带游标重连）
@@ -265,6 +285,27 @@ class Settings(BaseSettings):
     DOCKER_ENV_IMAGE_PREFIX: str = "crawlopilot/env"        # 依赖层镜像前缀
     DOCKER_PIDS_LIMIT: int = 512                   # 容器 --pids-limit
     DOCKER_SHM_SIZE: str = "1g"                    # 浏览器变体 --shm-size
+
+    @model_validator(mode="after")
+    def _apply_deprecated_aliases(self):
+        if self.TASK_LOG_RETENTION_DAYS is not None and "RUN_LOG_RETENTION_DAYS" not in self.model_fields_set:
+            logger.warning("TASK_LOG_RETENTION_DAYS 已弃用，请改用 RUN_LOG_RETENTION_DAYS（本次按别名生效）")
+            self.RUN_LOG_RETENTION_DAYS = int(self.TASK_LOG_RETENTION_DAYS)
+        elif self.TASK_LOG_RETENTION_DAYS is not None:
+            logger.warning("TASK_LOG_RETENTION_DAYS 已弃用且被忽略（已设置 RUN_LOG_RETENTION_DAYS）")
+        return self
+
+    def job_stale_seconds(self, job_type: Optional[str] = None) -> int:
+        """某类后台作业的陈旧阈值（秒）：JOB_STALE_SECONDS_BY_TYPE 覆盖 → JOB_STALE_SECONDS（下限 60）"""
+        if job_type:
+            for part in (self.JOB_STALE_SECONDS_BY_TYPE or "").split(","):
+                key, _, val = part.partition("=")
+                if key.strip() == job_type:
+                    try:
+                        return max(60, int(val.strip()))
+                    except ValueError:
+                        break
+        return max(60, int(self.JOB_STALE_SECONDS or 1800))
 
     # CORS
     CORS_ORIGINS: list = ["http://localhost:3000", "http://localhost:8080"]

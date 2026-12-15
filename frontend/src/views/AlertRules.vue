@@ -26,6 +26,9 @@
       <el-table-column label="类型" width="130">
         <template #default="{ row }">
           <el-tag size="small">{{ ruleTypeLabel(row.rule_type) }}</el-tag>
+          <el-tooltip v-if="row.available === false" :content="row.unavailable_reason || '暂不可用'" placement="top">
+            <el-tag size="small" type="info" style="margin-left: 4px">暂不可用</el-tag>
+          </el-tooltip>
         </template>
       </el-table-column>
       <el-table-column label="作用域" min-width="150" show-overflow-tooltip>
@@ -89,7 +92,7 @@
         </el-form-item>
         <el-form-item label="规则类型" required>
           <el-select v-model="form.rule_type" :disabled="!!editingId" style="width: 100%" @change="onRuleTypeChange">
-            <el-option v-for="t in ruleTypes" :key="t.value" :label="t.label" :value="t.value" />
+            <el-option v-for="t in formRuleTypes" :key="t.value" :label="t.label" :value="t.value" />
           </el-select>
         </el-form-item>
         <el-form-item label="所属团队" required>
@@ -282,10 +285,14 @@ const ruleTypes = [
   { value: 'stale_spider', label: '长时间未成功' },
   { value: 'schedule_missed', label: '调度未触发' },
   { value: 'node_offline', label: '服务器离线' },
-  { value: 'queue_backlog', label: '队列积压（分布式）' },
-  { value: 'dead_letter', label: '死信（分布式）' },
-  { value: 'runtime_alert', label: '运行时告警' },
+  { value: 'queue_backlog', label: '队列积压' },
+  // 暂不可用（后端拒绝新建）：Crawlo 1.8 统计里没有死信计数、平台没有运行时告警事件来源；
+  // 已存在的此类规则仍在列表中显示并标注"暂不可用"
+  { value: 'dead_letter', label: '死信（分布式）', unavailable: true },
+  { value: 'runtime_alert', label: '运行时告警', unavailable: true },
 ]
+// 新建时隐藏暂不可用的类型；编辑已存在的规则（类型不可改）时保留完整列表以正确显示名称
+const formRuleTypes = computed(() => (editingId.value ? ruleTypes : ruleTypes.filter(t => !t.unavailable)))
 const scopeTypes = [
   { value: 'team', label: '团队' },
   { value: 'project', label: '项目' },

@@ -1,20 +1,23 @@
 """
-后台任务与调度进程（V3 P2，计划 3.2 / 5.5 第一步）
+后台任务与调度进程（V3 P2 起；3.0 现状）
 
 进程角色（``settings.PROCESS_ROLE``）：
 
-| 角色 | HTTP API | 调度器（APScheduler + 选主锁 + DB 增量同步） | reaper / 代码包回收 / 节点健康检查 / 日志清理 / 维护 |
-|---|---|---|---|
-| ``all``（默认） | 是 | 是 | 是 |
-| ``api`` | 是 | 否（调度修改只写库） | 否 |
-| ``scheduler`` | 否（``python -m app.worker`` / ``scripts/run_scheduler.py``） | 是 | 是 |
+| 角色 | HTTP API | 调度引擎 + 周期任务 + 后台作业执行 |
+|---|---|---|
+| ``all``（默认） | 是 | 是 |
+| ``api`` | 是 | 否（调度修改只写库；后台作业只写库排队） |
+| ``scheduler`` | 否（``python -m app.worker`` / ``scripts/run_scheduler.py``） | 是 |
 
-告警引擎（V3 P4）是 scheduler / all 角色里的周期循环（``_alert_engine_loop``）：消费 event_outbox、
-扫描 schedule_fire / 长时间未成功爬虫 / 离线服务器，并发送 alert_outbox 通知；api 进程只写事件不评估。
-
-调度引擎（V3 P4）：事实来源是数据库 ``schedule.next_fire_at``；调度进程每
-``SCHEDULER_TICK_INTERVAL_SECONDS`` 秒调用 ``SchedulerService.tick()``（触发 + 错过补偿 + 自动重试），
-不再有 APScheduler 内存 job 与定义增量同步。api 进程只写库。
+scheduler / all 角色运行的循环：
+- 调度引擎：事实来源是数据库 ``schedule.next_fire_at``，每 ``SCHEDULER_TICK_INTERVAL_SECONDS`` 秒调用
+  ``SchedulerService.tick()``（触发 + 错过补偿 + 补记中断触发 + 自动重试），无 APScheduler 内存 job、无选主锁；
+  并发安全靠 ``SELECT ... FOR UPDATE SKIP LOCKED``（MySQL）+ 条件 UPDATE + 运行槽位唯一键；
+- 运行回收（reaper）、代码包 / 工作目录 / event_outbox / 运行日志回收（含旧 ``_task_logs``，
+  ``RUN_LOG_RETENTION_DAYS``）、项目 Git 自动同步、告警引擎（消费 event_outbox、扫描 schedule_fire /
+  长时间未成功爬虫 / 离线服务器、发送 alert_outbox）、调度自动暂停检查、数据治理（任务记录保留）；
+- 后台作业循环（services/job_queue.py）：领取 project_job / server_job 的 pending 作业执行，回收陈旧作业；
+- 仅 ``LEGACY_EXECUTORS=true`` 时：旧节点健康检查、旧 Docker 执行器的任务镜像清理。
 """
 from __future__ import annotations
 
@@ -101,7 +104,7 @@ async def _project_sync_loop():
 
 
 async def _node_health_monitor_loop():
-    """后台节点健康检查：每 60 秒轻量探活一次"""
+    """旧节点健康检查（仅 LEGACY_EXECUTORS=true 时启动）：每 60 秒轻量探活一次"""
     while True:
         try:
             await asyncio.to_thread(_run_node_health_check)
@@ -110,28 +113,19 @@ async def _node_health_monitor_loop():
         await asyncio.sleep(60)
 
 
-async def _task_log_cleanup_loop():
-    """任务日志保留清理：默认保留 30 天，可用 TASK_LOG_RETENTION_DAYS 配置（0 关闭）"""
+async def _job_queue_loop():
+    """后台作业循环（services/job_queue.py）：启动即回收一次陈旧作业，之后每 JOB_POLL_INTERVAL_SECONDS 秒
+    回收陈旧作业并领取 pending 的 project_job / server_job 在线程中执行。"""
+    from app.services import job_queue
     while True:
         try:
-            retention_days = int(os.environ.get("TASK_LOG_RETENTION_DAYS", "30"))
-            if retention_days > 0:
-                logs_dir = Path(settings.UPLOAD_DIR) / "_task_logs"
-                if logs_dir.is_dir():
-                    cutoff = time.time() - retention_days * 86400
-                    removed = 0
-                    for f in logs_dir.glob("task_*.log"):
-                        try:
-                            if f.stat().st_mtime < cutoff:
-                                f.unlink()
-                                removed += 1
-                        except OSError:
-                            continue
-                    if removed:
-                        logger.info(f"任务日志清理: 删除 {removed} 个超过 {retention_days} 天的日志")
+            result = await asyncio.to_thread(job_queue.tick)
+            for kind, stats in result.items():
+                if stats.get("started") or stats.get("recovered"):
+                    logger.info(f"后台作业（{kind}）: 领取 {stats.get('started')}，回收 {stats.get('recovered')}")
         except Exception as e:
-            logger.warning(f"任务日志清理失败: {e}")
-        await asyncio.sleep(86400)
+            logger.warning(f"后台作业循环失败: {e}")
+        await asyncio.sleep(max(1, int(settings.JOB_POLL_INTERVAL_SECONDS or 2)))
 
 
 async def _alert_engine_loop():
@@ -146,17 +140,16 @@ async def _alert_engine_loop():
 
 
 def _run_maintenance():
-    """日常维护：任务记录保留清理 + Docker 任务镜像 GC"""
-    from app.services.maintenance_service import (
-        cleanup_task_records,
-        cleanup_docker_images,
-    )
+    """日常维护：任务记录保留清理；旧 Docker 执行器的任务镜像 GC 只在 LEGACY_EXECUTORS=true 时执行"""
+    from app.services.maintenance_service import cleanup_task_records
     cleanup_task_records()
-    cleanup_docker_images()
+    if settings.LEGACY_EXECUTORS:
+        from app.services.maintenance_service import cleanup_docker_images
+        cleanup_docker_images()
 
 
 async def _maintenance_loop():
-    """数据治理：每天执行一次（任务记录保留、镜像 GC）"""
+    """数据治理：每天执行一次（任务记录保留；旧执行器开启时附带镜像 GC）"""
     while True:
         try:
             await asyncio.to_thread(_run_maintenance)
@@ -214,10 +207,6 @@ async def _schedule_agent_check_loop():
         await asyncio.sleep(max(60, interval))
 
 
-# 旧名称兼容（外部脚本 / 测试可能引用；内部行为已改为 DB 驱动引擎）
-_scheduler_sync_loop = _schedule_engine_loop
-
-
 # ==================== 启停 ====================
 
 class BackgroundTasks:
@@ -260,15 +249,19 @@ def init_process_services():
 
 
 def start_background_tasks() -> BackgroundTasks:
-    """在当前事件循环里启动调度器与全部周期任务（all / scheduler 角色）。调用前先 init_process_services()。"""
+    """在当前事件循环里启动调度引擎、全部周期任务与后台作业循环（all / scheduler 角色）。
+    调用前先 init_process_services()。"""
     bg = BackgroundTasks()
     # 运行回收（reaper）：首轮即启动对账（原 task_reconciler），之后周期执行
     bg.tasks.append(asyncio.create_task(_run_reaper_loop()))
     bg.tasks.append(asyncio.create_task(_artifact_gc_loop()))
     bg.tasks.append(asyncio.create_task(_project_sync_loop()))
-    bg.tasks.append(asyncio.create_task(_node_health_monitor_loop()))
-    bg.tasks.append(asyncio.create_task(_task_log_cleanup_loop()))
+    # 旧节点健康检查：只在旧执行器开启时运行（3.0 默认关闭）
+    if settings.LEGACY_EXECUTORS:
+        bg.tasks.append(asyncio.create_task(_node_health_monitor_loop()))
     bg.tasks.append(asyncio.create_task(_maintenance_loop()))
+    # 后台作业（项目同步 / 构建、服务器 Agent 安装 / 升级 / 诊断）：领取执行 + 陈旧回收
+    bg.tasks.append(asyncio.create_task(_job_queue_loop()))
     # 告警引擎（V3 P4）：消费事件、周期扫描、发送通知（仅 scheduler / all 角色）
     bg.tasks.append(asyncio.create_task(_alert_engine_loop()))
 
@@ -280,7 +273,8 @@ def start_background_tasks() -> BackgroundTasks:
     bg.tasks.append(asyncio.create_task(_schedule_engine_loop(scheduler_service)))
     # V3 P5：旧执行器关闭时自动暂停目标没有 Agent v1 的调度
     bg.tasks.append(asyncio.create_task(_schedule_agent_check_loop()))
-    logger.info("后台任务已启动：调度引擎、reaper、代码包回收、节点健康检查、日志清理、数据治理、告警引擎")
+    logger.info("后台任务已启动：调度引擎、reaper、代码包 / 日志回收、数据治理、告警引擎、后台作业"
+                + ("、旧节点健康检查" if settings.LEGACY_EXECUTORS else ""))
     return bg
 
 
@@ -329,7 +323,7 @@ def check_heartbeat_file(path: Optional[str] = None, max_age: Optional[float] = 
     age = time.time() - float(state.get("ts") or 0)
     if age > max_age:
         return False, f"心跳已 {int(age)} 秒未更新（上限 {int(max_age)} 秒）"
-    return True, f"leader={bool(state.get('leader'))}, age={int(age)}s"
+    return True, f"running={bool(state.get('running', state.get('leader')))}, age={int(age)}s"
 
 
 def main(argv: Optional[list] = None) -> int:

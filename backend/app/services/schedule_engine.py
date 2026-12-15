@@ -9,8 +9,12 @@
   其余既有列（next_run_time / run.scheduled_for / schedule_fire.scheduled_for / 运行时间等）保持仓库原有的
   北京时间 naive 约定，由 ``utc_to_cn_naive`` / ``cn_to_utc_naive`` 转换。
 - 触发事务：每轮用 ``SELECT ... FOR UPDATE SKIP LOCKED``（MySQL）选出到期调度；SQLite 退化为进程内锁 +
-  条件 UPDATE（CAS：``WHERE id=? AND next_fire_at=? AND enabled=1 AND deleted_at IS NULL``）。先 CAS 推进
-  ``next_fire_at``（原子占槽），再经 ``run_service.create_run`` 创建运行、写 ``schedule_fire``；
+  条件 UPDATE（CAS：``WHERE id=? AND next_fire_at=? AND enabled=1 AND deleted_at IS NULL``）。CAS 推进
+  ``next_fire_at``（原子占槽）与一条 ``outcome=pending`` 的 ``schedule_fire``（占槽标记）**在同一事务提交**；
+  随后经 ``run_service.create_run`` 创建运行（它内部会多次提交，且旧执行器路径提交后立即派发，无法并入同一
+  事务），成功 / 失败时把这条标记原地改为 ``created`` / ``failed`` / ``skipped_overlap``。进程在两者之间崩溃时，
+  ``recover_pending_fires``（每轮 tick 开头执行）把超过 ``SCHEDULE_FIRE_PENDING_STALE_SECONDS`` 的 pending 标记
+  补记为 ``created``（运行其实已创建）或 ``failed``（"触发进程中断"），不会丢触发且无痕。
   ``(schedule_id, scheduled_for, attempt)`` 唯一键兜底，多实例并发也只会触发一次。
 - 重叠策略：``skip``（默认，同调度 / 同爬虫有活跃运行则跳过）、``queue``（最多排 1 个，已有 PENDING 则跳过）、
   ``allow``（允许并行）。活跃运行排除心跳超期的僵尸（run_state.counted_active_filter）。
@@ -30,7 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import func, or_, update
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import SessionLocal
@@ -52,6 +56,8 @@ DEFAULT_RETRY_ON = ("lost", "env_error")
 DEFAULT_BACKOFF_SECONDS = 60
 RETRY_MAX_ATTEMPTS_LIMIT = 50
 MAX_TICK_BATCH = 100
+# 占槽标记：与 next_fire_at 推进同一事务写入，创建运行后原地改为最终结果（见模块说明）
+FIRE_PENDING = "pending"
 
 _TICK_LOCK = threading.Lock()
 _RETRY_LOCK = threading.Lock()
@@ -304,6 +310,80 @@ def _add_fire(db, schedule_id: int, scheduled_for_cn: Optional[datetime], outcom
     return fire
 
 
+def _set_fire(db, fire_id: int, outcome: str, *, run_id: Optional[int] = None,
+              message: Optional[str] = None, only_pending: bool = False) -> bool:
+    """把占槽标记（pending）原地改为最终结果；only_pending=True 时只改仍为 pending 的行（回收用）。"""
+    values: Dict[str, Any] = {"outcome": outcome}
+    if run_id is not None:
+        values["run_id"] = run_id
+    if message is not None:
+        values["message"] = message[:2000]
+    stmt = update(ScheduleFire).where(ScheduleFire.id == fire_id)
+    if only_pending:
+        stmt = stmt.where(ScheduleFire.outcome == FIRE_PENDING)
+    res = db.execute(stmt.values(**values).execution_options(synchronize_session=False))
+    return bool(res.rowcount)
+
+
+def _slot_run_id(db, schedule_id: int, scheduled_for_cn: Optional[datetime], attempt: int = 1) -> Optional[int]:
+    """该槽位（schedule_id, scheduled_for, attempt）已创建的运行 ID（唯一键保证至多一个）"""
+    if scheduled_for_cn is None:
+        return None
+    row = db.query(TaskInstance.id).filter(
+        TaskInstance.schedule_id == schedule_id,
+        TaskInstance.scheduled_for == scheduled_for_cn,
+        TaskInstance.attempt == attempt,
+    ).first()
+    return int(row[0]) if row else None
+
+
+def recover_pending_fires(now: Optional[datetime] = None, db=None,
+                          stale_seconds: Optional[int] = None) -> List[dict]:
+    """补记中断的触发：outcome=pending 且早于阈值的占槽标记。
+
+    槽位已有运行 → 改为 created（运行已创建，只是结果没来得及写）；否则 → failed（"触发进程中断"），
+    并把调度 last_run_status 记为 failed。条件 UPDATE（仍为 pending 才改），多实例并发安全。
+    now 为 UTC（naive 视为 UTC）；返回补记列表。"""
+    from app.core.config import settings
+
+    stale = int(stale_seconds if stale_seconds is not None
+                else getattr(settings, "SCHEDULE_FIRE_PENDING_STALE_SECONDS", 900) or 900)
+    now_cn = utc_to_cn_naive(_as_utc_naive(now) or utc_now())
+    cutoff = now_cn - timedelta(seconds=max(0, stale))
+    own = db is None
+    db = db or SessionLocal()
+    out: List[dict] = []
+    try:
+        rows = (db.query(ScheduleFire)
+                .filter(ScheduleFire.outcome == FIRE_PENDING, ScheduleFire.created_at < cutoff)
+                .order_by(ScheduleFire.id).limit(MAX_TICK_BATCH).all())
+        for fire in rows:
+            run_id = _slot_run_id(db, fire.schedule_id, fire.scheduled_for, fire.attempt or 1)
+            if run_id is not None:
+                note = "（补记：运行已创建，触发进程在写结果前中断）"
+                if _set_fire(db, fire.id, "created", run_id=run_id,
+                             message=((fire.message or "") + note), only_pending=True):
+                    out.append({"fire_id": fire.id, "schedule_id": fire.schedule_id, "outcome": "created",
+                                "run_id": run_id})
+            else:
+                msg = (f"触发进程中断：槽位 {fire.scheduled_for} 已占用（next_fire_at 已推进）但运行未创建，"
+                       f"超过 {stale} 秒未完成，补记为失败")
+                if _set_fire(db, fire.id, "failed", message=msg, only_pending=True):
+                    db.execute(update(Schedule).where(Schedule.id == fire.schedule_id)
+                               .values(last_run_status="failed")
+                               .execution_options(synchronize_session=False))
+                    out.append({"fire_id": fire.id, "schedule_id": fire.schedule_id, "outcome": "failed"})
+                    logger.warning(f"调度 {fire.schedule_id} {msg}")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if own:
+            db.close()
+    return out
+
+
 def _schedule_params(schedule: Schedule) -> Tuple[Optional[dict], Optional[dict], Optional[dict], Optional[str]]:
     """调度层参数 (spider_args, settings, env, legacy_args)，兼容旧的 retry_strategy / spider.schedule_config"""
     from app.services.run_params import schedule_effective_params
@@ -375,7 +455,7 @@ def _update_schedule_run_stats(db, schedule_id: int, run_id: Optional[int],
             last_run_at=cn_now(),
             last_run_status=status,
             last_run_task_id=run_id,
-            run_count=func.coalesce(Schedule.run_count, 0) + 1,
+            # run_count 等累加列已停止写入（多实例下会计错）：读接口从运行表聚合（services/run_counts.py）
         )
         .execution_options(synchronize_session=False)
     )
@@ -449,7 +529,11 @@ def _process_due_schedule(db, schedule_id: int, now_utc: datetime, out: dict) ->
     if not claim_slot(db, schedule_id, slot_utc, updates):
         db.rollback()
         return
-    db.commit()  # 原子占槽：next_fire_at 已推进，其他实例不会再选到该槽位
+    # 原子占槽 + 占槽标记同一事务提交：next_fire_at 已推进（其他实例不会再选到该槽位），
+    # 同时留下 pending 记录；之后无论创建运行成功、失败还是进程崩溃，都有据可查（崩溃由 recover_pending_fires 补记）
+    marker = _add_fire(db, schedule_id, slot_cn, FIRE_PENDING, attempt=1, message=fire_note)
+    db.commit()
+    fire_id = marker.id
 
     db.expire_all()
     fresh = db.query(Schedule).get(schedule_id)
@@ -459,33 +543,41 @@ def _process_due_schedule(db, schedule_id: int, now_utc: datetime, out: dict) ->
         result = create_scheduled_run(db, fresh, slot_utc, attempt=1, trigger="schedule")
     except Exception as e:
         db.rollback()
-        overlap = _looks_like_overlap_error(e)
         message = str(e) or e.__class__.__name__
+        # create_run 内部多次提交：运行可能已落库后才抛异常 → 按已创建记
+        existing = None
         try:
-            db.execute(update(Schedule).where(Schedule.id == schedule_id)
-                       .values(last_run_status="skipped" if overlap else "failed")
-                       .execution_options(synchronize_session=False))
-            _add_fire(db, schedule_id, slot_cn,
-                      "skipped_overlap" if overlap else "failed", attempt=1, message=message)
-            db.commit()
-        except Exception as fire_err:  # pragma: no cover
+            existing = _slot_run_id(db, schedule_id, slot_cn, 1)
+        except Exception:  # pragma: no cover
             db.rollback()
-            logger.warning(f"写调度触发记录失败 schedule={schedule_id}: {fire_err}")
-        logger.error(f"调度 {schedule_id} 触发失败: {message}",
-                     exc_info=not isinstance(e, (ValueError,)))
-        key = "skipped_overlap" if overlap else "failed"
-        out[key].append({"schedule_id": schedule_id, "scheduled_for": slot_cn, "message": message})
-        return
+        if existing is not None:
+            result = {"run_id": existing}
+            logger.warning(f"调度 {schedule_id} 创建运行时异常，但运行 {existing} 已创建: {message}")
+        else:
+            overlap = _looks_like_overlap_error(e)
+            try:
+                db.execute(update(Schedule).where(Schedule.id == schedule_id)
+                           .values(last_run_status="skipped" if overlap else "failed")
+                           .execution_options(synchronize_session=False))
+                _set_fire(db, fire_id, "skipped_overlap" if overlap else "failed", message=message)
+                db.commit()
+            except Exception as fire_err:  # pragma: no cover
+                db.rollback()
+                logger.warning(f"写调度触发记录失败 schedule={schedule_id}: {fire_err}")
+            logger.error(f"调度 {schedule_id} 触发失败: {message}",
+                         exc_info=not isinstance(e, (ValueError,)))
+            key = "skipped_overlap" if overlap else "failed"
+            out[key].append({"schedule_id": schedule_id, "scheduled_for": slot_cn, "message": message})
+            return
 
     run_id = result.get("run_id") or result.get("task_id")
     try:
         _update_schedule_run_stats(db, schedule_id, run_id, "running")
-        _add_fire(db, schedule_id, slot_cn, "created", attempt=1, run_id=run_id,
-                  message=fire_note)
+        _set_fire(db, fire_id, "created", run_id=run_id)
         db.commit()
     except Exception as e:  # pragma: no cover
         db.rollback()
-        logger.warning(f"写调度触发记录失败 schedule={schedule_id}: {e}")
+        logger.warning(f"写调度触发记录失败 schedule={schedule_id}（pending 标记将由回收补记）: {e}")
     out["created"].append({"schedule_id": schedule_id, "run_id": run_id,
                            "scheduled_for": slot_cn, "misfire": misfire})
     logger.info(f"调度 {schedule_id} 触发成功: run={run_id} slot={slot_cn}"
@@ -495,14 +587,20 @@ def _process_due_schedule(db, schedule_id: int, now_utc: datetime, out: dict) ->
 def tick(now: Optional[datetime] = None, db=None) -> Dict[str, list]:
     """调度引擎一轮：选出 next_fire_at <= now 的启用调度并处理（触发 / 重叠 / 错过 / 失败）。
 
-    返回 {"created": [...], "skipped_overlap": [...], "skipped_misfire": [...], "failed": [...]}。
+    返回 {"created": [...], "skipped_overlap": [...], "skipped_misfire": [...], "failed": [...],
+    "recovered": [...]}（recovered：本轮补记的中断触发，见 recover_pending_fires）。
     """
     now_utc = _as_utc_naive(now) or utc_now()
-    out: Dict[str, list] = {"created": [], "skipped_overlap": [], "skipped_misfire": [], "failed": []}
+    out: Dict[str, list] = {"created": [], "skipped_overlap": [], "skipped_misfire": [], "failed": [],
+                            "recovered": []}
     with _TICK_LOCK:
         own = db is None
         db = db or SessionLocal()
         try:
+            try:
+                out["recovered"] = recover_pending_fires(now_utc, db=db)
+            except Exception as e:
+                logger.warning(f"补记中断的调度触发失败: {e}")
             q = db.query(Schedule.id).filter(
                 Schedule.enabled == True,  # noqa: E712
                 Schedule.deleted_at.is_(None),
@@ -793,6 +891,10 @@ def _process_retry_candidate(db, run_id: int, now_utc: datetime, out: dict) -> N
 
 def retry_tick(now: Optional[datetime] = None, db=None) -> Dict[str, list]:
     """自动重试一轮：找出调度触发的终态失败运行，按爬虫 retry_policy 创建下一次尝试。
+
+    崩溃语义：重试不推进 next_fire_at、不消耗周期槽位，幂等由运行唯一键（schedule_id, scheduled_for, attempt）
+    保证——创建前崩溃，下一轮会重新判断并创建；创建后、写 retry 记录前崩溃，运行已存在（下一轮按唯一键跳过），
+    只缺一条 schedule_fire 记录，不会丢失或重复重试，因此不需要占槽标记。
 
     返回 {"created": [...], "skipped_retry": [...], "failed": [...]}。
     """

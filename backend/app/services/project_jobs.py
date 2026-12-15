@@ -1,13 +1,12 @@
 """项目代码后台作业（V3 P3）：sync（Git 镜像同步）/ build（爬虫发现与校验）。
 
-与服务器管理通道作业（server_job）同一模式：路由提交 project_job 行后立即返回，
-后台线程执行（不阻塞事件循环），日志逐行追加（不含任何凭据明文）。
+与服务器管理通道作业（server_job）同一模式：路由提交 project_job 行（pending）后立即返回，
+由 scheduler / all 角色进程领取执行（services/job_queue.py；api 角色只排队），日志逐行追加（不含任何凭据明文）。
 """
 from __future__ import annotations
 
 import logging
-import threading
-from typing import Dict, Optional
+from typing import Optional
 
 from app.core.time_utils import cn_now
 from app.models import ProjectJob
@@ -16,7 +15,6 @@ logger = logging.getLogger(__name__)
 
 JOB_TYPES = ("sync", "build")
 JOB_LOG_MAX_CHARS = 20000
-_THREADS: Dict[int, threading.Thread] = {}
 
 
 class ProjectJobError(RuntimeError):
@@ -52,29 +50,34 @@ def create_job(db, project, job_type: str, params: Optional[dict], created_by: O
 
 
 def start_job(job_id: int) -> None:
-    t = threading.Thread(target=run_job, args=(job_id,), daemon=True, name=f"project-job-{job_id}")
-    _THREADS[job_id] = t
-    t.start()
+    """提交作业（路由已提交作业行后调用）：api 角色只排队，scheduler / all 角色领取执行（services/job_queue.py）"""
+    from app.services import job_queue
+    job_queue.submit("project", job_id)
 
 
 def wait_job(job_id: int, timeout: float = 30) -> bool:
-    t = _THREADS.get(job_id)
-    if t is None:
-        return True
-    t.join(timeout)
-    return not t.is_alive()
+    from app.services import job_queue
+    return job_queue.wait("project", job_id, timeout)
 
 
 def run_job(job_id: int) -> None:
+    """同步领取并执行一个作业（条件 UPDATE 领取，已被领取 / 不再 pending 时直接返回）"""
     from app.core.database import SessionLocal
+    from app.services import job_queue
     db = SessionLocal()
     try:
+        if job_queue.claim(db, "project", job_id):
+            execute_claimed(db, job_id)
+    finally:
+        db.close()
+
+
+def execute_claimed(db, job_id: int) -> None:
+    """执行已领取（status=running）的作业，写最终状态。由 job_queue 在工作线程中调用。"""
+    try:
         job = db.get(ProjectJob, job_id)
-        if job is None or job.status != "pending":
+        if job is None or job.status != "running":
             return
-        job.status = "running"
-        job.started_at = cn_now()
-        db.commit()
         log = _JobLog(db, job)
         try:
             message = _execute(db, job, log)
@@ -95,9 +98,6 @@ def run_job(job_id: int) -> None:
     except Exception as e:  # pragma: no cover
         logger.exception(f"项目作业 #{job_id} 异常: {e}")
         db.rollback()
-    finally:
-        db.close()
-        _THREADS.pop(job_id, None)
 
 
 def _actor_username(db, user_id):

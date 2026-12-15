@@ -445,7 +445,9 @@ def test_tick_creates_run_and_fire(db_session, coded_schedule, schedule_factory,
     assert sched.next_fire_at == slot + timedelta(seconds=60)
     assert sched.next_run_time == utc_to_cn_naive(slot + timedelta(seconds=60))
     assert sched.last_run_task_id == run.id and sched.last_run_status == "running"
-    assert sched.run_count == 1
+    # 累加列不再写入；接口口径从运行表聚合
+    from app.services.run_counts import schedule_counts
+    assert schedule_counts(db_session, [sched.id])[sched.id]["run_count"] == 1
 
     # 同一时刻再次 tick：下次触发未到，不重复触发
     out2 = schedule_engine.tick(now=now)
@@ -941,3 +943,125 @@ def test_concurrent_retry_ticks_create_once(db_session, coded_schedule):
     assert created == 1
     runs = [r for r in _runs(db_session, sched.id) if r.attempt == 2]
     assert len(runs) == 1 and runs[0].retry_of_run_id == origin.id
+
+
+# ---------------------------------------------------------------------------
+# 3.0 前修复：占槽与触发记录（pending 标记 + 中断补记）
+# ---------------------------------------------------------------------------
+
+class _ProcessCrash(BaseException):
+    """模拟进程在占槽之后、写结果之前崩溃（BaseException 不会被引擎的 except Exception 吞掉）"""
+
+
+def test_create_run_exception_leaves_failed_fire(db_session, coded_schedule, monkeypatch):
+    sched, _ = coded_schedule()
+    slot = utc_now().replace(microsecond=0) - timedelta(seconds=1)
+    _set_due(db_session, sched, slot)
+
+    def boom(*a, **kw):
+        raise RuntimeError("创建运行失败（模拟）")
+
+    monkeypatch.setattr(schedule_engine, "create_scheduled_run", boom)
+    out = schedule_engine.tick(now=utc_now())
+    assert len(out["failed"]) == 1
+    fires = _fires(db_session, sched.id)
+    assert [f.outcome for f in fires] == ["failed"]  # pending 标记原地改为 failed，没有残留
+    assert "模拟" in fires[0].message
+    assert _runs(db_session, sched.id) == []
+    db_session.expire_all()
+    assert db_session.get(Schedule, sched.id).last_run_status == "failed"
+
+
+def test_crash_between_claim_and_run_is_recovered_as_failed(db_session, coded_schedule, monkeypatch):
+    sched, _ = coded_schedule()
+    slot = utc_now().replace(microsecond=0) - timedelta(seconds=1)
+    _set_due(db_session, sched, slot)
+
+    def crash(*a, **kw):
+        raise _ProcessCrash()
+
+    monkeypatch.setattr(schedule_engine, "create_scheduled_run", crash)
+    with pytest.raises(_ProcessCrash):
+        schedule_engine.tick(now=utc_now())
+    monkeypatch.undo()
+
+    # 槽位已消费（next_fire_at 推进），同时留下可识别的 pending 标记——不是"无痕丢失"
+    db_session.expire_all()
+    assert db_session.get(Schedule, sched.id).next_fire_at == slot + timedelta(seconds=60)
+    fires = _fires(db_session, sched.id)
+    assert [f.outcome for f in fires] == ["pending"]
+    assert fires[0].scheduled_for == utc_to_cn_naive(slot)
+
+    # 未超过阈值不补记
+    assert schedule_engine.recover_pending_fires(utc_now()) == []
+    # 超过阈值 → 补记 failed（tick 开头也会做）
+    later = utc_now() + timedelta(seconds=settings.SCHEDULE_FIRE_PENDING_STALE_SECONDS + 5)
+    rec = schedule_engine.recover_pending_fires(later)
+    assert [r["outcome"] for r in rec] == ["failed"]
+    fires = _fires(db_session, sched.id)
+    assert fires[0].outcome == "failed" and "触发进程中断" in fires[0].message
+    assert db_session.get(Schedule, sched.id).last_run_status == "failed"
+    # 幂等：再次回收不重复处理
+    assert schedule_engine.recover_pending_fires(later) == []
+
+
+def test_crash_after_run_created_is_recovered_as_created(db_session, coded_schedule, monkeypatch):
+    sched, _ = coded_schedule()
+    slot = utc_now().replace(microsecond=0) - timedelta(seconds=1)
+    _set_due(db_session, sched, slot)
+    real = schedule_engine.create_scheduled_run
+
+    def create_then_crash(*a, **kw):
+        real(*a, **kw)
+        raise _ProcessCrash()
+
+    monkeypatch.setattr(schedule_engine, "create_scheduled_run", create_then_crash)
+    with pytest.raises(_ProcessCrash):
+        schedule_engine.tick(now=utc_now())
+    monkeypatch.undo()
+    runs = _runs(db_session, sched.id)
+    assert len(runs) == 1
+    assert [f.outcome for f in _fires(db_session, sched.id)] == ["pending"]
+
+    later = utc_now() + timedelta(seconds=settings.SCHEDULE_FIRE_PENDING_STALE_SECONDS + 5)
+    out = schedule_engine.tick(now=later)  # tick 开头补记
+    assert [r["outcome"] for r in out["recovered"]] == ["created"]
+    fire = _fires(db_session, sched.id)[0]
+    assert fire.outcome == "created" and fire.run_id == runs[0].id
+
+
+def test_exception_after_run_committed_counts_as_created(db_session, coded_schedule, monkeypatch):
+    sched, _ = coded_schedule()
+    slot = utc_now().replace(microsecond=0) - timedelta(seconds=1)
+    _set_due(db_session, sched, slot)
+    real = schedule_engine.create_scheduled_run
+
+    def create_then_fail(*a, **kw):
+        real(*a, **kw)
+        raise RuntimeError("运行已落库后的异常（模拟）")
+
+    monkeypatch.setattr(schedule_engine, "create_scheduled_run", create_then_fail)
+    out = schedule_engine.tick(now=utc_now())
+    assert len(out["created"]) == 1 and out["failed"] == []
+    runs = _runs(db_session, sched.id)
+    fire = _fires(db_session, sched.id)[0]
+    assert fire.outcome == "created" and fire.run_id == runs[0].id
+
+
+def test_pending_fire_blocks_alert_cursor_until_final(db_session, coded_schedule):
+    from app.models import AlertCursor
+    from app.services import alert_engine
+
+    sched, _ = coded_schedule()
+    pending = ScheduleFire(schedule_id=sched.id, scheduled_for=cn_now(), outcome="pending", attempt=1,
+                           created_at=cn_now())
+    db_session.add(pending)
+    db_session.commit()
+    alert_engine.scan_schedule_fires(db_session)
+    cursor = db_session.query(AlertCursor).filter(AlertCursor.name == "schedule_fire").first()
+    assert int(cursor.last_id or 0) < pending.id
+    pending.outcome = "failed"
+    db_session.commit()
+    alert_engine.scan_schedule_fires(db_session)
+    db_session.refresh(cursor)
+    assert int(cursor.last_id) >= pending.id

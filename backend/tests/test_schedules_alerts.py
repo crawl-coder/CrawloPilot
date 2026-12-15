@@ -5,7 +5,8 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from conftest import API, auth
-from app.core.time_utils import cn_now
+from app.core.time_utils import cn_now, utc_to_cn_naive
+from app.services import schedule_engine
 from app.models import (
     AlertRecord, AlertRule, Node, NodeStatus, Schedule, ScheduleType,
     Spider, TaskInstance, TaskStatus,
@@ -48,14 +49,14 @@ def agent_node(db_session):
 def test_interval_trigger_is_anchored_to_created_at(schedule_factory):
     created = (cn_now() - timedelta(seconds=95)).replace(microsecond=0)
     sched = schedule_factory(created_at=created, interval_seconds=60)
-    svc = SchedulerService()
     tz = ZoneInfo(DEFAULT_TZ)
     now = cn_now().replace(tzinfo=tz)
 
-    nxt = svc._build_trigger(sched).get_next_fire_time(None, now)
-    assert nxt == created.replace(tzinfo=tz) + timedelta(seconds=120)
-    # 重建触发器（模拟重启 / 编辑后重新注册）相位不变
-    assert svc._build_trigger(sched).get_next_fire_time(None, now) == nxt
+    # 引擎按锚点（anchor_at → created_at）计算下一次触发（UTC naive）
+    nxt = schedule_engine.compute_next_fire(sched, now)
+    assert utc_to_cn_naive(nxt) == created + timedelta(seconds=120)
+    # 重算（模拟重启 / 编辑后重新计算）相位不变
+    assert schedule_engine.compute_next_fire(sched, now) == nxt
 
 
 def test_run_now_blocked_by_concurrency_returns_409(client, admin_token, db_session, schedule_factory):

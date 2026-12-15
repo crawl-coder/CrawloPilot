@@ -1,18 +1,13 @@
 """
 定时任务调度服务（V3 P4：数据库驱动的调度引擎封装）
 
-旧的 APScheduler 内存 job + 主实例选主锁 + ``updated_at`` 增量同步机制已移除：
-- 事实来源是数据库 ``schedule.next_fire_at``（UTC naive，见 app/services/schedule_engine.py）；
+- 事实来源是数据库 ``schedule.next_fire_at``（UTC naive，触发逻辑见 app/services/schedule_engine.py）；
+  没有 APScheduler 内存 job、选主锁与增量同步；
 - 进程角色为 ``scheduler`` / ``all`` 时，app/worker.py 的周期循环每隔 ``SCHEDULER_TICK_INTERVAL_SECONDS``
-  秒调用 ``SchedulerService.tick()``（内部调用 engine.tick() 与 engine.retry_tick()）；
-- api 进程创建 / 修改调度只写库：``sync_schedule`` 直接计算并回写 ``next_fire_at`` / ``next_run_time``，
-  不注册任何内存 job；
-- ``run_now``（立即执行）直接创建运行，不经过 ``next_fire_at``。
-
-保留的兼容接口：
-- ``compute_next_fire(schedule, after)``：计算下一次触发时刻（UTC naive）；
-- ``_build_trigger`` / ``_fire_schedule``：兼容测试与旧调用；引擎本身不再依赖它们的触发语义；
-- ``state()`` / ``loop_alive()``：/readyz 与心跳文件使用。
+  秒调用 ``SchedulerService.tick()``（engine.tick() 触发 + 补记中断触发，engine.retry_tick() 自动重试）；
+- 调度定义变更（api / all 进程）：``sync_schedule`` 计算并回写 ``next_fire_at`` / ``next_run_time``，只写库；
+- ``run_now``（立即执行）直接创建运行，不经过 ``next_fire_at``；
+- ``state()`` / ``loop_alive()``：心跳文件（compose 健康检查）与 /readyz 使用。
 """
 from __future__ import annotations
 
@@ -20,14 +15,9 @@ import logging
 import os
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
-
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.date import DateTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 
 from app.core.database import SessionLocal
-from app.core.time_utils import cn_now, cn_to_utc_naive, utc_now, utc_to_cn_naive
+from app.core.time_utils import cn_to_utc_naive, utc_now, utc_to_cn_naive
 from app.models import Schedule, ScheduleType
 from app.services import schedule_engine
 
@@ -47,8 +37,8 @@ class SchedulerService:
     # ==================== 生命周期 / 状态 ====================
 
     @property
-    def is_leader(self) -> bool:
-        # 不再有选主锁：调度进程（all / scheduler）启动后即视为就绪；api 进程未启动调度循环
+    def running(self) -> bool:
+        """调度循环是否已启动（all / scheduler 角色启动后为 True；api 进程不启动）"""
         return bool(self._started)
 
     def start(self):
@@ -83,7 +73,9 @@ class SchedulerService:
         return {
             "ts": time.time(),
             "pid": os.getpid(),
-            "leader": self.is_leader,
+            "running": self.running,
+            # 旧心跳文件 / 就绪检查字段名（已无选主，与 running 同值），保留给外部监控读取
+            "leader": self.running,
             "last_tick": self._last_tick,
             "jobs": 0,  # 已无内存 job；保留字段兼容旧心跳文件读取方
         }
@@ -132,58 +124,11 @@ class SchedulerService:
         """旧接口：内存 job 已不存在，无需移除；数据库中的 next_fire_at 由调用方（停用 / 删除）清理。"""
         return None
 
-    def compute_next_run_time(self, sched: Schedule):
-        """按新引擎计算下一次触发时间（北京时间 naive，兼容旧调用）"""
-        nxt = schedule_engine.compute_next_fire(sched, utc_now())
-        return utc_to_cn_naive(nxt) if nxt is not None else None
-
-    # ==================== 立即执行 / 兼容 ====================
+    # ==================== 立即执行 ====================
 
     def run_now(self, schedule_id: int) -> dict:
         """立即执行一次（不改变周期；忽略 enabled 状态；不占 next_fire 槽位）。"""
         return schedule_engine.run_now(schedule_id)
-
-    def _fire_schedule(self, schedule_id: int, ignore_enabled: bool = False,
-                       expected_run_at=None) -> dict:
-        """兼容旧内部调用：直接创建一次运行并记录 schedule_fire。"""
-        return schedule_engine.fire_direct(schedule_id, expected_run_at,
-                                           ignore_enabled=ignore_enabled)
-
-    # ==================== 兼容辅助（不再用于触发） ====================
-
-    def _build_trigger(self, sched: Schedule):
-        """旧测试 / 调试用：按调度配置构建 APScheduler 触发器（引擎不依赖它触发）"""
-        try:
-            tz = ZoneInfo(sched.timezone or DEFAULT_TZ)
-        except Exception:
-            logger.warning(f"调度 {sched.id} 时区非法: {sched.timezone}，回退到 {DEFAULT_TZ}")
-            tz = ZoneInfo(DEFAULT_TZ)
-        if sched.schedule_type == ScheduleType.CRON:
-            if not sched.cron_expr:
-                return None
-            try:
-                return CronTrigger.from_crontab(sched.cron_expr, timezone=tz)
-            except Exception as e:
-                logger.warning(f"调度 {sched.id} cron 表达式非法: {sched.cron_expr} ({e})")
-                return None
-        if sched.schedule_type == ScheduleType.INTERVAL:
-            seconds = sched.interval_seconds or 60
-            return IntervalTrigger(seconds=seconds, start_date=self._interval_anchor(sched),
-                                   timezone=ZoneInfo(DEFAULT_TZ))
-        if sched.schedule_type == ScheduleType.ONCE:
-            if not sched.run_at:
-                return None
-            return DateTrigger(run_date=sched.run_at, timezone=tz)
-        return None
-
-    @staticmethod
-    def _interval_anchor(sched: Schedule) -> datetime:
-        """间隔调度的相位锚点（北京时间 aware）：优先 anchor_at（UTC naive 转北京时间）"""
-        if getattr(sched, "anchor_at", None) is not None:
-            anchor = utc_to_cn_naive(sched.anchor_at)
-        else:
-            anchor = sched.created_at or sched.last_run_at or cn_now()
-        return anchor.replace(tzinfo=ZoneInfo(DEFAULT_TZ)) if anchor.tzinfo is None else anchor
 
 
 # ==================== 模块级入口 ====================
