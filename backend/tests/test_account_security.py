@@ -27,17 +27,24 @@ def test_user_responses_have_no_password_hash_or_git_credentials(client, admin_t
 
 
 def test_alert_channel_webhook_masked_for_non_admin(client, admin_token, user_token):
+    """V3 P4：渠道配置一律脱敏（明文与密文都不回显）；平台级渠道仅管理员可见 / 可管理。"""
     url = "https://oapi.dingtalk.com/robot/send?access_token=very-secret-token"
     created = client.post(f"{API}/alerts/channels", json={"name": "dd", "channel_type": "dingtalk",
                                                           "webhook_url": url}, headers=auth(admin_token))
     assert created.status_code == 201, created.text
+    assert created.json()["config"]["webhook_url"] == "https://oapi.dingtalk.com/***"
+    assert "very-secret-token" not in str(created.json())
 
+    # 平台级渠道不出现在普通用户列表里（跨团队 / 平台隔离）
     as_user = client.get(f"{API}/alerts/channels", headers=auth(user_token)).json()
-    assert as_user[0]["webhook_url"] == "https://oapi.dingtalk.com/***"
-    assert "very-secret-token" not in str(as_user)
+    assert as_user == []
 
+    # 管理员同样只看到脱敏值，不回显明文 URL
     as_admin = client.get(f"{API}/alerts/channels", headers=auth(admin_token)).json()
-    assert as_admin[0]["webhook_url"] == url
+    assert as_admin[0]["webhook_url"] == "https://oapi.dingtalk.com/***"
+    assert as_admin[0]["config"]["webhook_url"] == "https://oapi.dingtalk.com/***"
+    assert "very-secret-token" not in str(as_admin)
+    assert "gAAAA" not in str(as_admin)
 
 
 # ---------------------------- 重置密码 / 密码策略 ----------------------------

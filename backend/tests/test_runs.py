@@ -185,25 +185,19 @@ def test_plan_state_mapping(run_factory):
 # 2) reaper
 # ---------------------------------------------------------------------------
 def test_reaper_heartbeat_timeout_marks_lost(db_session, run_factory):
-    from app.services.alert_engine import _handlers, subscribe
-    events = []
-
-    def capture(event_type, payload):
-        events.append((event_type, payload["target_id"]))
-    subscribe(capture)
-    try:
-        old = cn_now() - timedelta(seconds=settings.RUN_HEARTBEAT_TIMEOUT_SECONDS + 30)
-        stale = run_factory(S.RUNNING, started_at=old, last_heartbeat_at=old)
-        fresh = run_factory(S.RUNNING, started_at=old, last_heartbeat_at=cn_now())
-        legacy = run_factory(S.RUNNING, started_at=old, created_at=old)  # 旧数据：没有心跳列，退回 started_at
-        result = reap_once()
-    finally:
-        _handlers.remove(capture)
+    from app.models import EventOutbox
+    old = cn_now() - timedelta(seconds=settings.RUN_HEARTBEAT_TIMEOUT_SECONDS + 30)
+    stale = run_factory(S.RUNNING, started_at=old, last_heartbeat_at=old)
+    fresh = run_factory(S.RUNNING, started_at=old, last_heartbeat_at=cn_now())
+    legacy = run_factory(S.RUNNING, started_at=old, created_at=old)  # 旧数据：没有心跳列，退回 started_at
+    result = reap_once()
     assert set(result["lost"]) == {stale.id, legacy.id}
     t = _get(stale.id)
     assert t.status == S.LOST and t.failure_class == "heartbeat_lost" and "心跳超期" in t.error_message
     assert _get(fresh.id).status == S.RUNNING
-    assert ("zombie_converged", stale.id) in events
+    # V3 P4：告警事件统一写入 event_outbox（不再有进程内 publish）
+    events = db_session.query(EventOutbox).filter(EventOutbox.type == "run.lost").all()
+    assert stale.id in [e.payload["run_id"] for e in events]
     # 再跑一轮不重复处理
     assert reap_once()["lost"] == []
 

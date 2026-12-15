@@ -78,8 +78,13 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24 hours
 
-    # 失败告警 Webhook（可选）：任务 failed/timeout 时推送 JSON，兼容钉钉/企业微信/飞书自定义机器人
-    ALERT_WEBHOOK_URL: Optional[str] = None
+    # V3 P4 告警引擎（app/services/alert_engine.py，scheduler / all 角色的周期循环）
+    ALERT_ENGINE_INTERVAL_SECONDS: int = 10       # 告警引擎周期（消费事件 / 扫描 / 发送通知）
+    ALERT_EVENT_BATCH_SIZE: int = 100             # 每轮消费 event_outbox 的最大条数
+    ALERT_OUTBOX_BATCH_SIZE: int = 50             # 每轮发送 alert_outbox 的最大条数
+    ALERT_OUTBOX_MAX_ATTEMPTS: int = 5            # 单条通知最大发送尝试次数
+    ALERT_OUTBOX_RETRY_BASE_SECONDS: int = 30     # 失败重试退避基数（指数退避：base * 2^(attempts-1)）
+    ALERT_OUTBOX_RETRY_MAX_SECONDS: int = 3600    # 退避上限
 
     # 数据治理：终态任务记录保留天数（0 关闭）、每个项目保留的任务镜像数（0 关闭）
     TASK_RETENTION_DAYS: int = 90

@@ -9,8 +9,8 @@
 | ``api`` | 是 | 否（调度修改只写库） | 否 |
 | ``scheduler`` | 否（``python -m app.worker`` / ``scripts/run_scheduler.py``） | 是 | 是 |
 
-告警引擎是进程内事件订阅（不是周期任务），所有角色都注册：api 进程里 Agent 上报的终态、scheduler 进程里
-reaper 判定的 LOST 都要能触发告警（P3 改为消费 event_outbox 后再收敛到一个进程）。
+告警引擎（V3 P4）是 scheduler / all 角色里的周期循环（``_alert_engine_loop``）：消费 event_outbox、
+扫描 schedule_fire / 长时间未成功爬虫 / 离线服务器，并发送 alert_outbox 通知；api 进程只写事件不评估。
 
 调度引擎（V3 P4）：事实来源是数据库 ``schedule.next_fire_at``；调度进程每
 ``SCHEDULER_TICK_INTERVAL_SECONDS`` 秒调用 ``SchedulerService.tick()``（触发 + 错过补偿 + 自动重试），
@@ -134,6 +134,17 @@ async def _task_log_cleanup_loop():
         await asyncio.sleep(86400)
 
 
+async def _alert_engine_loop():
+    """V3 P4 告警引擎周期：消费事件 → 周期扫描 → 发送通知（不阻塞 API 请求）"""
+    while True:
+        try:
+            from app.services.alert_engine import tick
+            await asyncio.to_thread(tick)
+        except Exception as e:
+            logger.warning(f"告警引擎周期执行失败: {e}")
+        await asyncio.sleep(max(1, int(settings.ALERT_ENGINE_INTERVAL_SECONDS)))
+
+
 def _run_maintenance():
     """日常维护：任务记录保留清理 + Docker 任务镜像 GC"""
     from app.services.maintenance_service import (
@@ -218,8 +229,8 @@ class BackgroundTasks:
 
 
 def init_process_services():
-    """所有角色都需要的进程内服务：告警引擎（事件订阅）与 Redis 连接。"""
-    # 告警引擎：必须在 reaper 之前注册，否则首轮收敛僵尸任务发布的事件无人处理
+    """所有角色都需要的进程内服务：告警引擎就绪与 Redis 连接。"""
+    # 告警引擎（V3 P4）：消费 event_outbox 与发送循环由 start_background_tasks 的周期任务启动
     try:
         from app.services.alert_engine import init_alert_engine
         init_alert_engine()
@@ -243,6 +254,8 @@ def start_background_tasks() -> BackgroundTasks:
     bg.tasks.append(asyncio.create_task(_node_health_monitor_loop()))
     bg.tasks.append(asyncio.create_task(_task_log_cleanup_loop()))
     bg.tasks.append(asyncio.create_task(_maintenance_loop()))
+    # 告警引擎（V3 P4）：消费事件、周期扫描、发送通知（仅 scheduler / all 角色）
+    bg.tasks.append(asyncio.create_task(_alert_engine_loop()))
 
     # V3 P4 调度引擎（DB next_fire_at 驱动，无 APScheduler 内存 job）
     from app.services.scheduler_service import get_scheduler_service
@@ -250,7 +263,7 @@ def start_background_tasks() -> BackgroundTasks:
     scheduler_service.start()
     bg.scheduler_service = scheduler_service
     bg.tasks.append(asyncio.create_task(_schedule_engine_loop(scheduler_service)))
-    logger.info("后台任务已启动：调度引擎、reaper、代码包回收、节点健康检查、日志清理、数据治理")
+    logger.info("后台任务已启动：调度引擎、reaper、代码包回收、节点健康检查、日志清理、数据治理、告警引擎")
     return bg
 
 

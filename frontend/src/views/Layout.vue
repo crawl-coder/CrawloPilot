@@ -47,6 +47,16 @@
           <span>告警记录</span>
         </el-menu-item>
 
+        <el-menu-item v-if="userStore.canAny('alert:read')" index="/alerts/rules">
+          <el-icon><Bell /></el-icon>
+          <span>告警规则</span>
+        </el-menu-item>
+
+        <el-menu-item v-if="userStore.canAny('alert:read')" index="/alerts/channels">
+          <el-icon><Message /></el-icon>
+          <span>通知渠道</span>
+        </el-menu-item>
+
         <el-menu-item index="/teams">
           <el-icon><UserFilled /></el-icon>
           <span>团队</span>
@@ -65,10 +75,6 @@
           <el-menu-item v-if="userStore.canAny('platform:users')" index="/users">
             <el-icon><User /></el-icon>
             <span>用户管理</span>
-          </el-menu-item>
-          <el-menu-item v-if="userStore.canAny('platform:alerts')" index="/alerts/rules">
-            <el-icon><Bell /></el-icon>
-            <span>告警规则</span>
           </el-menu-item>
           <el-menu-item index="/audit">
             <el-icon><Document /></el-icon>
@@ -141,7 +147,7 @@
 import { computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Odometer, Files, User, UserFilled, ArrowDown, Monitor, List, Aim, Setting, Moon, Sunny, Clock, Document, Bell } from '@element-plus/icons-vue'
+import { Odometer, Files, User, UserFilled, ArrowDown, Monitor, List, Aim, Setting, Moon, Sunny, Clock, Document, Bell, Message } from '@element-plus/icons-vue'
 import { logout as apiLogout } from '@/api/auth'
 import { useUserStore } from '@/stores/user'
 import { useThemeStore } from '@/stores/theme'

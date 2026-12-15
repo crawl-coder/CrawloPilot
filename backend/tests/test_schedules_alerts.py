@@ -7,7 +7,7 @@ import pytest
 from conftest import API, auth
 from app.core.time_utils import cn_now
 from app.models import (
-    AlertRecord, AlertRule, AlertRuleType, Node, NodeStatus, Schedule, ScheduleType,
+    AlertRecord, AlertRule, Node, NodeStatus, Schedule, ScheduleType,
     Spider, TaskInstance, TaskStatus,
 )
 from app.services.scheduler_service import SchedulerService, DEFAULT_TZ
@@ -110,15 +110,15 @@ def test_update_schedule_can_clear_node(client, admin_token, db_session, schedul
 
 @pytest.fixture
 def alert_engine():
-    from app.services.alert_engine import init_alert_engine, _handlers, evaluate_rules
+    from app.services.alert_engine import init_alert_engine
     init_alert_engine()
-    init_alert_engine()  # 幂等：不会重复订阅
-    assert _handlers.count(evaluate_rules) == 1
+    init_alert_engine()  # 幂等
     return True
 
 
 def _finish(db_session, spider_id, status):
     from app.services.task_updater import update_task_completion
+    from app.core.time_utils import cn_now
     task = TaskInstance(spider_id=spider_id, spider_name="s", status=TaskStatus.RUNNING,
                         started_at=cn_now())
     db_session.add(task)
@@ -127,41 +127,60 @@ def _finish(db_session, spider_id, status):
     return task
 
 
-def test_task_failed_and_timeout_rules_fire(alert_engine, db_session, make_spider):
+def _consume(db_session):
+    from app.services.alert_engine import process_pending_events
+    return process_pending_events(db_session)
+
+
+def test_task_failed_and_timeout_rules_fire(alert_engine, db_session, make_spider, seed):
     spider_id = make_spider()["id"]
     db_session.add_all([
-        AlertRule(name="失败", rule_type=AlertRuleType.TASK_FAILED, spider_id=spider_id, cooldown_minutes=30),
-        AlertRule(name="超时", rule_type=AlertRuleType.TASK_TIMEOUT, spider_id=spider_id, cooldown_minutes=30),
+        AlertRule(name="失败", rule_type="run_failed", team_id=seed["team_a"],
+                  scope_type="spider", scope_ref={"spider_id": spider_id}, spider_id=spider_id,
+                  cooldown_minutes=30),
+        AlertRule(name="超时", rule_type="run_timeout", team_id=seed["team_a"],
+                  scope_type="spider", scope_ref={"spider_id": spider_id}, spider_id=spider_id,
+                  cooldown_minutes=30),
     ])
     db_session.commit()
 
     _finish(db_session, spider_id, TaskStatus.FAILED)
     _finish(db_session, spider_id, TaskStatus.TIMEOUT)
+    _consume(db_session)
     records = db_session.query(AlertRecord).order_by(AlertRecord.id).all()
-    assert [r.event_type for r in records] == ["task_failed", "task_timeout"]
+    assert [r.event_type for r in records] == ["run_failed", "run_timeout"]
+    assert all(r.status == "firing" for r in records)
 
 
-def test_task_rule_cooldown_is_per_spider(alert_engine, db_session, make_spider):
+def test_task_rule_cooldown_is_per_spider(alert_engine, db_session, make_spider, seed):
     spider_a = make_spider()["id"]
     spider_b = make_spider()["id"]
-    db_session.add(AlertRule(name="失败", rule_type=AlertRuleType.TASK_FAILED, cooldown_minutes=30))
+    db_session.add(AlertRule(name="失败", rule_type="run_failed", team_id=seed["team_a"],
+                             scope_type="team", cooldown_minutes=30))
     db_session.commit()
 
     _finish(db_session, spider_a, TaskStatus.FAILED)
-    _finish(db_session, spider_a, TaskStatus.FAILED)  # 同一爬虫另一个任务：冷却中
-    _finish(db_session, spider_b, TaskStatus.FAILED)  # 另一个爬虫：照常告警
-    records = db_session.query(AlertRecord).all()
+    _finish(db_session, spider_a, TaskStatus.FAILED)  # 同一指纹 firing 期间：只累加命中次数
+    _finish(db_session, spider_b, TaskStatus.FAILED)  # 另一个爬虫：独立指纹照常告警
+    _consume(db_session)
+    records = db_session.query(AlertRecord).order_by(AlertRecord.id).all()
     assert len(records) == 2
+    rec_a = records[0]
+    assert rec_a.target_id == spider_a and rec_a.occurrence_count == 2
+    assert records[1].target_id == spider_b and records[1].occurrence_count == 1
 
 
-def test_consecutive_failures_rule_evaluated_on_task_failed(alert_engine, db_session, make_spider):
+def test_consecutive_failures_rule_evaluated_on_task_failed(alert_engine, db_session, make_spider, seed):
     spider_id = make_spider()["id"]
-    db_session.add(AlertRule(name="连败", rule_type=AlertRuleType.CONSECUTIVE_FAILURES, spider_id=spider_id,
-                             threshold=2, window_minutes=60, cooldown_minutes=30))
+    db_session.add(AlertRule(name="连败", rule_type="consecutive_failures", team_id=seed["team_a"],
+                             scope_type="spider", scope_ref={"spider_id": spider_id}, spider_id=spider_id,
+                             threshold=2, window_minutes=60, cooldown_minutes=30, config={"count": 2}))
     db_session.commit()
     _finish(db_session, spider_id, TaskStatus.FAILED)
+    _consume(db_session)
     assert db_session.query(AlertRecord).count() == 0
     _finish(db_session, spider_id, TaskStatus.FAILED)
+    _consume(db_session)
     rec = db_session.query(AlertRecord).one()
     assert rec.event_type == "consecutive_failures"
 
@@ -172,5 +191,6 @@ def test_lifespan_registers_alert_engine_before_reaper():
     from app import main, worker
     assert "init_alert_engine()" in inspect.getsource(worker.init_process_services)
     assert "_run_reaper_loop()" in inspect.getsource(worker.start_background_tasks)
+    assert "_alert_engine_loop()" in inspect.getsource(worker.start_background_tasks)
     src = inspect.getsource(main.lifespan)
     assert src.index("init_process_services()") < src.index("start_background_tasks()")

@@ -968,15 +968,31 @@ class Container(Base):
     project = relationship("Project")
 
 
-# ==================== 告警（Wave C） ====================
+# ==================== 告警（V3 P4 重做） ====================
 
 class AlertRuleType(str, enum.Enum):
-    TASK_FAILED = "task_failed"
-    TASK_TIMEOUT = "task_timeout"
+    """告警规则类型（V3 计划 5.6）。P4 扩展为按运行 / 调度 / 服务器对象评估。"""
+    RUN_FAILED = "run_failed"
+    RUN_TIMEOUT = "run_timeout"
+    RUN_LOST = "run_lost"
     CONSECUTIVE_FAILURES = "consecutive_failures"
-    SUCCESS_RATE = "success_rate"
+    ZERO_ITEMS = "zero_items"
+    ITEMS_DROP = "items_drop"
+    ERROR_RATE = "error_rate"
+    DURATION_ANOMALY = "duration_anomaly"
+    STALE_SPIDER = "stale_spider"
+    SCHEDULE_MISSED = "schedule_missed"
     NODE_OFFLINE = "node_offline"
-    ZOMBIE_CONVERGED = "zombie_converged"
+    QUEUE_BACKLOG = "queue_backlog"
+    DEAD_LETTER = "dead_letter"
+    RUNTIME_ALERT = "runtime_alert"
+
+
+class AlertScopeType(str, enum.Enum):
+    TEAM = "team"
+    PROJECT = "project"
+    SPIDER = "spider"
+    SERVER_LABEL = "server_label"
 
 
 class AlertSeverity(str, enum.Enum):
@@ -990,48 +1006,92 @@ class AlertRule(Base):
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128), nullable=False)
-    rule_type = Column(Enum(AlertRuleType), nullable=False)
-    # 作用范围（NULL=全局，指定=仅该爬虫/项目）
+    rule_type = Column(String(32), nullable=False)
+    # 归属团队：空 = 平台级规则（仅管理员可创建）
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_alert_rule_team_id"), nullable=True)
+    # 作用范围（历史列，P4 兼容保留；scope_type / scope_ref 为准）
     spider_id = Column(BigInteger, ForeignKey("spider.id"), nullable=True)
     project_id = Column(BigInteger, ForeignKey("project.id"), nullable=True)
-    # 规则参数
-    threshold = Column(Integer, default=1)  # 阈值（失败次数/成功率百分比等）
-    window_minutes = Column(Integer, default=60)  # 统计窗口（分钟）
-    cooldown_minutes = Column(Integer, default=30)  # 同规则冷却期（分钟内不重复触发）
+    # V3 P4 作用域：team / project / spider / server_label
+    scope_type = Column(String(16), nullable=False, default="team", server_default="team")
+    scope_ref = Column(JSON, nullable=True)
+    # 规则参数：旧 threshold / window_minutes 兼容保留；新参数放 config JSON
+    threshold = Column(Integer, default=1)
+    window_minutes = Column(Integer, default=60)
+    cooldown_minutes = Column(Integer, default=30)
+    config = Column(JSON, nullable=True)
     severity = Column(Enum(AlertSeverity), default=AlertSeverity.WARNING)
     enabled = Column(Boolean, default=True)
+    silent_until = Column(DateTime, nullable=True)
+    notify_on_resolve = Column(Boolean, nullable=False, default=False, server_default=false())
     created_by = Column(BigInteger, ForeignKey("user.id"), nullable=True)
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
 
     # Relationships
     records = relationship("AlertRecord", back_populates="rule", cascade="all, delete-orphan")
+    channel_links = relationship("AlertRuleChannel", back_populates="rule", cascade="all, delete-orphan")
+
+
+class AlertRuleChannel(Base):
+    """规则与通知渠道的多对多绑定。"""
+    __tablename__ = "alert_rule_channel"
+    __table_args__ = (
+        UniqueConstraint("rule_id", "channel_id", name="uq_alert_rule_channel"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    rule_id = Column(BigInteger, ForeignKey("alert_rule.id", name="fk_alert_rule_channel_rule_id", ondelete="CASCADE"),
+                     nullable=False)
+    channel_id = Column(BigInteger, ForeignKey("alert_channel.id", name="fk_alert_rule_channel_channel_id",
+                                               ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime, default=cn_now)
+
+    rule = relationship("AlertRule", back_populates="channel_links")
+    channel = relationship("AlertChannel", back_populates="rule_links")
 
 
 class AlertRecord(Base):
     __tablename__ = "alert_record"
+    __table_args__ = (
+        Index("ix_alert_record_fingerprint_status", "fingerprint", "status"),
+        Index("ix_alert_record_team_created", "team_id", "created_at"),
+        Index("ix_alert_record_status", "status"),
+    )
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     rule_id = Column(BigInteger, ForeignKey("alert_rule.id"), nullable=False)
     event_type = Column(String(32), nullable=False)  # 对应 rule_type 值
-    target_id = Column(BigInteger)  # 任务 ID / 节点 ID 等
-    target_name = Column(String(128))  # 爬虫名 / 节点名等
+    target_id = Column(BigInteger)  # 对象 ID：爬虫 / 服务器 / 调度等
+    target_name = Column(String(128))  # 对象名称
+    team_id = Column(BigInteger, nullable=True)  # 归属团队（冗余，列表按团队过滤用）
     message = Column(Text, nullable=False)
     severity = Column(Enum(AlertSeverity), default=AlertSeverity.WARNING)
     acknowledged = Column(Boolean, default=False)
     acknowledged_by = Column(BigInteger, ForeignKey("user.id"), nullable=True)
     acknowledged_at = Column(DateTime, nullable=True)
+    # V3 P4：firing / resolved 状态与按"规则 + 对象"指纹去重
+    status = Column(String(16), nullable=False, default="firing", server_default="firing")
+    fingerprint = Column(String(128), nullable=False, default="", server_default="")
+    occurrence_count = Column(Integer, nullable=False, default=1, server_default="1")
+    first_seen_at = Column(DateTime, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+    resolved_by = Column(BigInteger, nullable=True)  # 手动解决人 user.id；自动恢复为空
+    rule_snapshot = Column(JSON, nullable=True)  # 触发时的规则名 / 级别 / 阈值 / 参数
     created_at = Column(DateTime, default=cn_now)
 
     # Relationships
     rule = relationship("AlertRule", back_populates="records")
+    outbox_items = relationship("AlertOutbox", back_populates="record", cascade="all, delete-orphan")
 
 
 class AlertChannelType(str, enum.Enum):
     DINGTALK = "dingtalk"
-    WECHAT = "wechat"
     FEISHU = "feishu"
-    CUSTOM = "custom"
+    WECOM = "wecom"
+    EMAIL = "email"
+    WEBHOOK = "webhook"
 
 
 class AlertChannel(Base):
@@ -1039,10 +1099,48 @@ class AlertChannel(Base):
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     name = Column(String(128), nullable=False)
-    channel_type = Column(Enum(AlertChannelType), nullable=False)
-    webhook_url = Column(String(512), nullable=False)
+    channel_type = Column(String(16), nullable=False)
+    # 历史列：旧 webhook_url 数据已迁入 config（加密），保留列兼容旧数据，新代码不写
+    webhook_url = Column(String(512), nullable=True)
+    team_id = Column(BigInteger, ForeignKey("team.id", name="fk_alert_channel_team_id"), nullable=True)  # 空 = 平台级
+    config = Column(JSON, nullable=True)  # 敏感字段用 core.crypto 加密
     enabled = Column(Boolean, default=True)
     created_at = Column(DateTime, default=cn_now)
+
+    rule_links = relationship("AlertRuleChannel", back_populates="channel", cascade="all, delete-orphan")
+
+
+class AlertOutbox(Base):
+    """外发通知发送队列（失败按指数退避重试）。"""
+    __tablename__ = "alert_outbox"
+    __table_args__ = (
+        Index("ix_alert_outbox_status_next", "status", "next_attempt_at"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    record_id = Column(BigInteger, ForeignKey("alert_record.id", name="fk_alert_outbox_record_id",
+                                              ondelete="CASCADE"), nullable=False)
+    channel_id = Column(BigInteger, ForeignKey("alert_channel.id", name="fk_alert_outbox_channel_id",
+                                               ondelete="CASCADE"), nullable=False)
+    payload = Column(JSON, nullable=True)  # 发送内容快照（firing / resolved / test）
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error = Column(Text, nullable=True)
+    next_attempt_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    sent_at = Column(DateTime, nullable=True)
+
+    record = relationship("AlertRecord", back_populates="outbox_items")
+    channel = relationship("AlertChannel")
+
+
+class AlertCursor(Base):
+    """周期扫描游标（如 schedule_fire 消费位置）。"""
+    __tablename__ = "alert_cursor"
+
+    name = Column(String(64), primary_key=True)
+    last_id = Column(BigInteger, nullable=True)
+    updated_at = Column(DateTime, nullable=True)
 
 
 # ==================== 操作审计（Wave E） ====================

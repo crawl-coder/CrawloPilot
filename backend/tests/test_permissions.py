@@ -235,14 +235,28 @@ def test_shared_credential_reference_requires_platform_permission(client, team_a
 
 
 @pytest.mark.parametrize("method,path", [
-    ("get", "/users"), ("post", "/nodes"), ("post", "/servers"), ("post", "/alerts/rules"),
-    ("post", "/alerts/channels"), ("post", "/git-credentials"), ("get", "/tokens"),
+    ("get", "/users"), ("post", "/nodes"), ("post", "/servers"),
+    ("post", "/git-credentials"), ("get", "/tokens"),
     ("get", "/monitoring/health/detail"), ("post", "/teams"),
 ])
 def test_platform_endpoints_need_superuser(client, user_token, method, path):
-    """节点 / 服务器 / 告警规则与渠道 / 共享凭据 / 用户 / token / 团队创建：P5 前仍是平台管理员（platform:*）"""
+    """节点 / 服务器 / 共享凭据 / 用户 / token / 团队创建：P5 前仍是平台管理员（platform:*）"""
     resp = _call(client, method, path, {} if method != "get" else None, user_token)
     assert resp.status_code == 403, f"{method} {path} -> {resp.status_code}"
+
+
+def test_platform_alert_channels_need_platform_permission(client, user_token, seed):
+    """V3 P4：团队级规则 / 渠道按 alert:write 可用；平台级（team_id 为空）仅管理员。"""
+    from conftest import auth
+    resp = client.post(f"{API}/alerts/channels", json={
+        "name": "platform", "channel_type": "webhook", "config": {"url": "https://x/y"},
+    }, headers=auth(user_token))
+    assert resp.status_code == 403
+    # 普通用户不能访问其它团队（团队 B）
+    resp = client.post(f"{API}/alerts/rules", json={
+        "name": "x", "rule_type": "run_failed", "team_id": seed["team_b"], "scope_type": "team",
+    }, headers=auth(user_token))
+    assert resp.status_code == 404
 
 
 def test_node_list_needs_team_membership(client, make_member, seed, user_token):

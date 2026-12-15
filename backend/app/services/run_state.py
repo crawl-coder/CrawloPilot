@@ -326,34 +326,8 @@ def _after_terminal(db, run_id: int, status: TaskStatus, error_message: Optional
                 spider.error_count = (spider.error_count or 0) + 1
     db.commit()
 
-    if status not in (S.FAILED, S.TIMEOUT, S.LOST):
-        return
-    payload = {
-        "target_id": task.id,
-        "target_name": task.spider_name or "",
-        "spider_id": task.spider_id,
-        "project_id": task.project_id or (task.spider.project_id if task.spider else None),
-        "error_message": error_message or task.error_message,
-        "duration": task.duration,
-        "started_at": task.started_at,
-        "finished_at": finished_at,
-    }
-    try:
-        from app.services.alert_engine import publish, task_event_name
-        # LOST 沿用"僵尸收敛"事件（原 task_reconciler 的语义）
-        publish("zombie_converged" if status == S.LOST else task_event_name(status), payload)
-    except Exception as e:
-        logger.warning(f"[run {run_id}] 触发告警事件异常: {e}")
-    if status in (S.FAILED, S.TIMEOUT):
-        try:
-            from app.services.alert_service import notify_task_failed
-            spider_name = task.spider_name or (task.spider.name if task.spider else "")
-            project_name = task.spider.project.name if task.spider and task.spider.project else ""
-            node_name = task.node.name if task.node else ""
-            notify_task_failed(task.id, spider_name, project_name, node_name, status.value,
-                               error_message, task.duration, task.started_at, finished_at)
-        except Exception as e:
-            logger.warning(f"[run {run_id}] 触发失败告警异常: {e}")
+    # V3 P4：告警事件源统一为 event_outbox（transition 在同一事务内写入 run.<status>）；
+    # 不再有进程内 publish / 全局 ALERT_WEBHOOK_URL 调用点。
 
 
 def complete_run(

@@ -3,83 +3,220 @@
     <div class="page-header">
       <h3>告警记录</h3>
       <div class="filters">
-        <el-select v-model="filters.severity" clearable placeholder="严重级别" size="small" style="width:120px">
+        <el-select v-model="filters.team_id" clearable placeholder="全部团队" size="small" style="width: 130px" @change="reload">
+          <el-option v-for="t in teamOptions" :key="t.id" :label="t.name" :value="t.id" />
+        </el-select>
+        <el-select v-model="filters.status" clearable placeholder="状态" size="small" style="width: 110px" @change="reload">
+          <el-option label="触发中" value="firing" />
+          <el-option label="已恢复" value="resolved" />
+        </el-select>
+        <el-select v-model="filters.severity" clearable placeholder="严重级别" size="small" style="width: 120px" @change="reload">
           <el-option label="critical" value="critical" />
           <el-option label="warning" value="warning" />
           <el-option label="info" value="info" />
         </el-select>
-        <el-select v-model="filters.acknowledged" clearable placeholder="确认状态" size="small" style="width:120px">
+        <el-select v-model="filters.rule_id" clearable filterable placeholder="规则" size="small" style="width: 160px" @change="reload">
+          <el-option v-for="r in ruleOptions" :key="r.id" :label="r.name" :value="r.id" />
+        </el-select>
+        <el-select v-model="filters.acknowledged" clearable placeholder="确认状态" size="small" style="width: 120px" @change="reload">
           <el-option label="未确认" :value="false" />
           <el-option label="已确认" :value="true" />
         </el-select>
+        <el-date-picker
+          v-model="timeRange"
+          type="datetimerange"
+          size="small"
+          value-format="YYYY-MM-DDTHH:mm:ss"
+          start-placeholder="开始时间"
+          end-placeholder="结束时间"
+          style="width: 340px"
+          @change="reload"
+        />
         <el-button size="small" @click="loadRecords">刷新</el-button>
+        <el-button v-if="canWrite" size="small" type="primary" :disabled="!selectedIds.length" @click="handleBatchAck">
+          批量确认（{{ selectedIds.length }}）
+        </el-button>
       </div>
     </div>
 
-    <el-table :data="records" v-loading="loading" stripe>
-      <el-table-column prop="created_at" label="时间" width="170">
-        <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
-      </el-table-column>
-      <el-table-column prop="event_type" label="事件类型" width="150">
+    <el-table
+      v-loading="loading"
+      :data="records"
+      stripe
+      :row-key="row => row.id"
+      @selection-change="onSelectionChange"
+    >
+      <el-table-column v-if="canWrite" type="selection" width="44" />
+      <el-table-column label="状态" width="96">
         <template #default="{ row }">
-          <el-tag size="small">{{ row.event_type }}</el-tag>
+          <el-tag :type="row.status === 'resolved' ? 'success' : 'danger'" size="small">
+            {{ row.status === 'resolved' ? '已恢复' : '触发中' }}
+          </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="target_name" label="目标" width="150" />
-      <el-table-column prop="message" label="消息" min-width="250" show-overflow-tooltip />
+      <el-table-column label="规则 / 类型" min-width="150">
+        <template #default="{ row }">
+          <div>{{ row.rule_name || `规则#${row.rule_id}` }}</div>
+          <div class="sub-text">{{ row.event_type }}</div>
+        </template>
+      </el-table-column>
+      <el-table-column prop="target_name" label="对象" width="130" show-overflow-tooltip />
+      <el-table-column prop="message" label="消息" min-width="240" show-overflow-tooltip />
       <el-table-column prop="severity" label="级别" width="90">
         <template #default="{ row }">
           <el-tag :type="severityType(row.severity)" size="small">{{ row.severity }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="状态" width="100">
+      <el-table-column label="命中次数" width="90" align="center">
+        <template #default="{ row }">{{ row.occurrence_count || 1 }}</template>
+      </el-table-column>
+      <el-table-column label="首次时间" width="160">
+        <template #default="{ row }">{{ formatTime(row.first_seen_at || row.created_at) }}</template>
+      </el-table-column>
+      <el-table-column label="最近时间" width="160">
+        <template #default="{ row }">{{ formatTime(row.last_seen_at || row.created_at) }}</template>
+      </el-table-column>
+      <el-table-column label="恢复时间" width="160">
+        <template #default="{ row }">{{ row.resolved_at ? formatTime(row.resolved_at) : '-' }}</template>
+      </el-table-column>
+      <el-table-column label="确认" width="90">
         <template #default="{ row }">
-          <el-tag :type="row.acknowledged ? 'success' : 'warning'" size="small">
-            {{ row.acknowledged ? '已确认' : '待处理' }}
+          <el-tag :type="row.acknowledged ? 'success' : 'info'" size="small">
+            {{ row.acknowledged ? '已确认' : '未确认' }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="100" fixed="right">
+      <el-table-column v-if="canWrite" label="操作" width="150" fixed="right">
         <template #default="{ row }">
-          <el-button v-if="!row.acknowledged" size="small" type="primary" @click="handleAck(row)">确认</el-button>
+          <el-button v-if="!row.acknowledged" size="small" type="primary" plain @click="handleAck(row)">确认</el-button>
+          <el-button v-if="row.status !== 'resolved'" size="small" type="success" plain @click="handleResolve(row)">解决</el-button>
         </template>
       </el-table-column>
     </el-table>
+
+    <Pagination
+      v-model:current-page="page"
+      v-model:page-size="pageSize"
+      :total="total"
+      :page-sizes="[10, 20, 50, 100]"
+      @change="loadRecords"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
-import { getAlertRecords, acknowledgeAlertRecord } from '@/api/alert'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import Pagination from '@/components/Pagination.vue'
+import { notifyError } from '@/api/request'
+import { useUserStore } from '@/stores/user'
+import {
+  getAlertRecords, acknowledgeAlertRecord, batchAcknowledgeAlertRecords,
+  resolveAlertRecord, getAlertRules,
+} from '@/api/alert'
+
+const userStore = useUserStore()
+const canWrite = computed(() => userStore.canAny('alert:write'))
+const teamOptions = computed(() => userStore.teams || [])
 
 const records = ref([])
+const ruleOptions = ref([])
 const loading = ref(false)
-const filters = reactive({ severity: null, acknowledged: null })
+const total = ref(0)
+const page = ref(1)
+const pageSize = ref(20)
+const timeRange = ref(null)
+const selectedIds = ref([])
+const filters = reactive({
+  team_id: userStore.currentTeamId || null,
+  status: null,
+  severity: null,
+  rule_id: null,
+  acknowledged: null,
+})
 
 const severityType = (s) => ({ critical: 'danger', warning: 'warning', info: '' }[s] || '')
 const formatTime = (t) => t ? new Date(t).toLocaleString('zh-CN') : '-'
 
+const onSelectionChange = (rows) => {
+  selectedIds.value = rows.map(r => r.id)
+}
+
+const loadRules = async () => {
+  try {
+    const res = await getAlertRules({ limit: 200 })
+    ruleOptions.value = res.items || []
+  } catch (e) { /* 筛选选项加载失败不阻断列表 */ }
+}
+
 const loadRecords = async () => {
   loading.value = true
   try {
-    const params = {}
+    const params = { skip: (page.value - 1) * pageSize.value, limit: pageSize.value }
+    if (filters.team_id) params.team_id = filters.team_id
+    if (filters.status) params.status = filters.status
     if (filters.severity) params.severity = filters.severity
+    if (filters.rule_id) params.rule_id = filters.rule_id
     if (filters.acknowledged !== null && filters.acknowledged !== '') params.acknowledged = filters.acknowledged
-    records.value = await getAlertRecords(params)
-  } finally { loading.value = false }
+    if (timeRange.value?.length === 2) {
+      params.start_time = timeRange.value[0]
+      params.end_time = timeRange.value[1]
+    }
+    const res = await getAlertRecords(params)
+    records.value = res.items || []
+    total.value = res.total || 0
+  } catch (e) {
+    notifyError(e, '加载告警记录失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+const reload = () => {
+  page.value = 1
+  loadRecords()
 }
 
 const handleAck = async (row) => {
-  await acknowledgeAlertRecord(row.id)
-  row.acknowledged = true
-  ElMessage.success('已确认')
+  try {
+    await acknowledgeAlertRecord(row.id)
+    row.acknowledged = true
+    ElMessage.success('已确认')
+  } catch (e) { notifyError(e, '确认失败') }
 }
 
-onMounted(loadRecords)
+const handleBatchAck = async () => {
+  if (!selectedIds.value.length) return
+  try {
+    const res = await batchAcknowledgeAlertRecords(selectedIds.value)
+    ElMessage.success(`已确认 ${res.updated || 0} 条`)
+    loadRecords()
+  } catch (e) { notifyError(e, '批量确认失败') }
+}
+
+const handleResolve = async (row) => {
+  try {
+    await ElMessageBox.confirm(`确认手动解决告警「${row.rule_name || row.event_type}」？`, '提示', { type: 'warning' })
+  } catch { return }
+  try {
+    await resolveAlertRecord(row.id)
+    ElMessage.success('已解决（已恢复）')
+    loadRecords()
+  } catch (e) { notifyError(e, '解决失败') }
+}
+
+onMounted(async () => {
+  if (!userStore.user) {
+    try { await userStore.fetchUser() } catch (e) { /* 拦截器处理 */ }
+  }
+  await loadRules()
+  await loadRecords()
+})
 </script>
 
 <style scoped>
-.page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-.filters { display: flex; gap: 8px; }
+.alert-records { padding: 4px; }
+.page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 8px; }
+.filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.sub-text { color: #999; font-size: 12px; }
 </style>

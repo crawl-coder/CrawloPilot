@@ -94,7 +94,7 @@ const routes = [
       {
         path: 'alerts/rules',
         name: 'AlertRules',
-        meta: { title: '告警规则', perm: 'platform:alerts' },
+        meta: { title: '告警规则', perm: 'alert:read' },
         component: () => import('@/views/AlertRules.vue')
       },
       {
@@ -102,6 +102,12 @@ const routes = [
         name: 'AlertRecords',
         meta: { title: '告警记录', perm: 'alert:read' },
         component: () => import('@/views/AlertRecords.vue')
+      },
+      {
+        path: 'alerts/channels',
+        name: 'AlertChannels',
+        meta: { title: '通知渠道', perm: 'alert:read' },
+        component: () => import('@/views/AlertChannels.vue')
       },
       {
         path: 'audit',
