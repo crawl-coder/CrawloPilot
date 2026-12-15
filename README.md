@@ -201,7 +201,7 @@ CrawloPilot/
 │   └── scripts/        # migrate.py、备份恢复演练、维护脚本
 ├── frontend/           # Vue3 前端（nginx.conf 为部署配置）
 ├── agent/              # Agent v1（crawlo_agent_v1.py，纯标准库）与镜像
-├── docker/             # runner/：Docker 运行时官方镜像；mysql/：数据库初始化
+├── docker/             # runner/：Docker 运行时官方镜像；mysql/：索引优化 SQL
 ├── scripts/            # 备份 / 恢复脚本
 ├── docs/               # 计划、设计、指南与发布说明
 ├── examples/           # 最小示例项目（hello_crawlo）
