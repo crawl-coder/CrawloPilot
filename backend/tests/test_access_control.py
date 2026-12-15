@@ -2,7 +2,6 @@
 
 角色矩阵（viewer / developer / maintainer）见 test_permissions.py。"""
 import pytest
-from starlette.websockets import WebSocketDisconnect
 
 from conftest import API, auth
 
@@ -224,41 +223,42 @@ def test_user_without_team_sees_nothing(client, login, db_session, seed, make_pr
     assert resp.status_code == 404
 
 
-# ---------------------------- WebSocket ----------------------------
+# ---------------------------- SSE 实时事件（取代 WebSocket） ----------------------------
 
-def _ws_rejected(client, task_id, token):
-    url = f"/ws/tasks/{task_id}" + (f"?token={token}" if token is not None else "")
-    with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect(url) as ws:
-            ws.receive_json()
-    return exc.value.code
-
-
-def test_websocket_rejects_other_team_task(client, user_token, team_b_world):
-    assert _ws_rejected(client, team_b_world["task_id"], user_token) == 4401
+def _sse_text(client, task_id, token):
+    url = f"{API}/runs/{task_id}/events"
+    headers = auth(token) if token else {}
+    with client.stream("GET", url, headers=headers) as resp:
+        if resp.status_code != 200:
+            return resp.status_code, ""
+        return 200, "".join(resp.iter_text())
 
 
-def test_websocket_rejects_missing_or_bad_token(client, team_b_world):
-    assert _ws_rejected(client, team_b_world["task_id"], None) == 4401
-    assert _ws_rejected(client, team_b_world["task_id"], "not-a-jwt") == 4401
+def test_events_rejects_other_team_task(client, user_token, team_b_world):
+    assert _sse_text(client, team_b_world["task_id"], user_token)[0] == 404
 
 
-def test_websocket_rejects_inactive_user(client, user2_token, team_b_world, db_session, seed):
+def test_events_rejects_missing_or_bad_token(client, team_b_world):
+    assert _sse_text(client, team_b_world["task_id"], None)[0] == 401
+    assert _sse_text(client, team_b_world["task_id"], "not-a-jwt")[0] == 401
+
+
+def test_events_rejects_inactive_user(client, user2_token, team_b_world, db_session, seed):
     from app.models import User
     db_session.query(User).filter(User.id == seed["bob"]).update({"status": "disabled", "is_active": False})
     db_session.commit()
-    assert _ws_rejected(client, team_b_world["task_id"], user2_token) == 4401
+    assert _sse_text(client, team_b_world["task_id"], user2_token)[0] == 401
 
 
-def test_websocket_rejects_unknown_task(client, admin_token):
-    assert _ws_rejected(client, 999999, admin_token) == 4401
+def test_events_rejects_unknown_task(client, admin_token):
+    assert _sse_text(client, 999999, admin_token)[0] == 404
 
 
-def test_websocket_owner_receives_status(client, user2_token, team_b_world):
-    with client.websocket_connect(f"/ws/tasks/{team_b_world['task_id']}?token={user2_token}") as ws:
-        msg = ws.receive_json()
-    assert msg["type"] == "status"
-    assert msg["data"]["status"] == "success"
+def test_events_owner_receives_status_and_end(client, user2_token, team_b_world):
+    code, text = _sse_text(client, team_b_world["task_id"], user2_token)
+    assert code == 200
+    assert "event: status" in text and '"status":"success"' in text
+    assert "event: end" in text
 
 
 # ---------------------------- 审计 ----------------------------

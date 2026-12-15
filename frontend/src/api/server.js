@@ -2,8 +2,8 @@ import request from './request'
 
 // 服务器 API（V3 P2：服务器与节点合并；Agent v1、管理通道、后台作业）
 
-export function getServers(params) {
-  return request.get('/servers', { params })
+export function getServers(params, config = {}) {
+  return request.get('/servers', { params, ...config })
 }
 
 export function getServer(id) {

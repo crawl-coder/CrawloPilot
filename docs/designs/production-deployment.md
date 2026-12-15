@@ -27,7 +27,7 @@ V3 P2 起控制面按进程角色拆分（`PROCESS_ROLE`，见 0.7）：HTTP API
 | `migrate` | 后端 | 一次性：迁移 + 初始化，成功后退出 | 无 | 无 |
 | `api-server` | 后端 | FastAPI，`PROCESS_ROLE=api`：只提供 HTTP API；非 root；代码与日志在命名卷 `uploads`（`/data/uploads`） | 无（经 nginx 访问） | `GET /readyz` |
 | `scheduler` | 后端 | `python -m app.worker`，`PROCESS_ROLE=scheduler`：调度器 + 周期任务，不提供 HTTP；**单副本**；挂 `uploads` | 无 | `python -m app.worker --healthcheck`（心跳文件） |
-| `frontend` | nginx | 静态文件 + 反向代理 `/api/`、`/ws/` | `${FRONTEND_PORT:-8080}` | `wget /` |
+| `frontend` | nginx | 静态文件 + 反向代理 `/api/`（含 SSE） | `${FRONTEND_PORT:-8080}` | `wget /` |
 | `redis` | `redis:7-alpine` | 可选（`distributed` profile），带 `requirepass` | 无 | `redis-cli ping` |
 | `setup-local-agent` | 后端 | 可选（`local-agent` profile）一次性：确保本机服务器存在、未注册时把注册令牌写入卷 `local-agent-state` | 无 | 无 |
 | `local-agent` | `agent/Dockerfile` | 可选（`local-agent` profile）：本机 Agent v1，非 root（`crawlo-agent`），状态目录为命名卷 `local-agent-state` | 无 | `<state-dir>/heartbeat` 不超过 90 秒 |
@@ -74,7 +74,7 @@ docker compose --profile local-agent up -d --build
 ### 0.4 nginx
 
 - `client_max_body_size 120m`（后端限制代码包 100 MB）；
-- `/ws/`：`proxy_http_version 1.1` + `Upgrade` / `Connection` 头，读超时 1 小时；
+- `/api/v1/runs/{id}/events`（SSE）：关闭缓冲与缓存，读超时 1 小时；
 - `/api/`：关闭请求与响应缓冲，读写超时 300 秒（Agent 长轮询 ≥ 60 秒）；
 - 基本安全响应头（`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`）；
 - HTTPS：`frontend/nginx.conf` 文末有 TLS 配置示例（挂载证书、443、HSTS）。**公网部署务必启用 HTTPS**，

@@ -42,7 +42,7 @@ export function notifyError(error, fallback = '操作失败') {
   ElMessage.error(errorDetail(error, fallback))
 }
 
-function handleSessionExpired() {
+export function handleSessionExpired() {
   if (sessionExpiredHandling) return
   sessionExpiredHandling = true
   ElMessage.warning('登录已过期，请重新登录')

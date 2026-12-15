@@ -10,6 +10,7 @@ import uuid
 from datetime import timedelta
 
 import pytest
+from pathlib import Path
 
 from conftest import API, auth
 from app.api.agent_v1 import routes as agent_routes
@@ -632,20 +633,28 @@ def test_finished_stores_stats_and_columns(client, agent_factory, queued_run):
 # ---------------------------------------------------------------------------
 # 日志
 # ---------------------------------------------------------------------------
-def test_logs_offsets(client, agent_factory, queued_run, upload_dir, monkeypatch):
-    from app.services.task_logs import task_log_path
+def test_logs_offsets(client, agent_factory, queued_run, upload_dir, monkeypatch, db_session):
+    from app.services.log_store import get_log_store
     agent = agent_factory()
     rid = queued_run()
     _claim_run(agent, rid)
     r = agent.logs(rid, 0, b"abc")
     assert r.status_code == 200 and r.json() == {"next_offset": 3, "truncated": False}
+    # 契约：v1 日志上传走 LogStore，落在 logs/{yyyymm}/run_{id}/w0.log（run_worker.log_path 记相对路径）
+    from app.models import RunWorker
+    store = get_log_store()
+    rel = store.relative_path(rid, "w0")
+    assert rel.endswith(f"/run_{rid}/w0.log") and len(rel) == len("202601/run_0/w0.log")
+    assert Path(settings.UPLOAD_DIR, "logs", rel).read_bytes() == b"abc"
+    w = db_session.query(RunWorker).filter(RunWorker.run_id == rid).first()
+    assert w.log_path == rel
     r = agent.logs(rid, 0, b"abc")  # 整块重发
     assert r.json()["next_offset"] == 3
     r = agent.logs(rid, 1, b"bcdef")  # 部分重叠
     assert r.json()["next_offset"] == 6
     r = agent.logs(rid, 10, b"xyz")  # 空洞
     assert r.status_code == 409 and r.json()["code"] == "log_offset_mismatch" and r.json()["expected_offset"] == 6
-    assert task_log_path(rid).read_bytes() == b"abcdef"
+    assert get_log_store().read(rid, "w0", 0, 1 << 20) == b"abcdef"
     r = agent.logs(rid, 6, b"g", attempt=2)
     assert r.status_code == 409 and r.json()["code"] == "lease_lost"
     # 单任务上限：超出部分丢弃，写一次截断标记；offset 照常前进
@@ -654,7 +663,7 @@ def test_logs_offsets(client, agent_factory, queued_run, upload_dir, monkeypatch
     assert r.json() == {"next_offset": 11, "truncated": True}
     r = agent.logs(rid, 11, b"lmn")
     assert r.json() == {"next_offset": 14, "truncated": True}
-    content = task_log_path(rid).read_bytes()
+    content = get_log_store().read(rid, "w0", 0, 1 << 20)
     assert content.startswith(b"abcdefgh") and content.count("已丢弃".encode()) == 1
     # 单块上限
     monkeypatch.setattr(settings, "AGENT_LOG_CHUNK_MAX_BYTES", 4)

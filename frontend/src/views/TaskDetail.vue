@@ -3,216 +3,261 @@
     <el-page-header @back="$router.back()">
       <template #content>
         <span class="page-title">任务 #{{ taskId }}</span>
-        <el-tag :type="statusType" size="small" style="margin-left: 12px">
-          {{ statusText }}
+        <el-tag :type="statusType" size="small" style="margin-left: 12px">{{ statusText }}</el-tag>
+        <el-tag v-if="run?.attempt > 1" size="small" type="warning" effect="plain" style="margin-left: 6px">
+          第 {{ run.attempt }} 次尝试
         </el-tag>
-        <el-tag v-if="task?.deploy_mode" size="small" type="info" effect="plain" style="margin-left: 6px">
-          {{ modeText }}
-        </el-tag>
-        <el-tag v-if="task?.distribution_mode && task.distribution_mode !== 'standalone'"
-                size="small" type="warning" effect="plain" style="margin-left: 4px">
-          {{ distModeText }}
-        </el-tag>
+        <el-tag v-if="run?.deploy_mode" size="small" type="info" effect="plain" style="margin-left: 6px">{{ modeText }}</el-tag>
       </template>
       <template #extra>
         <div class="header-actions">
-          <el-button v-if="isRunning" size="small" type="warning" :loading="actionLoading" @click="handlePause">
-            暂停
-          </el-button>
-          <el-button v-if="isPaused" size="small" type="success" :loading="actionLoading" @click="handleResume">
-            恢复
-          </el-button>
-          <el-button
-            v-if="isRunning || isPaused || isPending"
-            size="small"
-            type="danger"
-            :loading="actionLoading"
-            @click="handleStop"
-          >
-            停止
-          </el-button>
-          <el-button v-if="isFailed || isTimeout" size="small" type="primary" :loading="actionLoading" @click="handleRetry">
-            重试
-          </el-button>
+          <template v-if="canRun">
+            <el-button v-if="isRunning" size="small" type="warning" :loading="actionLoading" @click="handlePause">暂停</el-button>
+            <el-button v-if="isPaused" size="small" type="success" :loading="actionLoading" @click="handleResume">恢复</el-button>
+            <el-button v-if="isRunning || isPaused || isPending" size="small" type="danger" :loading="actionLoading" @click="handleStop">
+              停止
+            </el-button>
+            <el-button v-if="isTerminalStatus && status !== 'success'" size="small" type="primary" :loading="actionLoading" @click="handleRetry">
+              重试
+            </el-button>
+          </template>
           <el-button size="small" :loading="loading" @click="loadDetail">
-            <el-icon><Refresh /></el-icon>
-            刷新
+            <el-icon><Refresh /></el-icon> 刷新
           </el-button>
         </div>
       </template>
     </el-page-header>
 
     <el-alert
-      v-if="task?.error_message && (isFailed || isTimeout)"
-      type="error"
-      :title="task.error_message"
-      :closable="false"
-      style="margin-top: 16px"
+      v-if="run?.error_message && ['failed', 'timeout', 'lost'].includes(status)"
+      type="error" :title="run.error_message" :closable="false" style="margin-top: 16px"
     />
 
-    <!-- 状态信息 -->
-    <el-row :gutter="20" style="margin-top: 16px">
-      <el-col :span="24">
-        <el-card shadow="hover">
-          <template #header>
-            <span>任务信息</span>
-          </template>
-          <el-descriptions :column="4" border>
-            <el-descriptions-item label="任务 ID">{{ taskId }}</el-descriptions-item>
+    <el-tabs v-model="activeTab" class="detail-tabs">
+      <!-- ==================== 概览 ==================== -->
+      <el-tab-pane label="概览" name="overview">
+        <el-card shadow="never" class="block">
+          <template #header><span>时间线</span></template>
+          <el-steps :active="timelineActive" finish-status="success" align-center>
+            <el-step v-for="(t, i) in timeline" :key="t.key" :title="t.label"
+                     :status="stepStatus(i)" :description="t.at ? formatTime(t.at) : '—'" />
+          </el-steps>
+        </el-card>
+
+        <el-card shadow="never" class="block">
+          <template #header><span>来源与目标</span></template>
+          <el-descriptions :column="3" border size="small">
             <el-descriptions-item label="爬虫">
-              <el-link type="primary" @click="goSpider">{{ task?.spider_name || '-' }}</el-link>
+              <el-link type="primary" @click="goSpider">{{ run?.spider_name || '-' }}</el-link>
             </el-descriptions-item>
-            <el-descriptions-item label="所属项目">{{ task?.project_name || '-' }}</el-descriptions-item>
-            <el-descriptions-item label="部署模式">{{ modeText }}</el-descriptions-item>
-            <el-descriptions-item v-if="task?.distribution_mode && task.distribution_mode !== 'standalone'" label="分布式模式">
-              {{ distModeText }}
-              <span v-if="task?.worker_count > 1">（{{ task.worker_count }} Worker）</span>
-              <span v-if="task?.redis_namespace" style="color:#999; margin-left:8px">ns: {{ task.redis_namespace }}</span>
+            <el-descriptions-item label="项目">{{ run?.project_name || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="触发方式">
+              {{ triggerText(run?.trigger) }}
+              <router-link v-if="run?.retry_of_run_id" :to="`/tasks/${run.retry_of_run_id}`" style="margin-left: 6px">
+                （重试自 #{{ run.retry_of_run_id }}）
+              </router-link>
             </el-descriptions-item>
+            <el-descriptions-item label="调度">
+              <span v-if="run?.schedule_id">{{ run.schedule_name || `#${run.schedule_id}` }}</span>
+              <span v-else>-</span>
+              <span v-if="run?.scheduled_for" class="muted">（计划 {{ formatTime(run.scheduled_for) }}）</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="目标">{{ targetText }}</el-descriptions-item>
             <el-descriptions-item label="服务器">
-              <router-link v-if="task?.server_id" :to="`/servers/${task.server_id}`">{{ task.server_name || `#${task.server_id}` }}</router-link>
-              <span v-else-if="task?.server_name">{{ task.server_name }}（已删除）</span>
-              <span v-else-if="task?.target?.labels">待领取：标签 {{ Object.entries(task.target.labels).map(([k, v]) => `${k}=${v}`).join(', ') }}</span>
-              <span v-else-if="task?.target?.any">待领取：任意服务器</span>
+              <router-link v-if="run?.server?.id" :to="`/servers/${run.server.id}`">{{ run.server.name || `#${run.server.id}` }}</router-link>
+              <span v-else-if="run?.server_name">{{ run.server_name }}（已删除）</span>
+              <span v-else-if="run?.node_name">{{ run.node_name }}（旧通道）</span>
+              <span v-else>-</span>
+              <span v-if="run?.server?.agent_version" class="muted"> · Agent {{ run.server.agent_version }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="代码版本">
+              <template v-if="run?.revision">
+                r{{ run.revision.seq }}
+                <span class="mono muted">{{ (run.revision.digest || '').slice(0, 12) }}</span>
+                <span v-if="run.revision.git_commit" class="mono muted"> · {{ run.revision.git_commit.slice(0, 8) }}</span>
+                <el-tag v-if="run.revision.source" size="small" type="info" effect="plain" style="margin-left: 4px">{{ run.revision.source }}</el-tag>
+              </template>
               <span v-else>-</span>
             </el-descriptions-item>
-            <el-descriptions-item label="执行节点（旧）">{{ task?.node_name || (task?.deploy_mode === 'agent' ? '-' : '本机 (local)') }}</el-descriptions-item>
-            <el-descriptions-item label="进程 PID">{{ task?.process_id || '-' }}</el-descriptions-item>
-            <el-descriptions-item label="开始时间">{{ formatTime(task?.started_at || task?.created_at) }}</el-descriptions-item>
-            <el-descriptions-item label="结束时间">{{ formatTime(task?.finished_at) }}</el-descriptions-item>
-            <el-descriptions-item label="执行时长">{{ durationText }}</el-descriptions-item>
-            <el-descriptions-item label="日志文件" :span="3">
-              <el-text size="small" type="info">{{ task?.log_url || '-' }}</el-text>
+            <el-descriptions-item label="Crawlo 版本">{{ run?.crawlo_version || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="超时">{{ timeoutText }}</el-descriptions-item>
+            <el-descriptions-item label="结束原因">
+              {{ run?.finish_reason || '-' }}
+              <el-tag v-if="run?.failure_class" size="small" type="danger" effect="plain" style="margin-left: 4px">{{ run.failure_class }}</el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="退出码">{{ run?.exit_code ?? '-' }}</el-descriptions-item>
+            <el-descriptions-item label="时长">{{ fmtSeconds(liveRun.duration ?? run?.duration) }}</el-descriptions-item>
+          </el-descriptions>
+        </el-card>
+
+        <el-card shadow="never" class="block">
+          <template #header><span>参数</span></template>
+          <div v-if="!hasParams" class="muted">无自定义参数</div>
+          <el-descriptions v-else :column="1" border size="small">
+            <el-descriptions-item v-if="hasObj(run?.spider_args)" label="爬虫参数（-a）">
+              <div class="param-list"><code v-for="(v, k) in run.spider_args" :key="k">{{ k }}={{ fmtParam(v) }}</code></div>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="hasObj(run?.settings)" label="设置（-s）">
+              <div class="param-list"><code v-for="(v, k) in run.settings" :key="k">{{ k }}={{ fmtParam(v) }}</code></div>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="run?.args" label="附加命令行"><code>{{ run.args }}</code></el-descriptions-item>
+            <el-descriptions-item v-if="hasObj(run?.env)" label="环境变量">
+              <div class="param-list"><code v-for="(v, k) in run.env" :key="k">{{ k }}={{ v }}</code></div>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="run?.memory_limit || run?.cpu_limit" label="资源">
+              <span v-if="run.memory_limit">内存 {{ run.memory_limit }}</span>
+              <span v-if="run.cpu_limit" style="margin-left: 8px">CPU {{ run.cpu_limit }}</span>
             </el-descriptions-item>
           </el-descriptions>
         </el-card>
-      </el-col>
-    </el-row>
 
-    <!-- 指标 -->
-    <el-row :gutter="20" style="margin-top: 16px">
-      <el-col :span="8">
-        <el-card shadow="hover" class="stat-card">
-          <el-statistic title="爬取页面" :value="metrics.pages" />
+        <el-card v-if="run?.workers?.length" shadow="never" class="block">
+          <template #header><span>执行进程</span></template>
+          <el-table :data="run.workers" size="small">
+            <el-table-column prop="worker_id" label="Worker" width="120" />
+            <el-table-column prop="status" label="状态" width="120" />
+            <el-table-column prop="exit_code" label="退出码" width="100" />
+            <el-table-column label="日志" width="140">
+              <template #default="{ row }">{{ fmtBytes(row.log_bytes) }}</template>
+            </el-table-column>
+            <el-table-column label="最近心跳">
+              <template #default="{ row }">{{ formatTime(row.last_heartbeat_at) }}</template>
+            </el-table-column>
+          </el-table>
         </el-card>
-      </el-col>
-      <el-col :span="8">
-        <el-card shadow="hover" class="stat-card">
-          <el-statistic title="采集条目" :value="metrics.items" />
-        </el-card>
-      </el-col>
-      <el-col :span="8">
-        <el-card shadow="hover" class="stat-card">
-          <el-statistic title="错误数" :value="metrics.errors" />
-        </el-card>
-      </el-col>
-    </el-row>
+      </el-tab-pane>
 
-    <!-- 实时日志 -->
-    <el-card shadow="hover" style="margin-top: 16px">
-      <template #header>
-        <div class="card-header">
-          <span>实时日志
-            <el-tag v-if="wsConnected && wsLogsLive" type="success" size="small" effect="plain" style="margin-left: 8px">实时推送</el-tag>
-            <el-tag v-else-if="wsConnected" type="success" size="small" effect="plain" style="margin-left: 8px">WebSocket 已连接 · 日志轮询</el-tag>
-            <el-tag v-else type="info" size="small" effect="plain" style="margin-left: 8px">轮询模式</el-tag>
-          </span>
-          <div>
-            <el-switch v-model="autoScroll" active-text="自动滚动" style="margin-right: 12px" />
-            <el-button size="small" @click="refreshLogs" :loading="logLoading">
-              <el-icon><Refresh /></el-icon>
-              刷新日志
-            </el-button>
-          </div>
-        </div>
-      </template>
-      <div class="log-container" ref="logContainerRef">
-        <pre class="log-content">{{ logs || '暂无日志' }}</pre>
-      </div>
-    </el-card>
+      <!-- ==================== 指标 ==================== -->
+      <el-tab-pane label="指标" name="metrics">
+        <RunMetrics :run="mergedRun" :metrics="run?.metrics" :compare="run?.compare" :live-stats="liveStats" />
+      </el-tab-pane>
+
+      <!-- ==================== 日志 ==================== -->
+      <el-tab-pane label="日志" name="logs">
+        <RunLogViewer
+          v-if="run"
+          ref="logViewerRef"
+          :run-id="taskId"
+          :terminal="isTerminalStatus"
+          :workers="run.workers || []"
+          @status="onLiveStatus"
+          @stats="onLiveStats"
+          @end="onStreamEnd"
+          @connected="(v) => (streamConnected = v)"
+        />
+      </el-tab-pane>
+    </el-tabs>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
-import {
-  getTaskDetail,
-  getTaskStatus,
-  getTaskLogs,
-  pauseTask,
-  resumeTask,
-  stopTask,
-  retryTask
-} from '@/api/execution'
-import TaskWebSocket from '@/utils/websocket'
-import { getTaskStatusType as getStatusType, getTaskStatusText as getStatusText, formatDateTime as formatTime } from '@/utils/common'
+import { getRun } from '@/api/run'
+import { pauseTask, resumeTask, stopTask, retryTask } from '@/api/execution'
+import { useUserStore } from '@/stores/user'
+import RunMetrics from '@/components/run/RunMetrics.vue'
+import RunLogViewer from '@/components/run/RunLogViewer.vue'
+import { getTaskStatusType, getTaskStatusText, formatDateTime as formatTime } from '@/utils/common'
+import { fmtBytes, fmtSeconds, isTerminal, triggerText } from '@/utils/run'
 
 const route = useRoute()
 const router = useRouter()
+const userStore = useUserStore()
 const taskId = route.params.id
 
-const task = ref(null)
+const run = ref(null)
 const loading = ref(false)
 const actionLoading = ref(false)
-const logs = ref('')
-const logLoading = ref(false)
-const autoScroll = ref(true)
-const logContainerRef = ref(null)
-// 连接状态以 onopen / onclose 为准
-const wsConnected = ref(false)
-// WS 是否真的在推日志：目前只有本地执行器推送日志，SSH / Docker / Agent 任务连上 WS 也收不到日志，
-// 因此只有收到过 WS 日志后才停止日志轮询
-const wsLogsLive = ref(false)
-
-const liveStatus = ref(null)
-let ws = null
+const activeTab = ref(route.query.tab || 'overview')
+const liveRun = ref({}) // SSE status 事件
+const liveStats = ref(null) // SSE stats 快照
+const streamConnected = ref(false)
+const logViewerRef = ref(null)
 let pollTimer = null
-let scrollTimer = null
-let finalLogsFetched = false
 
-const TERMINAL = ['success', 'failed', 'cancelled', 'timeout', 'lost']
-
-const status = computed(() => liveStatus.value?.status || task.value?.status || 'pending')
-const statusType = computed(() => getStatusType(status.value))
-const statusText = computed(() => getStatusText(status.value))
+const status = computed(() => liveRun.value.status || run.value?.status || 'pending')
+const statusType = computed(() => getTaskStatusType(status.value))
+const statusText = computed(() => getTaskStatusText(status.value))
 const isRunning = computed(() => status.value === 'running')
 const isPaused = computed(() => status.value === 'paused')
 const isPending = computed(() => status.value === 'pending')
-const isFailed = computed(() => status.value === 'failed')
-const isTimeout = computed(() => status.value === 'timeout')
+const isTerminalStatus = computed(() => isTerminal(status.value))
+const canRun = computed(() => userStore.can('task:run', run.value?.team_id ?? undefined))
+const mergedRun = computed(() => ({ ...(run.value || {}), ...liveRun.value }))
+
 const modeText = computed(() => {
   const map = { local: '本地进程', ssh: 'SSH 节点', docker: 'Docker', agent: 'Agent' }
-  if (task.value?.deploy_mode === 'agent' && !task.value?.node_id) return 'Agent v1'
-  return map[task.value?.deploy_mode] || task.value?.deploy_mode || '-'
+  if (run.value?.deploy_mode === 'agent' && !run.value?.node_id) return 'Agent v1'
+  return map[run.value?.deploy_mode] || run.value?.deploy_mode || '-'
 })
-const distModeText = computed(() => {
-  const map = {
-    standalone: '单机',
-    single_node_distributed: '单机分布式',
-    multi_node_distributed: '多机分布式',
+
+const targetText = computed(() => {
+  const t = run.value?.target
+  if (!t) return run.value?.node_id ? `旧节点 #${run.value.node_id}` : '-'
+  if (t.server_id) return `指定服务器 #${t.server_id}`
+  if (t.labels) return `标签 ${Object.entries(t.labels).map(([k, v]) => `${k}=${v}`).join(', ')}`
+  if (t.any) return '任意服务器'
+  if (t.node_id) return `旧节点 #${t.node_id}`
+  return JSON.stringify(t)
+})
+
+const timeoutText = computed(() => {
+  const t = run.value?.timeout_seconds
+  if (t === null || t === undefined) return '-'
+  return t === 0 ? '不限' : fmtSeconds(t)
+})
+
+const hasObj = (o) => o && typeof o === 'object' && Object.keys(o).length > 0
+const fmtParam = (v) => (typeof v === 'object' ? JSON.stringify(v) : String(v))
+const hasParams = computed(() => {
+  const r = run.value || {}
+  return hasObj(r.spider_args) || hasObj(r.settings) || !!r.args || hasObj(r.env) || r.memory_limit || r.cpu_limit
+})
+
+// 时间线：优先用后端 timeline；没有时按时间字段拼出
+const timeline = computed(() => {
+  const r = mergedRun.value
+  if (Array.isArray(run.value?.timeline) && run.value.timeline.length) {
+    return run.value.timeline.map((t) => {
+      if (t.key === 'running' && !t.at && r.started_at) return { ...t, at: r.started_at }
+      if (t.key === 'finished' && !t.at && r.finished_at) return { ...t, at: r.finished_at }
+      return t
+    })
   }
-  return map[task.value?.distribution_mode] || task.value?.distribution_mode || '-'
+  return [
+    { key: 'queued', label: '排队', at: r.queued_at || r.created_at },
+    { key: 'claimed', label: '领取', at: r.claimed_at },
+    { key: 'running', label: '运行', at: r.started_at },
+    { key: 'finished', label: '结束', at: r.finished_at }
+  ]
 })
-const isTerminal = computed(() => TERMINAL.includes(status.value))
-const durationText = computed(() => {
-  const d = liveStatus.value?.duration ?? task.value?.duration
-  if (d === null || d === undefined) return '-'
-  return `${Number(d).toFixed(1)}s`
+const timelineActive = computed(() => {
+  let idx = 0
+  timeline.value.forEach((t, i) => { if (t.at) idx = i + 1 })
+  return idx
 })
-// 指标优先取实时状态（WS 推送 / 状态轮询），没有时再用详情接口的值
-const metrics = computed(() => ({
-  pages: liveStatus.value?.pages_crawled ?? task.value?.pages_crawled ?? 0,
-  items: liveStatus.value?.items_scraped ?? task.value?.items_scraped ?? 0,
-  errors: liveStatus.value?.errors_count ?? task.value?.errors_count ?? 0
-}))
+const stepStatus = (i) => {
+  const t = timeline.value[i]
+  if (t.key === 'finished' && t.at) {
+    if (status.value === 'success') return 'success'
+    if (['failed', 'timeout', 'lost'].includes(status.value)) return 'error'
+    return 'finish'
+  }
+  if (t.at) return 'success'
+  if (i === timelineActive.value && !isTerminalStatus.value) return 'process'
+  return 'wait'
+}
 
 const loadDetail = async () => {
   loading.value = true
   try {
-    task.value = await getTaskDetail(taskId)
+    run.value = await getRun(taskId)
+    // 详情为准：清掉已过期的实时状态（保留更新的 duration 估算由详情接口给出）
+    liveRun.value = {}
+    if (isTerminal(run.value?.status)) liveStats.value = null
   } catch (error) {
     /* 错误提示由请求拦截器统一给出 */
   } finally {
@@ -220,79 +265,23 @@ const loadDetail = async () => {
   }
 }
 
-const refreshStatus = async () => {
-  try {
-    const res = await getTaskStatus(taskId, { silent: true })
-    liveStatus.value = {
-      status: res.db_status,
-      pages_crawled: res.pages_crawled,
-      items_scraped: res.items_scraped,
-      errors_count: res.errors_count,
-      duration: res.duration
-    }
-  } catch (error) {
-    /* ignore */
+const onLiveStatus = (data) => {
+  const prev = status.value
+  liveRun.value = { ...liveRun.value, ...data }
+  if (data.status && data.status !== prev && isTerminal(data.status)) {
+    // 终态：稍后会收到 end；这里先刷新一次详情（指标、对比、时间线）
+    loadDetail()
   }
 }
-
-const refreshLogs = async () => {
-  logLoading.value = true
-  try {
-    const res = await getTaskLogs(taskId, 500, { silent: true })
-    logs.value = res.logs || '暂无日志'
-    scrollToBottom()
-  } catch (error) {
-    logs.value = '加载日志失败'
-  } finally {
-    logLoading.value = false
-  }
-}
-
-const scrollToBottom = () => {
-  if (!autoScroll.value) return
-  nextTick(() => {
-    const el = logContainerRef.value
-    if (el) el.scrollTop = el.scrollHeight
-  })
-}
-
-const appendLog = (line) => {
-  logs.value += (logs.value && !logs.value.endsWith('\n') ? '\n' : '') + line
-  // 限制日志长度，避免内存膨胀
-  if (logs.value.length > 200000) {
-    logs.value = logs.value.slice(-150000)
-  }
-  clearTimeout(scrollTimer)
-  scrollTimer = setTimeout(scrollToBottom, 50)
-}
-
-const connectWs = () => {
-  ws = new TaskWebSocket(taskId, {
-    onOpen: () => { wsConnected.value = true },
-    onClose: () => {
-      wsConnected.value = false
-      wsLogsLive.value = false
-    },
-    onLog: (line) => {
-      wsLogsLive.value = true
-      appendLog(line)
-    },
-    onStatus: (data) => {
-      liveStatus.value = { ...(liveStatus.value || {}), ...data }
-      if (data.status) {
-        task.value = { ...(task.value || {}), status: data.status, duration: data.duration }
-      }
-    }
-  })
-  ws.connect()
-}
+const onLiveStats = (data) => { liveStats.value = data }
+const onStreamEnd = () => { loadDetail() }
 
 const runAction = async (fn, successMsg) => {
   actionLoading.value = true
   try {
     await fn(taskId)
     ElMessage.success(successMsg)
-    await Promise.all([loadDetail(), refreshStatus(), refreshLogs()])
+    await loadDetail()
   } catch (error) {
     /* 错误提示由请求拦截器统一给出 */
   } finally {
@@ -303,44 +292,42 @@ const runAction = async (fn, successMsg) => {
 const handlePause = () => runAction(pauseTask, '任务已暂停')
 const handleResume = () => runAction(resumeTask, '任务已恢复')
 const handleStop = async () => {
-  await ElMessageBox.confirm('确定要停止该任务吗？', '停止任务', { type: 'warning' })
-  await runAction(stopTask, '任务已停止')
+  try {
+    await ElMessageBox.confirm('确定要停止该任务吗？', '停止任务', { type: 'warning' })
+  } catch {
+    return
+  }
+  await runAction(stopTask, '停止请求已发送')
 }
-const handleRetry = () => runAction(retryTask, '重试已提交')
+const handleRetry = async () => {
+  actionLoading.value = true
+  try {
+    const res = await retryTask(taskId)
+    ElMessage.success('重试已提交')
+    const newId = res?.task_id || res?.id
+    if (newId && String(newId) !== String(taskId)) router.push(`/tasks/${newId}`)
+    else await loadDetail()
+  } catch (error) {
+    /* 错误提示由请求拦截器统一给出 */
+  } finally {
+    actionLoading.value = false
+  }
+}
 
 const goSpider = () => {
-  if (task.value?.spider_id) {
-    router.push(`/spiders/${task.value.spider_id}`)
-  }
+  if (run.value?.spider_id) router.push(`/spiders/${run.value.spider_id}`)
 }
 
 onMounted(async () => {
   await loadDetail()
-  await Promise.all([refreshStatus(), refreshLogs()])
-  connectWs()
-
-  // 轮询兜底：
-  // - 状态：WS 未连接或任务未结束时轮询；
-  // - 日志：WS 没有在推日志（未连接，或远程任务）时轮询；任务结束后再取一次完整日志即停止。
-  pollTimer = setInterval(async () => {
-    if (isTerminal.value) {
-      if (!finalLogsFetched) {
-        finalLogsFetched = true
-        await Promise.all([refreshStatus(), refreshLogs(), loadDetail()])
-      }
-      return
-    }
-    await refreshStatus()
-    if (!wsLogsLive.value) {
-      await refreshLogs()
-    }
-  }, 3000)
+  // 兜底轮询：事件流未连接（关闭了实时跟随 / 代理不支持 / 重连中）且运行未结束时，每 10 秒刷新详情
+  pollTimer = setInterval(() => {
+    if (!isTerminalStatus.value && !streamConnected.value && !loading.value) loadDetail()
+  }, 10000)
 })
 
 onUnmounted(() => {
-  if (ws) ws.disconnect()
   if (pollTimer) clearInterval(pollTimer)
-  if (scrollTimer) clearTimeout(scrollTimer)
 })
 </script>
 
@@ -348,38 +335,39 @@ onUnmounted(() => {
 .task-detail {
   padding: 20px;
 }
-
 .page-title {
   font-size: 18px;
   font-weight: bold;
 }
-
 .header-actions {
   display: flex;
   gap: 8px;
 }
-
-.card-header {
+.detail-tabs {
+  margin-top: 12px;
+}
+.block {
+  margin-bottom: 12px;
+}
+.muted {
+  color: var(--cp-text-secondary);
+  font-size: 12px;
+}
+.mono {
+  font-family: 'SF Mono', Menlo, Consolas, monospace;
+}
+.param-list {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
-
-.log-container {
-  height: 420px;
-  overflow-y: auto;
-  background: var(--cp-terminal-bg);
-  border-radius: var(--cp-radius-sm);
-  padding: var(--cp-space-sm);
-}
-
-.log-content {
-  margin: 0;
-  color: var(--cp-terminal-text);
+.param-list code,
+code {
   font-family: 'SF Mono', Menlo, Consolas, monospace;
   font-size: 12px;
-  line-height: 1.6;
-  white-space: pre-wrap;
+  background: var(--cp-fill-light, rgba(0, 0, 0, 0.04));
+  padding: 1px 6px;
+  border-radius: 4px;
   word-break: break-all;
 }
 </style>

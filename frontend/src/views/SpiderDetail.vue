@@ -15,13 +15,13 @@
         </el-tag>
       </div>
       <div class="top-bar-right">
-        <el-button type="success" @click="handleRun" :disabled="spider?.status === 'disabled'" :loading="running">
+        <el-button v-if="can('task:run')" type="success" @click="handleRun" :disabled="spider?.status === 'disabled'" :loading="running">
           <el-icon><VideoPlay /></el-icon> 运行
         </el-button>
-        <el-button @click="editDialogVisible = true">
+        <el-button v-if="can('spider:write')" @click="editDialogVisible = true">
           <el-icon><Edit /></el-icon> 编辑信息
         </el-button>
-        <el-button type="danger" plain @click="handleDelete">
+        <el-button v-if="can('spider:delete')" type="danger" plain @click="handleDelete">
           <el-icon><Delete /></el-icon> 删除
         </el-button>
       </div>
@@ -51,7 +51,7 @@
             <el-tag v-if="gitStatus.behind > 0" size="small" type="danger" effect="plain">↓{{ gitStatus.behind }}</el-tag>
           </template>
 
-          <div class="git-actions">
+          <div v-if="can('code:write')" class="git-actions">
             <el-button size="small" type="primary" :disabled="!gitStatus.changed_count" @click="commitDialogVisible = true">
               <el-icon><EditPen /></el-icon> 提交
             </el-button>
@@ -91,7 +91,7 @@
                       <el-icon v-else><Document /></el-icon>
                       <span style="margin-left: 5px">{{ node.label }}</span>
                       <span class="tree-actions">
-                        <el-dropdown trigger="click" @command="(cmd) => handleFileAction(cmd, data)">
+                        <el-dropdown v-if="can('code:write')" trigger="click" @command="(cmd) => handleFileAction(cmd, data)">
                           <el-icon @click.stop><More /></el-icon>
                           <template #dropdown>
                             <el-dropdown-menu>
@@ -114,7 +114,7 @@
                   <span class="file-name">{{ currentFile.name }}</span>
                   <div class="header-actions">
                     <el-tag size="small" type="info">{{ getLanguage(currentFile.name) }}</el-tag>
-                    <el-button size="small" type="primary" @click="toggleEdit" :icon="isEditing ? View : Edit">
+                    <el-button v-if="can('code:write')" size="small" type="primary" @click="toggleEdit" :icon="isEditing ? View : Edit">
                       {{ isEditing ? '预览' : '编辑' }}
                     </el-button>
                     <el-button v-if="isEditing" size="small" type="success" @click="saveFile" :loading="saving" :icon="Check">
@@ -157,6 +157,7 @@
 
       <!-- 运行记录 -->
       <el-tab-pane label="运行记录" name="runs">
+        <RunTrendChart v-if="activeTab === 'runs'" ref="trendRef" :spider-id="spiderId" />
         <div v-loading="runsLoading">
           <el-empty v-if="runs.length === 0 && !runsLoading" description="暂无运行记录" />
           <el-table v-else :data="runs" border size="small">
@@ -172,20 +173,21 @@
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="模式" width="100">
-              <template #default="{ row }">
-                <el-tag size="small" type="info" effect="plain">{{ row.deploy_mode || 'local' }}</el-tag>
-              </template>
+            <el-table-column label="触发" width="70">
+              <template #default="{ row }">{{ triggerText(row.trigger) }}</template>
             </el-table-column>
-            <el-table-column label="节点" width="140">
-              <template #default="{ row }">{{ row.node_name || '本机' }}</template>
+            <el-table-column label="服务器" width="140" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.server_name || row.node_name || '-' }}</template>
             </el-table-column>
             <el-table-column label="指标" width="200">
               <template #default="{ row }">
-                <span style="font-size: 12px; color: #606266">
-                  页 {{ row.pages_crawled || 0 }} / 条 {{ row.items_scraped || 0 }} / 错 {{ row.errors_count || 0 }}
+                <span style="font-size: 12px; color: var(--cp-text-regular)">
+                  响应 {{ row.responses || 0 }} / 条 {{ row.items || 0 }} / 错 {{ row.errors || 0 }}
                 </span>
               </template>
+            </el-table-column>
+            <el-table-column label="结束原因" min-width="120" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.finish_reason || row.failure_class || '-' }}</template>
             </el-table-column>
             <el-table-column label="时长" width="90">
               <template #default="{ row }">
@@ -199,7 +201,7 @@
               <template #default="{ row }">
                 <el-button size="small" @click="goTaskDetail(row)">详情</el-button>
                 <el-button
-                  v-if="row.status === 'failed' || row.status === 'timeout'"
+                  v-if="(row.status === 'failed' || row.status === 'timeout' || row.status === 'lost') && can('task:run')"
                   size="small"
                   type="primary"
                   @click="handleRetryRun(row)"
@@ -345,7 +347,11 @@ import { notifyError } from '@/api/request'
 import { Refresh, Folder, Document, More, Back, VideoPlay, Delete, Edit, View, Check, Share, ArrowDown, EditPen, Top, Bottom } from '@element-plus/icons-vue'
 import { getSpider, deleteSpider, getSpiderFileTree, getSpiderFileContent, saveSpiderFileContent, createSpiderFileOrDir, deleteSpiderFileOrDir, getGitStatus, getGitBranches, gitCommit, gitPush, gitPull, gitCheckout } from '@/api/spider'
 import SpiderFormDialog from '@/components/SpiderFormDialog.vue'
-import { listTasks, retryTask } from '@/api/execution'
+import { retryTask } from '@/api/execution'
+import { listRuns } from '@/api/run'
+import { useUserStore } from '@/stores/user'
+import { triggerText } from '@/utils/run'
+import RunTrendChart from '@/components/run/RunTrendChart.vue'
 import { getSpiderStatusType as getStatusType, getSpiderStatusText as getStatusText, getSpiderTypeColor, formatDateTime as formatDate } from '@/utils/common'
 import { getTaskStatusType, getTaskStatusText } from '@/utils/common'
 import RunDialog from '@/components/RunDialog.vue'
@@ -383,6 +389,11 @@ const router = useRouter()
 const spiderId = route.params.id
 
 const spider = ref(null)
+const trendRef = ref(null)
+
+// 按爬虫所属团队的权限隐藏操作按钮（界面提示；真正的鉴权在后端）
+const userStore = useUserStore()
+const can = (perm) => userStore.can(perm, spider.value?.team_id ?? undefined)
 const activeTab = ref('code') // 默认显示代码结构
 const running = ref(false)
 
@@ -399,10 +410,10 @@ const runsPageSize = ref(10)
 const loadRecentRuns = async () => {
   runsLoading.value = true
   try {
-    const res = await listTasks({
+    const res = await listRuns({
       spider_id: spiderId,
       limit: runsPageSize.value,
-      offset: (runsPage.value - 1) * runsPageSize.value
+      skip: (runsPage.value - 1) * runsPageSize.value
     })
     runs.value = res.items || []
     runsTotal.value = res.total || 0

@@ -187,6 +187,12 @@ def gc_tick() -> Optional[Dict[str, int]]:
         db = SessionLocal()
         try:
             result = gc(db)
+            # V3 P2：终态运行日志压缩（RUN_LOG_GZIP）+ 按月保留清理
+            from app.services.log_store import maintain as maintain_logs
+            try:
+                result.update(maintain_logs(db))
+            except Exception as e:  # pragma: no cover
+                logger.warning(f"运行日志维护失败: {e}")
         finally:
             db.close()
     if any(result.values()):

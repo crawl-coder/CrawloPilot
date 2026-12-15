@@ -1,0 +1,224 @@
+2026-12-15 09:28:12,559 - [crawlo.framework] - INFO: Crawlo Framework Started 1.8.0rc1.dev0
+2026-12-15 09:28:12,559 - [crawlo.framework] - INFO: Run mode: standalone, Queue type: memory
+2026-12-15 09:28:12,561 - [crawler.process] - INFO: Starting spider: demo
+2026-12-15 09:28:12,608 - [LogIntervalExtension] - INFO: LogIntervalExtension initialized: LOG_INTERVAL=1 seconds
+2026-12-15 09:28:12,608 - [ExtensionManager] - INFO: Enabled extensions: 
+['crawlo.extensions.LogIntervalExtension',
+ 'crawlo.extensions.LogStats',
+ 'crawlo.extensions.CustomLoggerExtension',
+ 'crawlo.extensions.HealthCheckExtension',
+ 'crawlo.extensions.EventloopLagProbe']
+2026-12-15 09:28:12,621 - [QueueManager] - INFO: Dedup filter:  crawlo.filters.MemoryFilter   (persistence=OFF (memory-only))
+2026-12-15 09:28:12,621 - [QueueManager] - INFO: Dedup pipeline: crawlo.pipelines.MemoryDedupPipeline   (persistence=OFF (memory-only))
+2026-12-15 09:28:12,621 - [Scheduler] - INFO: enabled filters: crawlo.filters.MemoryFilter
+2026-12-15 09:28:12,661 - [MiddlewareManager] - INFO: Enabled middlewares:
+{
+  'crawlo.middleware.ResponseFilterMiddleware': 700,
+  'crawlo.middleware.ResponseCodeMiddleware': 650,
+  'crawlo.middleware.RetryMiddleware': 600,
+  'crawlo.middleware.DynamicRenderMiddleware': 350,
+  'crawlo.middleware.DefaultHeaderMiddleware': 300,
+  'crawlo.middleware.DownloadDelayMiddleware': 200,
+  'crawlo.middleware.RequestIgnoreMiddleware': 100
+}
+2026-12-15 09:28:12,664 - [AioHttpDownloader] - INFO: AioHttpDownloader initialized with timeout 3s (total=3s, connect=1.0s, sock_read=1.5s, sock_connect=1.0s)
+2026-12-15 09:28:12,664 - [HybridDownloader] - INFO: enabled downloader: HybridDownloader (protocol: AioHttpDownloader, dynamic: lazy-loaded)
+2026-12-15 09:28:12,664 - [MemoryDedupPipeline] - INFO: Memory deduplication pipeline initialized
+2026-12-15 09:28:12,664 - [PipelineManager] - INFO: enabled pipelines:
+{
+  'crawlo.pipelines.MemoryDedupPipeline': 1,
+  'crawlo.pipelines.JsonPipeline': 300
+}
+2026-12-15 09:28:12,664 - [MiddlewareManager] - INFO: MiddlewareManager initialized with 7 middlewares
+2026-12-15 09:28:12,664 - [demo] - INFO: Spider demo opened
+2026-12-15 09:28:12,664 - [crawlo.extensions.logging] - INFO: CustomLoggerExtension: Logging initialized. LOG_FILE=logs/demoproj.log, LOG_LEVEL=INFO
+2026-12-15 09:28:12,666 - [JsonLinesPipeline] - INFO: 文件已打开: output/demo.jsonl
+2026-12-15 09:28:12,666 - [JsonLinesPipeline] - INFO: JSON Lines file created: output/demo.jsonl
+2026-12-15 09:28:13,178 - [MiddlewareManager] - WARNING: HTTP 404 响应被 ResponseFilterMiddleware 过滤，但仍交给 callback（1.7 行为）。2.0 起将改为交给 errback；需要在 callback 中处理该状态码时，在 Spider 上设置 handle_httpstatus_list = [404]（或 meta['handle_httpstatus_list']），设置 LEGACY_RESPONSE_PASSTHROUGH = False 可提前启用新行为
+2026-12-15 09:28:13,667 - [LogIntervalExtension] - INFO: Crawled 2 pages (at 2 pages/1s), Got 2 items (at 2 items/1s), Queue: 0 pending, BP: off (0%)
+2026-12-15 09:28:14,509 - [RuntimeEngine] - ERROR: 回调处理失败: http://127.0.0.1:18765/p3.html - ValueError: demo spider exception
+Traceback (most recent call last):
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/core/runtime/runner.py", line 101, in run
+    await engine._handle_spider_output(outputs, request)
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/core/runtime/engine.py", line 325, in _handle_spider_output
+    await self.output_handler.handle(outputs, parent_request)
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/core/runtime/outputs.py", line 94, in handle
+    async for output in outputs:
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/core/runtime/outputs.py", line 53, in iter_outputs
+    for output in result:
+                  ^^^^^^
+  File "/srv/run/demoproj/spiders/demo.py", line 26, in parse
+    raise ValueError('demo spider exception')
+ValueError: demo spider exception
+2026-12-15 09:28:14,670 - [LogIntervalExtension] - INFO: Crawled 5 pages (at 3 pages/1s), Got 5 items (at 3 items/1s), Queue: 0 pending, BP: off (0%)
+2026-12-15 09:28:15,673 - [LogIntervalExtension] - INFO: Crawled 6 pages (at 1 pages/1s), Got 6 items (at 1 items/1s), Queue: 0 pending, BP: off (0%)
+2026-12-15 09:28:16,675 - [LogIntervalExtension] - INFO: Crawled 9 pages (at 3 pages/1s), Got 9 items (at 3 items/1s), Queue: 0 pending, BP: off (0%)
+2026-12-15 09:28:17,676 - [LogIntervalExtension] - INFO: Crawled 11 pages (at 2 pages/1s), Got 11 items (at 2 items/1s), Queue: 0 pending, BP: off (0%)
+2026-12-15 09:28:22,095 - [RetryMiddleware] - WARNING: http://127.0.0.1:18766/refused.html DownloadError retry max 3 times, give up.
+2026-12-15 09:28:22,096 - [RuntimeEngine] - ERROR: 处理请求失败: http://127.0.0.1:18766/refused.html - DownloadError: ClientConnectorError: Cannot connect to host 127.0.0.1:18766 ssl:default [Connect call failed ('127.0.0.1', 18766)]
+Traceback (most recent call last):
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/connector.py", line 1322, in _wrap_create_connection
+    sock = await aiohappyeyeballs.start_connection(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohappyeyeballs/impl.py", line 124, in start_connection
+    raise first_exception
+  File "/opt/venv/lib/python3.12/site-packages/aiohappyeyeballs/impl.py", line 75, in start_connection
+    sock = await _connect_sock(
+           ^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohappyeyeballs/impl.py", line 210, in _connect_sock
+    await loop.sock_connect(sock, address)
+  File "/usr/lib/python3.12/asyncio/selector_events.py", line 651, in sock_connect
+    return await fut
+           ^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/selector_events.py", line 691, in _sock_connect_cb
+    raise OSError(err, f'Connect call failed {address}')
+ConnectionRefusedError: [Errno 61] Connect call failed ('127.0.0.1', 18766)
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/_http_base.py", line 75, in wrapper
+    return await download(self, request, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/aiohttp_downloader.py", line 264, in download
+    response = await self._run_with_absolute_timeout(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/aiohttp_downloader.py", line 327, in _run_with_absolute_timeout
+    return await coro
+           ^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/aiohttp_downloader.py", line 349, in _download_with_timeout
+    async with await self._send_request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/aiohttp_downloader.py", line 480, in _send_request
+    return await method_func(request.url, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/client.py", line 900, in _request
+    resp = await handler(req)
+           ^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/client.py", line 854, in _connect_and_send_request
+    conn = await self._connector.connect(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/connector.py", line 665, in connect
+    proto = await self._create_connection(req, traces, timeout)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/connector.py", line 1263, in _create_connection
+    _, proto = await self._create_direct_connection(req, traces, timeout)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/connector.py", line 1641, in _create_direct_connection
+    raise last_exc
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/connector.py", line 1610, in _create_direct_connection
+    transp, proto = await self._wrap_create_connection(
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/aiohttp/connector.py", line 1345, in _wrap_create_connection
+    raise client_error(req.connection_key, exc) from exc
+aiohttp.client_exceptions.ClientConnectorError: Cannot connect to host 127.0.0.1:18766 ssl:default [Connect call failed ('127.0.0.1', 18766)]
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/core/runtime/runner.py", line 87, in run
+    outputs = await engine._fetch(request)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/core/runtime/engine.py", line 242, in _fetch
+    return await self.runner.fetch(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/core/runtime/runner.py", line 50, in fetch
+    response = await engine.downloader.fetch(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/__init__.py", line 298, in fetch
+    response = await self.middleware.download(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 307, in download
+    result = await self._download(request)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 328, in _download
+    return await self._handle_request_result(response)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 420, in _handle_request_result
+    return await self._download(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 328, in _download
+    return await self._handle_request_result(response)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 420, in _handle_request_result
+    return await self._download(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 328, in _download
+    return await self._handle_request_result(response)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 420, in _handle_request_result
+    return await self._download(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 317, in _download
+    response = await self._try_fetch(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 349, in _try_fetch
+    return await self._process_exception(request, exp)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 297, in _process_exception
+    raise exp
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 335, in _try_fetch
+    return await self._process_request(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/middleware/middleware_manager.py", line 233, in _process_request
+    return await download_fn(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/hybrid_downloader.py", line 236, in download
+    return await downloader.download(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.12/site-packages/crawlo/downloader/_http_base.py", line 82, in wrapper
+    raise wrapped from exc
+crawlo.http.exceptions.DownloadError: ClientConnectorError: Cannot connect to host 127.0.0.1:18766 ssl:default [Connect call failed ('127.0.0.1', 18766)]
+2026-12-15 09:28:22,104 - [RuntimeEngine] - INFO: All requests finished, preparing to exit
+2026-12-15 09:28:22,104 - [MiddlewareManager] - INFO: MiddlewareManager closed
+2026-12-15 09:28:22,105 - [JsonLinesPipeline] - INFO: JSON Lines file closed: output/demo.jsonl (11 items)
+2026-12-15 09:28:22,105 - [JsonLinesPipeline] - INFO: 文件已同步关闭: output/demo.jsonl
+2026-12-15 09:28:22,105 - [JsonLinesPipeline] - INFO: 资源清理完成: 成功 1 个, 失败 0 个
+2026-12-15 09:28:22,106 - [Scheduler] - INFO: Filtered 1 duplicate request(s) in total
+2026-12-15 09:28:22,110 - [StatsCollector] - INFO: demo stats: 
+{'MemoryFilter/filtered_count': 1,
+ 'concurrency_limit': 8,
+ 'concurrency_utilization': 50.0,
+ 'dedup/cleanup_count': 1,
+ 'dedup/new_count': 11,
+ 'dedup/process_time': 0.0,
+ 'download_error/DownloadError': 4,
+ 'downloader/exception_count': 1,
+ 'downloader/exception_type_count/DownloadError': 1,
+ 'downloader/failed_urls_count': 1,
+ 'elapsed_time': '10.11s',
+ 'end_time': '2026-12-15 09:28:22',
+ 'filter/duplicate_rps': 0.0,
+ 'item_successful_count': 11,
+ 'items_per_minute': 65.3,
+ 'json_pipeline/items_written': 11,
+ 'max_concurrent_seen': 4,
+ 'pages_per_minute': 65.3,
+ 'queue/backlog': 0,
+ 'queue/pending_count': 0,
+ 'queue_size': 0,
+ 'reason': 'finished',
+ 'request_ignore_count': 6,
+ 'request_ignore_count/domain/127.0.0.1:18765': 6,
+ 'request_ignore_count/reason/response filtered: 状态码 404 不在允许列表中 - 404': 6,
+ 'request_ignore_count/status_code/404': 6,
+ 'request_scheduler_count': 12,
+ 'resource/eventloop_lag_ms_p50': 0.08,
+ 'resource/eventloop_lag_ms_p95': 0.22,
+ 'resource/eventloop_lag_ms_p99': 0.25,
+ 'response_received_count': 11,
+ 'response_status_code/2xx': 5,
+ 'response_status_code/4xx': 6,
+ 'response_status_code/error_count': 6,
+ 'response_status_code/success_count': 5,
+ 'response_total_bytes': 2505,
+ 'retry_count': 3,
+ 'spider_exceptions/ValueError': 1,
+ 'spider_exceptions/count': 1,
+ 'spider_name': 'demo',
+ 'start_time': '2026-12-15 09:28:12'}
+2026-12-15 09:28:22,110 - [HealthCheckExtension] - WARNING: Health check report: {'runtime_seconds': 9.45, 'total_requests': 12, 'total_responses': 11, 'requests_per_second': 1.27, 'responses_per_second': 1.16, 'error_responses': 6, 'error_rate': '54.55%'}
+
+╭──────────────────────────────────── 完成 ────────────────────────────────────╮
+│ 爬虫 'demo' 运行完成！                                                       │
+╰──────────────────────────────────────────────────────────────────────────────╯

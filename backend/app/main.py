@@ -87,7 +87,7 @@ Crawlo 爬虫框架管理平台，提供爬虫项目全生命周期管理能力�
 - **项目管理**: 项目CRUD、版本管理、代码上传
 - **爬虫管理**: 爬虫CRUD、代码文件管理、运行/停止
 - **部署执行**: 本地进程 / SSH 远程节点 / Docker
-- **任务管理**: 任务实例、状态、日志、WebSocket 实时推送
+- **任务管理**: 运行（run）、状态、日志（LogStore）、SSE 实时事件流
 
 ### 认证方式
 使用 JWT Bearer Token 认证，在请求头中添加:
@@ -217,9 +217,10 @@ app.include_router(audit.router, prefix=settings.API_PREFIX)
 from app.api.v1 import monitoring
 app.include_router(monitoring.router, prefix=settings.API_PREFIX)
 
-# WebSocket 路由 (不需要 prefix)
-from app.api.v1 import websocket
-app.include_router(websocket.router)
+# V3 P2：运行日志接口、SSE 事件流（取代 WebSocket /ws/tasks/{id}）与爬虫运行趋势
+from app.api.v1 import run_logs
+app.include_router(run_logs.router, prefix=settings.API_PREFIX)
+app.include_router(run_logs.spider_router, prefix=settings.API_PREFIX)
 
 # Prometheus metrics endpoint
 metrics_app = make_asgi_app()

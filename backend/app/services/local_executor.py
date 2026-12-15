@@ -285,11 +285,7 @@ class LocalSpiderProcess:
                 if self._log_file and not self._log_file.closed:
                     self._log_file.write(line)
                     self._log_file.flush()
-                try:
-                    from app.services.log_broadcaster import get_log_broadcaster
-                    get_log_broadcaster().broadcast(self.task_id, line)
-                except Exception:
-                    pass
+                # V3 P2：实时日志改为 SSE 从 LogStore 跟读（services/log_store.py），不再广播
         except (ValueError, OSError) as e:
             logger.debug(f"[{self.task_id}] stdout 读取结束: {e}")
         except Exception as e:

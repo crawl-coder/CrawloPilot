@@ -214,6 +214,17 @@ class Settings(BaseSettings):
     # 成功判定：exit_code==0 且结束原因属于该集合（逗号分隔，支持末尾 * 前缀匹配）
     AGENT_SUCCESS_REASONS: str = "finished,closespider_*"
 
+    # V3 P2 运行日志与实时推送（app/services/log_store.py、GET /runs/{id}/logs、/runs/{id}/events）
+    # 运行日志根目录：logs/{yyyymm}/run_{id}/{worker}.log。空 = {UPLOAD_DIR}/logs
+    RUN_LOG_DIR: str = ""
+    # 终态后压缩为 .log.gz（读取透明解压）；由代码包回收周期任务（run_reaper.gc_tick）执行
+    RUN_LOG_GZIP: bool = False
+    RUN_LOG_GZIP_DELAY_SECONDS: int = 600          # 运行结束超过该时长才压缩（留给 Agent 补传尾部日志）
+    RUN_LOG_RETENTION_DAYS: int = 30               # 新路径日志按月目录保留；0 关闭（旧 _task_logs 仍由 TASK_LOG_RETENTION_DAYS 管）
+    RUN_EVENTS_POLL_SECONDS: float = 1.0           # SSE 跟读日志 / 轮询运行状态的间隔
+    RUN_EVENTS_HEARTBEAT_SECONDS: float = 15.0     # SSE 心跳注释行间隔
+    RUN_EVENTS_MAX_SECONDS: int = 6 * 3600         # 单条 SSE 连接最长时长（之后客户端带游标重连）
+
     # V3 P2 服务器合并（docs/v3-refactor-plan.md 4.4、第 8 节"旧执行器"）
     # 旧执行器（SSH / Docker / 旧 Agent 节点）：3.0 beta 期间默认保留；关闭后创建运行时拒绝 node 目标
     # （POST /runs、/spiders/{id}/run、/execution/tasks、调度触发都经同一服务）。3.0 默认关闭，3.1 删除。

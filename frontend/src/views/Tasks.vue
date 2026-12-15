@@ -29,7 +29,7 @@
       <!-- 筛选 -->
       <el-form :inline="true" class="filter-form">
         <el-form-item label="爬虫">
-          <el-select v-model="filters.spider_id" placeholder="选择爬虫" clearable style="width: 200px" @change="loadTasks">
+          <el-select v-model="filters.spider_id" placeholder="选择爬虫" clearable filterable style="width: 180px" @change="onFilterChange">
             <el-option
               v-for="spider in spiders"
               :key="spider.id"
@@ -39,17 +39,31 @@
           </el-select>
         </el-form-item>
         <el-form-item label="状态">
-          <el-select v-model="filters.status" placeholder="全部" clearable style="width: 140px" @change="loadTasks">
-            <el-option label="待执行" value="pending" />
-            <el-option label="运行中" value="running" />
-            <el-option label="已暂停" value="paused" />
-            <el-option label="成功" value="success" />
-            <el-option label="失败" value="failed" />
-            <el-option label="超时" value="timeout" />
-            <el-option label="已取消" value="cancelled" />
-            <el-option label="停止中" value="stopping" />
-            <el-option label="失联" value="lost" />
+          <el-select v-model="filters.status" placeholder="全部" clearable multiple collapse-tags collapse-tags-tooltip
+                     style="width: 180px" @change="onFilterChange">
+            <el-option v-for="(v, k) in TASK_STATUS_MAP" :key="k" :label="v.text" :value="k" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="触发">
+          <el-select v-model="filters.trigger" placeholder="全部" clearable style="width: 110px" @change="onFilterChange">
+            <el-option v-for="(v, k) in TRIGGER_MAP" :key="k" :label="v" :value="k" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="服务器">
+          <el-select v-model="filters.server_id" placeholder="全部" clearable filterable style="width: 160px" @change="onFilterChange">
+            <el-option v-for="s in servers" :key="s.id" :label="s.name" :value="s.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="创建时间">
+          <el-date-picker
+            v-model="filters.range"
+            type="datetimerange"
+            range-separator="至"
+            start-placeholder="开始"
+            end-placeholder="结束"
+            style="width: 340px"
+            @change="onFilterChange"
+          />
         </el-form-item>
         <el-form-item>
           <el-button @click="handleReset">重置</el-button>
@@ -78,28 +92,39 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="服务器 / 节点" min-width="160">
+        <el-table-column label="服务器" min-width="150">
           <template #default="{ row }">
             <template v-if="row.server_name || row.server_id">
               <el-tag size="small" type="primary" effect="plain">{{ row.server_name || `#${row.server_id}` }}</el-tag>
-              <el-tag v-if="row.node_id" size="small" type="info" style="margin-left: 4px">{{ row.node_name || '旧通道' }}</el-tag>
             </template>
-            <template v-else-if="row.target && row.target.labels">
-              <span class="cell-sub">待领取 · 标签 {{ Object.entries(row.target.labels).map(([k, v]) => `${k}=${v}`).join(', ') }}</span>
-            </template>
-            <template v-else-if="row.target && row.target.any">
-              <span class="cell-sub">待领取 · 任意服务器</span>
-            </template>
-            <template v-else-if="row.worker_node">
-              <span class="cell-main">{{ row.worker_node }}</span>
-            </template>
-            <template v-else-if="row.node_name">
-              <el-tag size="small" type="info">{{ row.node_name }}</el-tag>
-              <el-tag v-if="row.deploy_mode === 'ssh'" size="small" type="warning" style="margin-left: 4px">SSH</el-tag>
-              <el-tag v-else-if="row.deploy_mode" size="small" type="success" style="margin-left: 4px">{{ row.deploy_mode }}</el-tag>
-              <div v-if="row.container_id" class="cell-sub mono">{{ row.container_id.substring(0, 12) }}</div>
-            </template>
+            <span v-else-if="row.target && row.target.labels" class="cell-sub">
+              待领取 · 标签 {{ Object.entries(row.target.labels).map(([k, v]) => `${k}=${v}`).join(', ') }}
+            </span>
+            <span v-else-if="row.target && row.target.any" class="cell-sub">待领取 · 任意服务器</span>
+            <el-tag v-else-if="row.node_name" size="small" type="info">{{ row.node_name }}（旧通道）</el-tag>
             <span v-else class="cell-sub">本机</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="触发" width="70">
+          <template #default="{ row }">
+            <span class="cell-main">{{ triggerText(row.trigger) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="尝试" width="60" align="center">
+          <template #default="{ row }">
+            <span class="mono" :class="{ 'retry-attempt': row.attempt > 1 }">{{ row.attempt || 1 }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="结束原因" min-width="140" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span v-if="row.finish_reason" class="cell-main">{{ row.finish_reason }}</span>
+            <el-tag v-if="row.failure_class" size="small" type="danger" effect="plain" style="margin-left: 4px">{{ row.failure_class }}</el-tag>
+            <span v-if="!row.finish_reason && !row.failure_class" class="cell-sub">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="条目" width="80" align="right">
+          <template #default="{ row }">
+            <span class="mono">{{ row.items ?? 0 }}</span>
           </template>
         </el-table-column>
         <el-table-column label="执行时长" width="100" align="right">
@@ -121,7 +146,7 @@
           <template #default="{ row }">
             <div style="display: flex; gap: 4px; white-space: nowrap">
               <el-button
-                v-if="row.status === 'running'"
+                v-if="row.status === 'running' && canRun(row)"
                 size="small"
                 type="warning"
                 plain
@@ -131,7 +156,7 @@
                 暂停
               </el-button>
               <el-button
-                v-if="row.status === 'paused'"
+                v-if="row.status === 'paused' && canRun(row)"
                 size="small"
                 type="success"
                 plain
@@ -141,6 +166,7 @@
                 恢复
               </el-button>
               <el-button
+                v-if="canRun(row)"
                 size="small"
                 type="danger"
                 :disabled="!['running', 'pending', 'paused'].includes(row.status)"
@@ -150,6 +176,7 @@
                 停止
               </el-button>
               <el-button
+                v-if="canRun(row)"
                 size="small"
                 type="primary"
                 plain
@@ -166,6 +193,7 @@
                 日志
               </el-button>
               <el-button
+                v-if="userStore.can('task:delete', row.team_id ?? undefined)"
                 size="small"
                 type="danger"
                 plain
@@ -192,21 +220,6 @@
       />
     </el-card>
 
-    <!-- 日志查看对话框 -->
-    <el-dialog
-      v-model="logDialogVisible"
-      :title="`任务日志 #${currentTask?.id || ''} - ${currentTask?.spider_name || ''}`"
-      width="800px"
-      destroy-on-close
-    >
-      <div class="log-container">
-        <pre class="log-content">{{ logContent || '暂无日志' }}</pre>
-      </div>
-      <template #footer>
-        <el-button @click="logDialogVisible = false">关闭</el-button>
-        <el-button type="primary" @click="refreshLogs" :loading="logRefreshing">刷新日志</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
@@ -216,9 +229,13 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Refresh } from '@element-plus/icons-vue'
-import { listTasks, stopTask, pauseTask, resumeTask, deleteTask, getTaskLogs, retryTask, getTaskStats } from '@/api/execution'
+import { stopTask, pauseTask, resumeTask, deleteTask, retryTask, getTaskStats } from '@/api/execution'
+import { listRuns } from '@/api/run'
+import { getServers } from '@/api/server'
+import { useUserStore } from '@/stores/user'
+import { TRIGGER_MAP, triggerText } from '@/utils/run'
 import { getSpiders } from '@/api/spider'
-import { getTaskStatusType as getStatusType, getTaskStatusText as getStatusText, formatDateTime as formatTime, formatDuration } from '@/utils/common'
+import { TASK_STATUS_MAP, getTaskStatusType as getStatusType, getTaskStatusText as getStatusText, formatDateTime as formatTime, formatDuration } from '@/utils/common'
 
 const loading = ref(false)
 const taskList = ref([])
@@ -246,8 +263,28 @@ const loadStats = async () => {
 
 const filters = reactive({
   spider_id: '',
-  status: ''
+  status: [],
+  trigger: '',
+  server_id: '',
+  range: null
 })
+
+const userStore = useUserStore()
+const servers = ref([])
+const canRun = (row) => userStore.can('task:run', row.team_id ?? undefined)
+
+// 本地时间 → 不带时区的 ISO（后端按北京时间的 naive 时间比较）
+const toLocalIso = (d) => {
+  if (!d) return undefined
+  const dt = d instanceof Date ? d : new Date(d)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`
+}
+
+const onFilterChange = () => {
+  pagination.page = 1
+  loadTasks()
+}
 
 const pagination = reactive({
   page: 1,
@@ -257,24 +294,23 @@ const pagination = reactive({
 
 const actionLoading = ref('')
 
-// 日志
-const logDialogVisible = ref(false)
-const logRefreshing = ref(false)
-const currentTask = ref(null)
-const logContent = ref('')
-
 const loadTasks = async () => {
   loading.value = true
   try {
+    const [from, to] = filters.range || []
     const params = {
       spider_id: filters.spider_id || undefined,
-      status: filters.status || undefined,
+      status: filters.status && filters.status.length ? filters.status.join(',') : undefined,
+      trigger: filters.trigger || undefined,
+      server_id: filters.server_id || undefined,
+      created_from: toLocalIso(from),
+      created_to: toLocalIso(to),
       limit: pagination.pageSize,
-      offset: (pagination.page - 1) * pagination.pageSize
+      skip: (pagination.page - 1) * pagination.pageSize
     }
-    const res = await listTasks(params)
-    taskList.value = Array.isArray(res) ? res : (res.items || [])
-    pagination.total = res.total || (Array.isArray(res) ? res.length : 0)
+    const res = await listRuns(params)
+    taskList.value = res.items || []
+    pagination.total = res.total || 0
   } catch (error) {
     notifyError(error, '加载任务列表失败')
   } finally {
@@ -291,6 +327,15 @@ const loadSpiders = async () => {
   }
 }
 
+const loadServers = async () => {
+  try {
+    const res = await getServers({ limit: 200 }, { silent: true })
+    servers.value = Array.isArray(res) ? res : (res.items || [])
+  } catch (error) {
+    // 无权限或加载失败时服务器筛选为空
+  }
+}
+
 const refreshAll = () => {
   loadTasks()
   loadStats()
@@ -298,7 +343,10 @@ const refreshAll = () => {
 
 const handleReset = () => {
   filters.spider_id = ''
-  filters.status = ''
+  filters.status = []
+  filters.trigger = ''
+  filters.server_id = ''
+  filters.range = null
   pagination.page = 1
   loadTasks()
 }
@@ -386,24 +434,9 @@ const handleDeleteTask = async (row) => {
   }
 }
 
-// 查看日志
-const handleViewLogs = async (row) => {
-  currentTask.value = row
-  logDialogVisible.value = true
-  await refreshLogs()
-}
-
-const refreshLogs = async () => {
-  if (!currentTask.value) return
-  logRefreshing.value = true
-  try {
-    const res = await getTaskLogs(currentTask.value.id, 200)
-    logContent.value = res.logs || '暂无日志'
-  } catch (error) {
-    logContent.value = '加载日志失败'
-  } finally {
-    logRefreshing.value = false
-  }
+// 查看日志：进入详情页的日志分区
+const handleViewLogs = (row) => {
+  router.push({ path: `/tasks/${row.id}`, query: { tab: 'logs' } })
 }
 
 const handleViewDetail = (row) => {
@@ -436,6 +469,7 @@ watch(autoRefresh, (enabled) => {
 onMounted(() => {
   loadTasks()
   loadSpiders()
+  loadServers()
   loadStats()
   startAutoRefresh()
 })
@@ -552,21 +586,8 @@ onUnmounted(() => {
   text-decoration: underline;
 }
 
-.log-container {
-  max-height: 500px;
-  overflow-y: auto;
-  background: var(--cp-terminal-bg);
-  padding: var(--cp-space-md);
-  border-radius: var(--cp-radius-sm);
-}
-
-.log-content {
-  color: var(--cp-terminal-text);
-  font-family: 'SF Mono', Menlo, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.5;
-  margin: 0;
-  white-space: pre-wrap;
-  word-wrap: break-word;
+.retry-attempt {
+  color: var(--cp-warning);
+  font-weight: 600;
 }
 </style>

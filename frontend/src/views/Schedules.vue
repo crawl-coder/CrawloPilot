@@ -16,7 +16,7 @@
         <el-button type="primary" :loading="loading" @click="loadSchedules">
           <el-icon><Refresh /></el-icon>&nbsp;刷新
         </el-button>
-        <el-button type="success" @click="openCreate">
+        <el-button v-if="canWriteAny" type="success" @click="openCreate">
           <el-icon><Plus /></el-icon>&nbsp;新建定时任务
         </el-button>
       </div>
@@ -85,6 +85,7 @@
           <template #default="{ row }">
             <el-switch
               :model-value="row.enabled"
+              :disabled="!canWrite(row)"
               :loading="togglingId === row.id"
               @change="toggle(row)"
             />
@@ -94,13 +95,15 @@
         <el-table-column label="操作" width="240" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
-              <el-button size="small" @click="openEdit(row)">编辑</el-button>
-              <el-button size="small" type="success" plain @click="runNow(row)">
-                运行
-              </el-button>
-              <el-button size="small" type="danger" plain @click="remove(row)">
-                删除
-              </el-button>
+              <template v-if="canWrite(row)">
+                <el-button size="small" @click="openEdit(row)">编辑</el-button>
+                <el-button size="small" type="success" plain @click="runNow(row)">
+                  运行
+                </el-button>
+                <el-button size="small" type="danger" plain @click="remove(row)">
+                  删除
+                </el-button>
+              </template>
               <el-button size="small" @click="showHistory(row)">历史</el-button>
             </div>
           </template>
@@ -242,6 +245,11 @@ import {
   runScheduleNow, deleteSchedule, getScheduleHistory
 } from '@/api/schedule'
 import { formatDateTime } from '@/utils/common'
+
+// 按权限隐藏写操作（界面提示；真正的鉴权在后端）。调度没有返回 team_id 时按当前团队判断
+const userStore = useUserStore()
+const canWrite = (row) => userStore.can('schedule:write', row?.team_id ?? undefined)
+const canWriteAny = computed(() => userStore.can('schedule:write'))
 import { getSpiders } from '@/api/spider'
 import { getNodes } from '@/api/node'
 import { getProjects } from '@/api/project'

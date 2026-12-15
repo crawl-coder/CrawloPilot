@@ -232,7 +232,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # Vue3 前端（nginx：静态文件 + 反向代理 /api/ 与 /ws/）
+  # Vue3 前端（nginx：静态文件 + 反向代理 /api/，含运行事件 SSE）
   frontend:
     build:
       context: ./frontend

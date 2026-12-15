@@ -125,3 +125,42 @@ def tail_text(text: str, tail: int, predicate: Optional[LinePredicate] = None) -
     if predicate is not None:
         lines = [ln for ln in lines if predicate(ln)]
     return lines[-tail:] if tail > 0 else []
+
+
+# ==================== V3 P2：走 LogStore 读取（新路径 + 旧路径只读兼容） ====================
+
+def read_run_tail(run_id, tail: int = 100, predicate: Optional[LinePredicate] = None,
+                  created_at=None, max_scan: int = 50000) -> List[str]:
+    """从 LogStore 倒读：返回最后 ``tail`` 条满足 predicate 的行（过滤先于截取）。"""
+    from app.services.log_query import query_logs
+    from app.services.log_store import get_log_store
+
+    if tail <= 0:
+        return []
+    store = get_log_store()
+    found: List[str] = []
+    offset = None
+    scanned = 0
+    while len(found) < tail and scanned < max_scan:
+        page = query_logs(store, int(run_id), created_at=created_at, offset=offset, direction="backward",
+                          limit=max(tail, 200), final=True)
+        lines = page["lines"]
+        if not lines:
+            break
+        scanned += len(lines)
+        for ln in reversed(lines):
+            text = ln["text"]
+            if predicate is None or predicate(text):
+                found.append(text)
+                if len(found) >= tail:
+                    break
+        if page["bof"]:
+            break
+        offset = page["start_offset"]
+    found.reverse()
+    return found
+
+
+def read_run_lines(run_id, limit: int = 2000, created_at=None) -> List[str]:
+    """取运行时日志的最后 limit 行（旧执行器运行的指标解析用）"""
+    return read_run_tail(run_id, limit, None, created_at)

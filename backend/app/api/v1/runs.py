@@ -272,6 +272,18 @@ def _detail(db: Session, run_id: int) -> dict:
                      "exit_code": w.exit_code, "last_heartbeat_at": _iso(w.last_heartbeat_at),
                      "log_bytes": w.log_bytes} for w in workers],
     })
+    # V3 P2：结构化指标视图（Crawlo 1.8 统计记录 / 旧执行器解析）、与上次成功运行的对比、时间线
+    from app.services.run_metrics import build_metrics, compare_with_previous, timeline
+    log_text = None
+    if not run.stats:
+        try:
+            from app.services.task_logs import read_run_lines
+            log_text = "\n".join(read_run_lines(run.id, 500, run.created_at))
+        except Exception:
+            log_text = None
+    data["metrics"] = build_metrics(run, log_text)
+    data["compare"] = compare_with_previous(db, run)
+    data["timeline"] = timeline(run)
     return data
 
 

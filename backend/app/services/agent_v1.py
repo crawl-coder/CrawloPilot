@@ -305,7 +305,8 @@ def _ensure_worker(db, run: TaskInstance, server_id: int) -> RunWorker:
         w = RunWorker(run_id=run.id, worker_id="w0", status=_status(run.status).value)
         db.add(w)
     w.server_id = server_id
-    w.log_path = f"_task_logs/task_{run.id}.log"
+    from app.services.log_store import get_log_store
+    w.log_path = get_log_store().relative_path(run.id, w.worker_id or "w0", created_at=run.created_at)
     w.missing_reports = 0
     w.command_ack = None
     return w
@@ -1027,8 +1028,9 @@ def _log_lock(run_id: int) -> threading.Lock:
 
 
 def append_logs(db, server_id: int, run_id: int, attempt: int, offset: int, body: bytes) -> dict:
-    """按字节 offset 幂等追加（协议文档 8.4）。logical offset 存 run_worker.log_bytes（含截断后丢弃的部分）。"""
-    from app.services.task_logs import task_log_path
+    """按字节 offset 幂等追加（协议文档 8.4）。逻辑 offset 存 run_worker.log_bytes（含截断后丢弃的部分）。
+    实际存储走 LogStore（services/log_store.py）。"""
+    from app.services.log_store import LogOffsetError, get_log_store
 
     run = owned_run(db, server_id, run_id)
     if attempt != (run.attempt or 1):
@@ -1038,42 +1040,36 @@ def append_logs(db, server_id: int, run_id: int, attempt: int, offset: int, body
         raise AgentError(413, "log_chunk_too_large", f"单次最多 {settings.AGENT_LOG_CHUNK_MAX_BYTES} 字节",
                          max_bytes=settings.AGENT_LOG_CHUNK_MAX_BYTES)
     limit = int(settings.AGENT_RUN_LOG_MAX_BYTES)
-    path = task_log_path(run.id)
+    store = get_log_store()
     with _log_lock(run.id):
         w = _worker(db, run.id) or _ensure_worker(db, run, server_id)
         db.flush()
+        worker = w.worker_id or "w0"
         current = w.log_bytes
         if current is None:
-            current = path.stat().st_size if path.exists() else 0
+            current = store.size(run.id, worker, created_at=run.created_at)
         current = int(current)
         if offset > current:
             db.rollback()
             raise AgentError(409, "log_offset_mismatch", f"offset {offset} 超过已接收的 {current} 字节",
                              expected_offset=current)
-        skip = current - offset
-        data = body[skip:] if skip < len(body) else b""
-        truncated = current > limit
-        if data:
-            room = max(0, limit - current)
-            write = data[:room]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path, "ab") as f:
-                if write:
-                    f.write(write)
-                if len(write) < len(data) and current <= limit:
-                    # 第一次丢弃内容时写一次截断标记
-                    f.write(TRUNCATED_MARKER.format(limit=limit).encode("utf-8"))
-            new = current + len(data)
+        try:
+            result = store.append(run.id, worker, offset, body, received=current, created_at=run.created_at)
+        except LogOffsetError as e:
+            db.rollback()
+            raise AgentError(409, "log_offset_mismatch", f"offset {offset} 超过已接收的 {e.expected} 字节",
+                             expected_offset=e.expected)
+        new = result.next_offset
+        if new != current:
             res = db.execute(update(RunWorker).where(RunWorker.id == w.id)
                              .values(log_bytes=new).execution_options(synchronize_session=False))
             db.commit()
             if not res.rowcount:  # pragma: no cover
                 raise AgentError(409, "log_offset_mismatch", "并发写入冲突，请重试", expected_offset=current)
-            current = new
-            truncated = current > limit
         else:
             db.commit()
-    return {"next_offset": current, "truncated": truncated}
+        truncated = result.truncated or new > limit
+    return {"next_offset": new, "truncated": truncated}
 
 
 # ==================== 代码包 ====================

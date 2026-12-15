@@ -38,7 +38,6 @@ from app.models import DeployMode, RunEvent, RunWorker, Server, Spider, TaskInst
 from app.services import agent_v1 as svc
 from app.services import code_revision as revisions
 from app.services import crawlo_command
-from app.services.task_logs import task_log_path
 from app.core.time_utils import cn_now
 
 S = TaskStatus
@@ -496,10 +495,16 @@ def e2e(live_backend, make_spider, upload_dir, db_session, seed, tmp_path):
     shutil.rmtree(data_dir, ignore_errors=True)
 
 
+def _log_bytes(rid: int) -> bytes:
+    """服务端保存的日志（LogStore 新路径；旧路径只读兼容）"""
+    from app.services.log_store import get_log_store
+    return get_log_store().read(rid, "w0", 0, 1 << 30)
+
+
 def _assert_log_complete(e2e, rid):
     """服务端日志文件 = 本地 output.log（按 offset 完整上传、无重复无空洞）"""
     local = (e2e.run_dir(rid) / "output.log").read_bytes()
-    remote = task_log_path(rid).read_bytes()
+    remote = _log_bytes(rid)
     assert remote == local, (len(remote), len(local))
     w = SessionLocal()
     try:
@@ -789,5 +794,5 @@ def test_e2e_kill_runs_when_control_plane_cancelled(e2e):
     e2e.wait_agent(proc)
     assert len(_events(rid)) == n_events  # 不再发事件
     assert not e2e.run_dir(rid).exists()
-    assert b"tick 1" in task_log_path(rid).read_bytes()
+    assert b"tick 1" in _log_bytes(rid)
     assert _get(TaskInstance, rid).status == S.CANCELLED

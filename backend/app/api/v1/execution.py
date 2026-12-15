@@ -55,6 +55,14 @@ def _mode_value(task) -> str:
 MAX_LOG_TAIL = 10000
 
 
+def _has_store_logs(task) -> bool:
+    from app.services.log_store import get_log_store
+    try:
+        return bool(get_log_store().workers(task.id, created_at=task.created_at))
+    except Exception:
+        return False
+
+
 @router.post("/tasks", response_model=TaskResponse)
 @audit_action("task.run", "task")
 async def create_and_execute_task(
@@ -310,7 +318,7 @@ async def get_task_logs(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    from app.services.task_logs import make_line_filter, read_tail_lines, tail_text, task_log_path
+    from app.services.task_logs import make_line_filter, read_run_tail, tail_text, task_log_path
 
     tail = max(1, min(int(tail or 100), MAX_LOG_TAIL))
     predicate = make_line_filter(level, since)
@@ -318,9 +326,9 @@ async def get_task_logs(
     log_path = task_log_path(task.id)
     lines = []
 
-    if mode != 'ssh' and log_path.exists():
-        # 本地 / Agent / 已结束的 Docker 任务：读落盘文件尾部（先过滤再取末尾 N 行，不整读）
-        lines = await asyncio.to_thread(read_tail_lines, log_path, tail, predicate)
+    if mode != 'ssh' and (log_path.exists() or _has_store_logs(task)):
+        # 本地 / Agent / 已结束的 Docker 任务：LogStore（新路径 + 旧路径兼容）倒读，过滤先于截取
+        lines = await asyncio.to_thread(read_run_tail, task.id, tail, predicate, task.created_at)
     elif _is_remote_mode(task):
         # 运行中的 SSH / Docker 任务：日志在远端，过滤时多取一些再截取
         fetch = tail if predicate is None else min(tail * 20, MAX_LOG_TAIL * 2)

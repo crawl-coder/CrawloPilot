@@ -283,8 +283,12 @@ def test_websocket_accepts_api_token(client, user_token, make_spider, db_session
     db_session.add(task)
     db_session.commit()
     plain = _create_token(client, user_token, scopes=["task:read"])["token"]
-    with client.websocket_connect(f"/ws/tasks/{task.id}?token={plain}") as ws:
-        assert ws.receive_json()["type"] == "status"
+    with client.stream("GET", f"{API}/runs/{task.id}/events", headers=auth(plain)) as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+    assert "event: status" in body and "event: end" in body
+    # 旧的 WebSocket 端点已删除
+    assert client.get("/ws/tasks/1").status_code == 404
 
 
 def test_admin_token_management(client, admin_token, user_token, seed):

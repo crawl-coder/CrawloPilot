@@ -395,9 +395,12 @@ def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_
         cpu_limit=cpu_limit,
         distribution_mode="standalone",
     )
+    from app.services.log_store import get_log_store
+
     task_service._guarded_insert(db, spider, run)
     db.add(RunWorker(run_id=run.id, server_id=server.id if server else None, worker_id="w0",
-                     status=S.PENDING.value, log_path=f"_task_logs/task_{run.id}.log"))
+                     status=S.PENDING.value,
+                     log_path=get_log_store().relative_path(run.id, "w0", run.created_at)))
     db.commit()
     db.refresh(run)
     task_service._update_spider_run_stats(db, spider)
