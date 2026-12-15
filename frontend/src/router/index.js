@@ -52,7 +52,7 @@ const routes = [
       {
         path: 'nodes',
         name: 'Nodes',
-        meta: { title: '节点管理', perm: 'platform:nodes' },
+        meta: { title: '服务器', perm: 'platform:nodes' },
         component: () => import('@/views/Nodes.vue')
       },
       {

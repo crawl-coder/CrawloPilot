@@ -39,7 +39,7 @@
 
         <el-menu-item v-if="userStore.canAny('platform:nodes')" index="/nodes">
           <el-icon><Monitor /></el-icon>
-          <span>节点管理</span>
+          <span>服务器</span>
         </el-menu-item>
 
         <el-menu-item v-if="userStore.canAny('alert:read')" index="/alerts/records">

@@ -229,7 +229,9 @@ async def agent_heartbeat(
     node = _validate_agent(db, data.node_id, token or "")
     node.last_heartbeat = cn_now()
     node.agent_status = "online"
-    node.status = NodeStatus.ONLINE
+    # N3：维护 / 排空是人设状态，心跳不覆盖
+    if node.status not in (NodeStatus.MAINTENANCE, NodeStatus.DRAINING):
+        node.status = NodeStatus.ONLINE
     if data.cpu_usage is not None:
         node.cpu_usage = data.cpu_usage
     if data.memory_usage is not None:

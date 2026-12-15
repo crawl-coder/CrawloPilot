@@ -275,64 +275,8 @@
       </template>
     </el-dialog>
 
-    <!-- 运行爬虫对话框 -->
-    <el-dialog v-model="showRunDialog" title="运行爬虫" width="560px">
-      <el-form label-width="100px">
-        <el-form-item label="运行模式">
-          <el-radio-group v-model="runForm.mode">
-            <el-radio label="local">本地运行</el-radio>
-            <el-radio label="node">部署到节点</el-radio>
-          </el-radio-group>
-        </el-form-item>
-        <el-form-item label="目标节点" v-if="runForm.mode === 'node'">
-          <el-select v-model="runForm.nodeId" placeholder="请选择节点" style="width: 100%" :loading="nodesLoading">
-            <el-option
-              v-for="node in availableNodes"
-              :key="node.id"
-              :label="`${node.name} (${node.ssh_host || node.host}:${node.ssh_port || node.port})`"
-              :value="node.id"
-            >
-              <span>{{ node.name }}</span>
-              <el-tag 
-                :type="node.status === 'online' ? 'success' : 'danger'" 
-                size="small" 
-                style="margin-left: 8px"
-              >
-                {{ node.status === 'online' ? '在线' : '离线' }}
-              </el-tag>
-              <el-tag size="small" style="margin-left: 4px">
-                {{ node.connect_type === 'ssh' ? 'SSH' : node.connect_type }}
-              </el-tag>
-            </el-option>
-          </el-select>
-          <div v-if="availableNodes.length === 0" style="color: #909399; font-size: 12px; margin-top: 4px">
-            暂无可用节点，请先添加节点
-          </div>
-        </el-form-item>
-        <el-form-item label="部署信息" v-if="runForm.mode === 'node' && selectedNode">
-          <div style="font-size: 13px; line-height: 1.8">
-            <div><strong>主机:</strong> {{ selectedNode.ssh_host || selectedNode.host }}</div>
-            <div><strong>端口:</strong> {{ selectedNode.ssh_port || selectedNode.port }}</div>
-            <div><strong>连接方式:</strong> {{ selectedNode.connect_type }}</div>
-          </div>
-        </el-form-item>
-        <el-form-item label="命令行参数">
-          <el-input v-model="runForm.args" placeholder='如 -a start_date=2026-08-01（追加到启动命令末尾）' />
-        </el-form-item>
-        <el-form-item label="环境变量">
-          <el-input
-            v-model="runForm.envText"
-            type="textarea"
-            :rows="3"
-            placeholder="每行一个 KEY=VALUE，例如：&#10;START_DATE=2026-08-01"
-          />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="showRunDialog = false">取消</el-button>
-        <el-button type="primary" @click="confirmRun" :loading="running">确认运行</el-button>
-      </template>
-    </el-dialog>
+    <!-- 运行爬虫对话框（V3 P2：目标 = 服务器 / 标签 / 任意；settings / spider_args 键值表格；超时） -->
+    <RunDialog v-model="showRunDialog" :spider="spider" @started="onRunStarted" />
 
     <!-- Git 提交对话框 -->
     <el-dialog v-model="commitDialogVisible" title="提交改动" width="520px" @open="commitMessage = ''">
@@ -399,12 +343,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Refresh, Folder, Document, More, Back, VideoPlay, Delete, Edit, View, Check, Share, ArrowDown, EditPen, Top, Bottom } from '@element-plus/icons-vue'
-import { getSpider, runSpider, deleteSpider, getSpiderFileTree, getSpiderFileContent, saveSpiderFileContent, createSpiderFileOrDir, deleteSpiderFileOrDir, getGitStatus, getGitBranches, gitCommit, gitPush, gitPull, gitCheckout } from '@/api/spider'
+import { getSpider, deleteSpider, getSpiderFileTree, getSpiderFileContent, saveSpiderFileContent, createSpiderFileOrDir, deleteSpiderFileOrDir, getGitStatus, getGitBranches, gitCommit, gitPush, gitPull, gitCheckout } from '@/api/spider'
 import SpiderFormDialog from '@/components/SpiderFormDialog.vue'
 import { listTasks, retryTask } from '@/api/execution'
 import { getSpiderStatusType as getStatusType, getSpiderStatusText as getStatusText, getSpiderTypeColor, formatDateTime as formatDate } from '@/utils/common'
 import { getTaskStatusType, getTaskStatusText } from '@/utils/common'
-import { getNodes } from '@/api/node'
+import RunDialog from '@/components/RunDialog.vue'
 // highlight.js 按需注册：只打包爬虫项目里常见的语言（全量引入约 900 KB）
 import hljs from 'highlight.js/lib/core'
 import hljsPython from 'highlight.js/lib/languages/python'
@@ -442,20 +386,8 @@ const spider = ref(null)
 const activeTab = ref('code') // 默认显示代码结构
 const running = ref(false)
 
-// 运行对话框
+// 运行对话框（RunDialog）
 const showRunDialog = ref(false)
-const nodesLoading = ref(false)
-const availableNodes = ref([])
-const runForm = reactive({
-  mode: 'local',
-  nodeId: null,
-  args: '',
-  envText: ''
-})
-const selectedNode = computed(() => {
-  if (!runForm.nodeId) return null
-  return availableNodes.value.find(n => n.id === runForm.nodeId) || null
-})
 
 // 运行记录
 const runs = ref([])
@@ -799,73 +731,15 @@ const onEditSaved = () => {
   loadSpider() // 编辑保存后刷新详情
 }
 
-const handleRun = async () => {
-  // 加载可用节点
-  try {
-    nodesLoading.value = true
-    const nodes = await getNodes({ limit: 100 })
-    if (Array.isArray(nodes)) {
-      availableNodes.value = nodes
-    } else if (nodes?.items) {
-      availableNodes.value = nodes.items
-    } else {
-      availableNodes.value = []
-    }
-  } catch (error) {
-    availableNodes.value = []
-  } finally {
-    nodesLoading.value = false
-  }
-  
-  // 打开运行对话框
-  runForm.mode = 'local'
-  runForm.nodeId = null
-  runForm.args = ''
-  runForm.envText = ''
+const handleRun = () => {
   showRunDialog.value = true
 }
 
-const confirmRun = async () => {
-  try {
-    running.value = true
-    
-    const data = {}
-    if (runForm.mode === 'node' && runForm.nodeId) {
-      data.node_id = runForm.nodeId
-    }
-    if (runForm.args.trim()) {
-      data.args = runForm.args.trim()
-    }
-    const env = {}
-    runForm.envText.split('\n').forEach((line) => {
-      const idx = line.indexOf('=')
-      if (idx > 0) {
-        const k = line.slice(0, idx).trim()
-        const v = line.slice(idx + 1).trim()
-        if (k) env[k] = v
-      }
-    })
-    if (Object.keys(env).length > 0) {
-      data.env = env
-    }
-    
-    const res = await runSpider(spiderId, data)
-    ElMessage.success('爬虫运行指令已发送')
-    showRunDialog.value = false
-    
-    // 刷新爬虫信息
-    await loadSpider()
-
-    // 跳转到任务详情，形成「运行 → 执行详情」闭环
-    if (res?.task_id) {
-      router.push(`/tasks/${res.task_id}`)
-    }
-  } catch (error) {
-    if (error !== 'cancel') {
-      notifyError(error, '运行失败')
-    }
-  } finally {
-    running.value = false
+// 运行已创建：刷新爬虫信息并跳转到任务详情，形成「运行 → 执行详情」闭环
+const onRunStarted = async (res) => {
+  await loadSpider()
+  if (res?.id) {
+    router.push(`/tasks/${res.id}`)
   }
 }
 

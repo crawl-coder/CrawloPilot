@@ -372,7 +372,8 @@
 1. `status = PENDING` 且 `claimed_at IS NULL`（计划 5.1 的 QUEUED）；
 2. **目标匹配**：
    - `task_instance.server_id = S`（创建时指定了服务器），或
-   - `server_id IS NULL` 且 `node_id IS NULL` 且 `deploy_mode = agent`（**P2 过渡规则**：未指定目标的 Agent 模式运行，任意符合条件的 v1 服务器都可领取）。
+   - `server_id IS NULL` 且 `node_id IS NULL` 且 `deploy_mode = agent`（未指定服务器的 Agent 模式运行：`POST /api/v1/runs` 的 `{"any": true}` / `{"labels": {...}}` 目标），且
+     `task_instance.target` 若为 `{"labels": {...}}`，服务器 `labels` 必须包含全部键值（值按字符串比较，`agent_v1.target_matches`，在 Python 侧判断）。
    绑定了旧 `node_id` 的运行留给旧 Agent（`/api/v1/nodes/agent/tasks`），v1 不领取；本地 / SSH / Docker 模式的运行也不领取。
 3. **团队可见**：`server.team_id IS NULL`（全平台共享）或 `server.team_id = run.team_id`；
 4. **能力满足**：P2 所有运行都要求运行时 `venv`；`capabilities.runtimes` 缺省视为 `["venv"]`；
@@ -726,7 +727,11 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 
 1. 两套接口**并存**。旧接口行为不变（契约由 `tests/test_agent_nodes.py`、`tests/test_runs.py` 等保证）。
 2. 旧 Agent 节点（`node.connect_type=agent`）的运行通过 `node_id` 绑定，只由旧 Agent 领取；v1 只领取 `server_id` 指向自己或未指定目标的 Agent 模式运行（6.1），两边不会抢同一个运行。
-3. 升级一台机器：管理员在对应 `server` 上生成注册令牌 → 安装 v1 Agent（enroll、hello）→ 停用旧 Agent → 之后发往该机器的运行写 `server_id`（"服务器合并"任务把 node 合并进 server 并迁移创建入口）。
+3. 升级一台机器：服务器详情里"一键安装"（经管理通道 SSH 的后台作业）或"一行安装命令" → Agent v1 enroll、hello → 勾选"停用旧 Agent"或手动 `systemctl disable --now crawlo-agent` → 运行目标改为该服务器（`POST /api/v1/runs`，`target={"server_id": n}`）。
+   迁移 `p2_merge` 已把 node 归并进 server，但**不迁移旧令牌**：旧 Agent 继续用 `node.agent_token` 走旧接口，直到停用。
+   安装布局（与 Agent 客户端的约定）：`/opt/crawlo-agent/crawlo_agent_v1.py`，systemd `crawlo-agent-v1.service`（`User=crawlo-agent`、`KillMode=process`），
+   `ExecStart=<python3> /opt/crawlo-agent/crawlo_agent_v1.py --server <URL> --state-dir /var/lib/crawlo-agent --enroll-token-file /var/lib/crawlo-agent/enroll_token`；
+   注册令牌文件 0600，Agent enroll 成功后应删除它并把节点令牌写入 state-dir（0600），命令行不出现任何令牌。
 4. 全部机器升级完成后（P2 末）删除旧接口与 `node.agent_token`。
 
 ---
@@ -737,7 +742,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 
 | # | 事项 | 当前行为 | 备选 |
 |---|---|---|---|
-| 1 | 创建运行时如何写 `server_id` / 目标（指定服务器、标签、任意） | 现有创建入口（`POST /execution/tasks`）仍只写 `node_id`；v1 运行只能由后续的 `POST /runs` / 服务器合并任务创建，测试里直接落库 | 目标字段 `target` 与标签匹配（计划 4.3、5.5） |
+| 1 | 创建运行时如何写 `server_id` / 目标（指定服务器、标签、任意） | **已定（服务器合并）**：`POST /api/v1/runs` 写 `target`；指定服务器同时写 `server_id`；标签 / 任意留空、领取时回填。旧入口与调度经同一服务 | — |
 | 2 | 结束原因缺失（无统计记录）时的成败 | 只看退出码（0 = 成功） | 严格模式：缺失即 FAILED（等 Crawlo 侧"错误时非零退出"落地后再收紧，计划第 10 节第 1、2 项） |
 | 3 | `closespider_errorcount` 是否算成功 | 按默认集合 `closespider_*` 算成功 | 从默认集合剔除（改 `AGENT_SUCCESS_REASONS`） |
 | 4 | 单机模式的 pause / resume | 服务端照常下发 pause / resume；计划决策 3 删除单机暂停 | Agent 对单机运行确认指令但不暂停、不发 `paused`（运行保持 RUNNING，因已确认不再重发）；或协议增加"拒绝确认"（acks 改为对象 `{id, result: "rejected"}`） |
@@ -749,7 +754,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | 10 | 令牌轮换周期 | Agent 自行决定 | 控制响应加 `rotate_token: true` 由控制面要求轮换 |
 | 11 | 终态后日志的接收期限 | 不限 | 终态后 N 小时拒收（410） |
 | 12 | `disabled` 的效果 | 与 draining 相同（只停领取） | 拒绝 heartbeat / claim（403），并要求 Agent 停止全部运行 |
-| 13 | 管理员设置 `admin_state`（draining / disabled）、`slots_total`、`team_id` 的接口 | 只有 maintenance / recover 写 `admin_state`；其他需直接改库 | "服务器合并"任务的服务器管理接口 |
+| 13 | 管理员设置 `admin_state`（draining / disabled）、`slots_total`、`team_id` 的接口 | **已定**：`PATCH /api/v1/servers/{id}/admin`；`disabled` 时吊销节点令牌（之后 401，需要重新注册） | — |
 | 14 | 运行心跳的细粒度（如进度、当前请求数） | 无；只有服务器心跳 | 心跳 `runs[]` 增加 `progress` 字段（等 Crawlo 单机统计快照，计划第 10 节第 3 项） |
 | 15 | 版本门槛对 heartbeat 的影响 | **已定（2026-12-15）**：heartbeat 不拒绝，只标 `upgrade_required` 并置 `incompatible`；enroll、hello、claim 仍 426 | — |
 | 16 | 服务端时间时区 | UTC+8、无后缀 | 全平台改 UTC 带 `Z` 时一并修改 |

@@ -350,6 +350,11 @@ class Schedule(Base):
     spider_id = Column(BigInteger, ForeignKey("spider.id"), nullable=True)  # 存量未匹配行可能为 NULL（已禁用）
     spider_name = Column(String(128), nullable=False)
     node_id = Column(BigInteger, ForeignKey("node.id"), nullable=True)
+    # V3 P2：运行目标（与 run.target 同格式：{"server_id": n} | {"labels": {...}} | {"any": true}）。
+    # 非空时触发创建 Agent v1 运行（不经旧执行器）；为空时沿用 node_id（旧执行器 / 本地）
+    target = Column(JSON, nullable=True)
+    # 目标服务器（展示与筛选用）：target 指定服务器时等于其 server_id；旧数据经 node.server_id 回填
+    server_id = Column(BigInteger, ForeignKey("server.id", name="fk_schedule_server_id"), nullable=True, index=True)
     schedule_type = Column(Enum(ScheduleType), nullable=False)
     cron_expr = Column(String(64))
     interval_seconds = Column(Integer)
@@ -438,6 +443,11 @@ class TaskInstance(Base):
     node_id = Column(BigInteger, ForeignKey("node.id"), nullable=True)  # 部署目标节点（旧执行面）
     # V3 P2：执行该运行的服务器（Agent 协议 v1）。创建时指定 = 只能由该服务器领取；空 = 领取时回填
     server_id = Column(BigInteger, ForeignKey("server.id", name="fk_task_instance_server_id"), nullable=True, index=True)
+    # V3 P2：创建时的目标（{"server_id": n} | {"labels": {...}} | {"any": true}；旧 node 目标为空）。
+    # 领取规则见 services/agent_v1.candidate_filter / target_matches
+    target = Column(JSON, nullable=True)
+    # 服务器名称快照：服务器删除后外键置空，列表与详情仍能显示运行在哪台机器上（N6）
+    server_name = Column(String(128), nullable=True)
     spider_name = Column(String(128), nullable=True)
     # ---- 来源 ----
     trigger = Column(String(16), nullable=False, default="manual", server_default="manual")  # manual|schedule|api|retry|resume
@@ -500,6 +510,7 @@ class TaskInstance(Base):
     schedule = relationship("Schedule", back_populates="task_instances")
     spider = relationship("Spider", back_populates="task_instances")
     node = relationship("Node", back_populates="task_instances")
+    server = relationship("Server")
     revision = relationship("CodeRevision")
     workers = relationship("RunWorker", back_populates="run", cascade="all, delete-orphan")
 
@@ -754,6 +765,30 @@ class ServerAccess(Base):
     host_key_fingerprint = Column(String(128), nullable=True)
     created_at = Column(DateTime, default=cn_now)
     updated_at = Column(DateTime, default=cn_now, onupdate=cn_now)
+
+
+class ServerJob(Base):
+    """服务器管理通道上的后台作业（计划 6.4）：安装 / 升级 / 诊断 Agent v1。
+
+    由 app/services/server_jobs.py 在后台线程执行（不阻塞事件循环，修 N7）；log 为逐行追加的文本日志
+    （不含任何令牌明文）。"""
+    __tablename__ = "server_job"
+    __table_args__ = (
+        Index("ix_server_job_server_created", "server_id", "created_at"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    server_id = Column(BigInteger, ForeignKey("server.id", name="fk_server_job_server_id", ondelete="CASCADE"),
+                       nullable=False)
+    type = Column(String(16), nullable=False)  # install | upgrade | diagnose
+    status = Column(String(16), nullable=False, default="pending", server_default="pending")  # pending|running|succeeded|failed
+    params = Column(JSON, nullable=True)  # server_url、stop_legacy 等（不含令牌）
+    log = Column(Text, nullable=True)
+    message = Column(String(512), nullable=True)  # 结果摘要
+    created_by = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, default=cn_now)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
 
 
 class Node(Base):

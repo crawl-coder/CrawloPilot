@@ -1,0 +1,401 @@
+"""
+统一运行创建入口（V3 计划 6.3：`POST /runs`；4.3 的 run.target；5.5 延迟绑定）
+
+所有创建运行的地方都经 ``create_run``：
+- ``POST /api/v1/runs``（新入口）；
+- ``POST /spiders/{id}/run``、``POST /execution/tasks``（旧入口，保留一个版本作别名）；
+- 调度触发（``scheduler_service._fire_schedule``）与手动重试（``task_service.retry_run``）。
+
+目标（target）：
+
+| 写法 | 去向 |
+|---|---|
+| ``{"server_id": n}`` | 写 ``server_id``、``deploy_mode=agent``，进入 QUEUED 等该服务器的 Agent v1 领取（**不派发旧执行器**） |
+| ``{"labels": {"k": "v"}}`` | ``server_id`` 留空，``target`` 存 JSON；标签全部匹配的 v1 服务器可领取（agent_v1.target_matches） |
+| ``{"any": true}`` | ``server_id`` 留空；任意团队可见、在线、有空槽的 v1 服务器可领取 |
+| ``{"node_id": n}`` / 旧字段 ``node_id`` | 旧执行器（SSH / Docker / 旧 Agent 节点），走 ``task_service.create_and_run_task``；``LEGACY_EXECUTORS=false`` 时拒绝 |
+| 都不给（只有旧入口） | 本地执行（``LOCAL_EXECUTOR_ENABLED`` 且管理员），行为与 P1 相同 |
+
+权限：调用方先做 ``task:run``（get_spider_for_user）；这里校验目标服务器的团队可见性：
+``server.team_id`` 为空（全平台共享）或等于爬虫所属团队，否则按"服务器不存在"处理（404，不泄露存在性）。
+"""
+from __future__ import annotations
+
+import re
+import shlex
+from typing import Any, Optional
+
+from app.core.config import settings as app_settings
+from app.core.time_utils import cn_now
+from app.models import (
+    DeployMode, Project, RunWorker, Server, Spider, SpiderStatus, TaskInstance, TaskStatus,
+)
+from app.services.crawlo_command import setting_value
+
+S = TaskStatus
+
+LEGACY_DISABLED_MESSAGE = "旧执行器（节点）已关闭（LEGACY_EXECUTORS=false），请改用服务器 / 标签 / 任意目标"
+_SETTING_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_ARG_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,127}$")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_LABEL_RE = re.compile(r"^[A-Za-z0-9_.:/\-]{1,64}$")
+_MEMORY_RE = re.compile(r"^\d+(\.\d+)?[kKmMgG]?$")
+MAX_ITEMS = 100
+MAX_VALUE_LEN = 4096
+
+
+class RunCreateError(ValueError):
+    """创建运行失败（带 HTTP 状态码，路由层转换）"""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def legacy_executors_enabled() -> bool:
+    return bool(app_settings.LEGACY_EXECUTORS)
+
+
+# ==================== 校验 ====================
+
+def normalize_target(target: Any = None, node_id: Any = None) -> Optional[dict]:
+    """规范化目标。返回 {"server_id": n} | {"labels": {...}} | {"any": True} | {"node_id": n} | None（本地）。
+
+    非法时抛 RunCreateError(422)。``target`` 与旧字段 ``node_id`` 同时给出时以 target 为准。"""
+    if target in (None, {}, ""):
+        if node_id in (None, "", 0, "0"):
+            return None
+        target = {"node_id": node_id}
+    if not isinstance(target, dict):
+        raise RunCreateError("target 必须是对象：{\"server_id\": n} / {\"labels\": {...}} / {\"any\": true}", 422)
+    keys = {k for k, v in target.items() if v not in (None, False, {}, "")}
+    if len(keys) != 1:
+        raise RunCreateError("target 只能给出 server_id、labels、any、node_id 中的一个", 422)
+    kind = keys.pop()
+    value = target[kind]
+    if kind in ("server_id", "node_id"):
+        try:
+            ident = int(value)
+        except (TypeError, ValueError):
+            raise RunCreateError(f"target.{kind} 必须是整数", 422)
+        if ident <= 0:
+            raise RunCreateError(f"target.{kind} 必须是正整数", 422)
+        return {kind: ident}
+    if kind == "labels":
+        if not isinstance(value, dict) or not value:
+            raise RunCreateError("target.labels 必须是非空对象", 422)
+        if len(value) > 20:
+            raise RunCreateError("target.labels 最多 20 个", 422)
+        labels = {}
+        for k, v in value.items():
+            k, v = str(k), str(v)
+            if not _LABEL_RE.match(k) or len(v) > 128:
+                raise RunCreateError(f"标签不合法：{k}", 422)
+            labels[k] = v
+        return {"labels": labels}
+    if kind == "any":
+        if value is not True:
+            raise RunCreateError("target.any 只能为 true", 422)
+        return {"any": True}
+    raise RunCreateError(f"未知的目标类型：{kind}", 422)
+
+
+def _check_mapping(name: str, data: Optional[dict], key_re: re.Pattern, scalar_only: bool = False) -> Optional[dict]:
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise RunCreateError(f"{name} 必须是对象", 422)
+    if len(data) > MAX_ITEMS:
+        raise RunCreateError(f"{name} 最多 {MAX_ITEMS} 项", 422)
+    out = {}
+    for k, v in data.items():
+        k = str(k)
+        if not key_re.match(k):
+            raise RunCreateError(f"{name} 的键不合法：{k!r}", 422)
+        if scalar_only and isinstance(v, (dict, list)):
+            raise RunCreateError(f"{name}.{k} 必须是字符串", 422)
+        if len(setting_value(v)) > MAX_VALUE_LEN:
+            raise RunCreateError(f"{name}.{k} 的值过长（上限 {MAX_VALUE_LEN} 字符）", 422)
+        out[k] = str(v) if scalar_only else v
+    return out or None
+
+
+def check_params(settings: Optional[dict], spider_args: Optional[dict], env: Optional[dict]):
+    return (
+        _check_mapping("settings", settings, _SETTING_KEY_RE),
+        _check_mapping("spider_args", spider_args, _ARG_KEY_RE),
+        _check_mapping("env", env, _ENV_KEY_RE, scalar_only=True),
+    )
+
+
+def check_resources(resources: Optional[dict]) -> tuple:
+    """resources={"memory": "512m", "cpus": 1.5} → (memory_limit, cpu_limit)"""
+    if not resources:
+        return None, None
+    if not isinstance(resources, dict):
+        raise RunCreateError("resources 必须是对象", 422)
+    unknown = set(resources) - {"memory", "cpus"}
+    if unknown:
+        raise RunCreateError(f"resources 不支持：{', '.join(sorted(unknown))}", 422)
+    memory = resources.get("memory")
+    if memory not in (None, ""):
+        memory = str(memory).strip()
+        if not _MEMORY_RE.match(memory):
+            raise RunCreateError("resources.memory 格式如 512m / 1g", 422)
+    else:
+        memory = None
+    cpus = resources.get("cpus")
+    if cpus not in (None, ""):
+        try:
+            cpus = float(cpus)
+        except (TypeError, ValueError):
+            raise RunCreateError("resources.cpus 必须是数字", 422)
+        if cpus <= 0 or cpus > 256:
+            raise RunCreateError("resources.cpus 超出范围", 422)
+    else:
+        cpus = None
+    return memory, cpus
+
+
+def legacy_args_from(settings: Optional[dict], spider_args: Optional[dict], extra: Optional[str] = None) -> Optional[str]:
+    """旧执行器只认整串参数：结构化 settings / spider_args 转成 ``-s K=V`` / ``-a k=v``（shell 安全引用）"""
+    parts = []
+    for k, v in (settings or {}).items():
+        parts += ["-s", f"{k}={setting_value(v)}"]
+    for k, v in (spider_args or {}).items():
+        parts += ["-a", f"{k}={setting_value(v)}"]
+    text = " ".join(shlex.quote(p) for p in parts)
+    if extra:
+        text = f"{text} {extra}".strip()
+    return text or None
+
+
+def server_visible_to_team(server: Optional[Server], team_id: Optional[int]) -> bool:
+    if server is None:
+        return False
+    return server.team_id is None or (team_id is not None and int(server.team_id) == int(team_id))
+
+
+def _resolve_server(db, server_id: int, team_id: Optional[int]) -> Server:
+    server = db.get(Server, int(server_id))
+    if not server_visible_to_team(server, team_id):
+        raise RunCreateError("服务器不存在", 404)
+    state = server.admin_state or "active"
+    if state != "active":
+        raise RunCreateError(f"服务器 {server.name} 当前为 {state}，不接受新任务", 409)
+    return server
+
+
+# ==================== 创建 ====================
+
+def create_run(
+    db,
+    *,
+    spider_id: int,
+    target: Any = None,
+    node_id: Any = None,
+    settings: Optional[dict] = None,
+    spider_args: Optional[dict] = None,
+    env: Optional[dict] = None,
+    legacy_args: Optional[str] = None,
+    timeout_seconds: Optional[int] = None,
+    resources: Optional[dict] = None,
+    memory_limit: Optional[str] = None,
+    cpu_limit: Optional[float] = None,
+    use_latest_code: bool = True,
+    revision_id: Optional[int] = None,
+    actor=None,
+    trigger: Optional[str] = None,
+    schedule_id: Optional[int] = None,
+    scheduled_for=None,
+    retry_of_run_id: Optional[int] = None,
+    attempt: int = 1,
+    background_tasks=None,
+    allow_local: bool = True,
+) -> dict:
+    """创建一次运行。返回 dict（含 task_id / run_id / mode / ...，与旧 create_and_run_task 的返回兼容）。
+
+    - use_latest_code=True（默认）：把当前代码目录打包成版本（相同内容复用）；
+      False：沿用该爬虫最近一个可用版本（没有则报错）。revision_id 显式给出时优先。
+    - 失败抛 RunCreateError（带状态码）或 ValueError（400）。"""
+    from app.services import task_service
+
+    tgt = normalize_target(target, node_id)
+    settings, spider_args, env = check_params(settings, spider_args, env)
+    mem, cpus = check_resources(resources)
+    memory_limit = mem or memory_limit
+    cpu_limit = cpus if cpus is not None else cpu_limit
+    if timeout_seconds is not None:
+        try:
+            timeout_seconds = int(timeout_seconds)
+        except (TypeError, ValueError):
+            raise RunCreateError("timeout_seconds 必须是整数", 422)
+        if timeout_seconds < 0:
+            raise RunCreateError("timeout_seconds 不能为负数（0 = 不限）", 422)
+
+    if revision_id is None and not use_latest_code:
+        revision_id = _latest_revision_id(db, spider_id)
+
+    # ---- 旧执行器 / 本地：转调原服务（兼容） ----
+    if tgt is None or "node_id" in tgt:
+        if tgt is None and not allow_local:
+            raise RunCreateError("请指定运行目标 target（{\"server_id\": n} / {\"labels\": {...}} / {\"any\": true}）", 422)
+        if tgt is not None and not legacy_executors_enabled():
+            raise RunCreateError(LEGACY_DISABLED_MESSAGE, 400)
+        result = task_service.create_and_run_task(
+            db,
+            spider_id=spider_id,
+            node_id=tgt["node_id"] if tgt else None,
+            schedule_id=schedule_id,
+            scheduled_for=scheduled_for,
+            background_tasks=background_tasks,
+            memory_limit=memory_limit,
+            cpu_limit=cpu_limit,
+            task_args=legacy_args_from(settings, spider_args, legacy_args),
+            task_env=env,
+            timeout_seconds=timeout_seconds,
+            actor=actor,
+            trigger=trigger,
+            retry_of_run_id=retry_of_run_id,
+            attempt=attempt,
+            revision_id=revision_id,
+        )
+        result.setdefault("run_id", result.get("task_id"))
+        return result
+
+    return _create_v1_run(
+        db, spider_id=spider_id, target=tgt, settings=settings, spider_args=spider_args, env=env,
+        legacy_args=legacy_args, timeout_seconds=timeout_seconds, memory_limit=memory_limit, cpu_limit=cpu_limit,
+        revision_id=revision_id, actor=actor, trigger=trigger, schedule_id=schedule_id,
+        scheduled_for=scheduled_for, retry_of_run_id=retry_of_run_id, attempt=attempt,
+    )
+
+
+def _latest_revision_id(db, spider_id: int) -> int:
+    from app.models import CodeRevision
+    rev = (db.query(CodeRevision)
+           .filter(CodeRevision.spider_id == spider_id, CodeRevision.status == "ready")
+           .order_by(CodeRevision.seq.desc()).first())
+    if rev is None:
+        raise RunCreateError("该爬虫还没有代码版本，请使用最新代码运行（use_latest_code=true）", 400)
+    return rev.id
+
+
+def _create_v1_run(db, *, spider_id, target, settings, spider_args, env, legacy_args, timeout_seconds,
+                   memory_limit, cpu_limit, revision_id, actor, trigger, schedule_id, scheduled_for,
+                   retry_of_run_id, attempt) -> dict:
+    """Agent v1 运行：只落库排队（QUEUED = PENDING 且 claimed_at 为空），由 v1 Agent 领取；不派发旧执行器。"""
+    from app.services import code_revision as revisions
+    from app.services import task_service
+    from app.services.code_dir import existing_spider_code_dir
+
+    spider = db.query(Spider).filter(Spider.id == spider_id).first()
+    if not spider:
+        raise RunCreateError("爬虫不存在", 404)
+    if spider.status == SpiderStatus.DISABLED:
+        raise RunCreateError("爬虫已禁用，无法运行", 400)
+    project = db.query(Project).filter(Project.id == spider.project_id).first()
+    team_id = project.team_id if project else spider.team_id
+
+    server = None
+    if "server_id" in target:
+        server = _resolve_server(db, target["server_id"], team_id)
+
+    if revision_id is not None:
+        rev = revisions.get_revision(db, revision_id)
+        if not rev or (rev.spider_id is not None and rev.spider_id != spider.id):
+            raise RunCreateError("代码版本不存在", 400)
+        try:
+            revisions.ensure_available(rev)
+        except revisions.RevisionUnavailable as e:
+            raise RunCreateError(f"{e}，请使用最新代码运行（use_latest_code=true）", 400)
+        revisions.touch_revision(db, rev)
+        db.commit()
+    else:
+        if not existing_spider_code_dir(spider.project_id, spider.id):
+            raise RunCreateError("爬虫代码目录不存在，请先上传代码或克隆Git仓库", 400)
+        rev = revisions.snapshot_spider(db, spider, created_by=getattr(actor, "id", None))
+
+    effective_timeout = task_service.resolve_timeout(timeout_seconds, spider)
+    now = cn_now()
+    run = TaskInstance(
+        team_id=team_id,
+        project_id=spider.project_id,
+        spider_id=spider.id,
+        spider_name=spider.spider_name or spider.name,
+        schedule_id=schedule_id,
+        trigger=trigger or ("schedule" if schedule_id else "api"),
+        triggered_by=getattr(actor, "id", None),
+        scheduled_for=scheduled_for,
+        expected_run_at=scheduled_for,
+        retry_of_run_id=retry_of_run_id,
+        attempt=attempt or 1,
+        revision_id=rev.id,
+        status=S.PENDING,
+        desired_state="run",
+        queued_at=now,
+        created_at=now,
+        node_id=None,
+        server_id=server.id if server else None,
+        server_name=server.name if server else None,
+        target=target,
+        deploy_mode=DeployMode.AGENT,
+        settings=settings,
+        spider_args=spider_args,
+        env=env,
+        legacy_args=legacy_args or None,
+        timeout_seconds=effective_timeout or 0,
+        memory_limit=memory_limit,
+        cpu_limit=cpu_limit,
+        distribution_mode="standalone",
+    )
+    task_service._guarded_insert(db, spider, run)
+    db.add(RunWorker(run_id=run.id, server_id=server.id if server else None, worker_id="w0",
+                     status=S.PENDING.value, log_path=f"_task_logs/task_{run.id}.log"))
+    db.commit()
+    db.refresh(run)
+    task_service._update_spider_run_stats(db, spider)
+    return {
+        "message": (f"任务已排队，等待服务器 {server.name} 的 Agent 领取" if server
+                    else "任务已排队，等待匹配的服务器 Agent 领取"),
+        "task_id": run.id,
+        "run_id": run.id,
+        "spider_id": spider.id,
+        "mode": "agent",
+        "target": target,
+        "server_id": server.id if server else None,
+        "server_name": server.name if server else None,
+        "timeout_seconds": effective_timeout,
+        "revision_id": rev.id,
+        "code_digest": rev.digest,
+    }
+
+
+def run_target_of(run: TaskInstance) -> Optional[dict]:
+    """重试 / 重跑用的目标：v1 运行沿用 target（旧数据没有 target 但写了 server_id 的按服务器）；旧运行按 node_id"""
+    if isinstance(run.target, dict) and run.target:
+        return run.target
+    if run.node_id:
+        return {"node_id": run.node_id}
+    mode = run.deploy_mode.value if hasattr(run.deploy_mode, "value") else run.deploy_mode
+    if run.server_id and mode == DeployMode.AGENT.value:
+        return {"server_id": run.server_id}
+    return None
+
+
+def resolve_schedule_target(db, target: Any, team_id: Optional[int]) -> tuple:
+    """调度的 target 校验：返回 (target 或 None, server_id 或 None, node_id 或 None)。
+
+    指定服务器时校验存在与团队可见（不校验 admin_state：排空中的服务器可以先配置调度，触发时再判断）；
+    ``{"node_id": n}`` 转成旧的 node_id 字段。"""
+    tgt = normalize_target(target)
+    if tgt is None:
+        return None, None, None
+    if "node_id" in tgt:
+        return None, None, tgt["node_id"]
+    if "server_id" in tgt:
+        server = db.get(Server, tgt["server_id"])
+        if not server_visible_to_team(server, team_id):
+            raise RunCreateError("服务器不存在", 404)
+        return tgt, server.id, None
+    return tgt, None, None

@@ -1,0 +1,286 @@
+"""
+运行（run）统一入口（V3 计划 6.3）
+
+- ``POST /runs``：创建运行（目标：服务器 / 标签 / 任意；兼容旧 node_id），见 services/run_service.py；
+- ``GET /runs``：统一分页 ``{total, items}``，按爬虫 / 项目 / 调度 / 服务器 / 状态 / 来源 / 时间范围筛选，
+  关联名称一次 join 取回；
+- ``GET /runs/{id}``：详情（stats、finish_reason、attempt、revision、server、worker）。
+
+旧入口 ``POST /spiders/{id}/run``、``POST /execution/tasks`` 保留，内部转调同一服务。
+"""
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import func
+from sqlalchemy.orm import Session, aliased
+
+from app.core.access import get_spider_for_user, get_task_for_user, scope_tasks
+from app.core.audit import AuditContext, audit_action, get_audit, is_sensitive
+from app.core.database import get_db
+from app.core.dependencies import get_current_user
+from app.core.permissions import Perm
+from app.core.time_utils import cn_now
+from app.models import (
+    CodeRevision, Node, Project, RunWorker, Schedule, Server, Spider, TaskInstance, TaskStatus,
+)
+
+router = APIRouter(prefix="/runs", tags=["运行"])
+
+TERMINAL = (TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.TIMEOUT, TaskStatus.CANCELLED, TaskStatus.LOST)
+
+
+class RunCreateIn(BaseModel):
+    spider_id: int
+    # {"server_id": n} | {"labels": {...}} | {"any": true}；兼容 {"node_id": n}
+    target: Optional[Dict[str, Any]] = None
+    node_id: Optional[int] = Field(None, description="兼容旧字段：旧执行器节点")
+    settings: Optional[Dict[str, Any]] = Field(None, description="Crawlo 设置（-s KEY=VALUE）")
+    spider_args: Optional[Dict[str, Any]] = Field(None, description="爬虫参数（-a key=value）")
+    env: Optional[Dict[str, Any]] = None
+    args: Optional[str] = Field(None, description="兼容旧字段：整串命令行参数，追加到命令末尾")
+    timeout_seconds: Optional[int] = Field(None, ge=0, description="0 = 不限；空 = 爬虫配置或全局默认")
+    resources: Optional[Dict[str, Any]] = Field(None, description='{"memory": "512m", "cpus": 1.0}')
+    use_latest_code: bool = True
+    revision_id: Optional[int] = None
+
+
+def _value(v):
+    return v.value if hasattr(v, "value") else v
+
+
+def _iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def _duration(run: TaskInstance):
+    if run.duration is not None:
+        return float(run.duration)
+    if run.started_at:
+        end = run.finished_at or (None if run.status in TERMINAL else cn_now())
+        if end:
+            return round((end - run.started_at).total_seconds(), 1)
+    return None
+
+
+def _row(run: TaskInstance, spider_name, project_name, schedule_name, server_name, node_name) -> dict:
+    return {
+        "id": run.id,
+        "team_id": run.team_id,
+        "spider_id": run.spider_id,
+        "spider_name": spider_name or run.spider_name,
+        "project_id": run.project_id,
+        "project_name": project_name,
+        "schedule_id": run.schedule_id,
+        "schedule_name": schedule_name,
+        "server_id": run.server_id,
+        "server_name": server_name or run.server_name,
+        "node_id": run.node_id,
+        "node_name": node_name,
+        "target": run.target,
+        "deploy_mode": _value(run.deploy_mode),
+        "status": _value(run.status),
+        "desired_state": run.desired_state,
+        "trigger": run.trigger,
+        "triggered_by": run.triggered_by,
+        "attempt": run.attempt or 1,
+        "retry_of_run_id": run.retry_of_run_id,
+        "revision_id": run.revision_id,
+        "finish_reason": run.finish_reason,
+        "failure_class": run.failure_class,
+        "exit_code": run.exit_code,
+        "error_message": run.error_message,
+        "created_at": _iso(run.created_at),
+        "queued_at": _iso(run.queued_at),
+        "claimed_at": _iso(run.claimed_at),
+        "started_at": _iso(run.started_at),
+        "finished_at": _iso(run.finished_at),
+        "duration": _duration(run),
+        "timeout_seconds": run.timeout_seconds,
+        "requests": run.requests or 0,
+        "responses": run.responses or 0,
+        "items": run.items if run.items is not None else (run.items_scraped or 0),
+        "errors": run.errors if run.errors is not None else (run.errors_count or 0),
+        "bytes": run.bytes or 0,
+    }
+
+
+def _base_query(db: Session):
+    """运行 + 关联名称（一次 join）。服务器名优先当前名称，其次快照（服务器已删除）。"""
+    node_server = aliased(Server)
+    return (
+        db.query(TaskInstance, Spider.name, Project.name, Schedule.name,
+                 func.coalesce(Server.name, node_server.name), Node.name)
+        .outerjoin(Spider, Spider.id == TaskInstance.spider_id)
+        .outerjoin(Project, Project.id == TaskInstance.project_id)
+        .outerjoin(Schedule, Schedule.id == TaskInstance.schedule_id)
+        .outerjoin(Server, Server.id == TaskInstance.server_id)
+        .outerjoin(Node, Node.id == TaskInstance.node_id)
+        .outerjoin(node_server, node_server.id == Node.server_id)
+    )
+
+
+def _parse_time(value: Optional[str], name: str) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"{name} 不是合法的 ISO 时间")
+    if dt.tzinfo is not None:
+        from zoneinfo import ZoneInfo
+        dt = dt.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+    return dt
+
+
+def _status_list(value: Optional[str]):
+    if not value:
+        return None
+    out = []
+    for item in value.split(","):
+        item = item.strip().lower()
+        if not item:
+            continue
+        try:
+            out.append(TaskStatus(item))
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"未知的状态：{item}")
+    return out
+
+
+@router.post("", status_code=201)
+@audit_action("task.run", "task")
+async def create_run(
+    body: RunCreateIn,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+    audit: AuditContext = Depends(get_audit),
+):
+    """创建运行。目标为服务器 / 标签 / 任意时只排队等 Agent v1 领取（不派发旧执行器）；
+    旧 node 目标走原执行器（LEGACY_EXECUTORS=false 时 400）。需要爬虫团队的 task:run。"""
+    from app.services.run_service import RunCreateError, create_run as svc_create
+    from app.services.task_service import DistributedNotAvailable
+
+    spider = get_spider_for_user(db, current_user, body.spider_id, Perm.TASK_RUN)
+    if body.target is None and body.node_id is None:
+        raise HTTPException(status_code=422, detail="请指定运行目标 target（{\"server_id\": n} / {\"labels\": {...}} / {\"any\": true}）")
+    trigger = "api" if getattr(current_user, "actor_type", "user") == "api_token" else "manual"
+    try:
+        result = svc_create(
+            db, spider_id=spider.id, target=body.target, node_id=body.node_id,
+            settings=body.settings, spider_args=body.spider_args, env=body.env, legacy_args=body.args,
+            timeout_seconds=body.timeout_seconds, resources=body.resources,
+            use_latest_code=body.use_latest_code, revision_id=body.revision_id,
+            actor=current_user, trigger=trigger, background_tasks=background_tasks, allow_local=False,
+        )
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except DistributedNotAvailable as e:
+        raise HTTPException(status_code=501, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    run_id = result["task_id"]
+    audit.log(resource_type="task", resource_id=run_id, resource_name=spider.name,
+              detail=f"spider_id={spider.id}, target={result.get('target') or {'node_id': body.node_id}}")
+    db.commit()
+    data = _detail(db, run_id)
+    data["message"] = result.get("message")
+    return data
+
+
+@router.get("")
+async def list_runs(
+    spider_id: Optional[int] = None,
+    project_id: Optional[int] = None,
+    schedule_id: Optional[int] = None,
+    server_id: Optional[int] = None,
+    node_id: Optional[int] = None,
+    status: Optional[str] = Query(None, description="逗号分隔，如 running,pending"),
+    trigger: Optional[str] = None,
+    created_from: Optional[str] = None,
+    created_to: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 20,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """运行列表：{total, items, skip, limit}（团队可见范围内，按 id 倒序）"""
+    from app.core.pagination import clamp_pagination
+    skip, limit = clamp_pagination(skip, limit, default_limit=20)
+    query = scope_tasks(_base_query(db), db, current_user)
+    if spider_id:
+        query = query.filter(TaskInstance.spider_id == spider_id)
+    if project_id:
+        query = query.filter(TaskInstance.project_id == project_id)
+    if schedule_id:
+        query = query.filter(TaskInstance.schedule_id == schedule_id)
+    if server_id:
+        query = query.filter(TaskInstance.server_id == server_id)
+    if node_id:
+        query = query.filter(TaskInstance.node_id == node_id)
+    statuses = _status_list(status)
+    if statuses:
+        query = query.filter(TaskInstance.status.in_(statuses))
+    if trigger:
+        query = query.filter(TaskInstance.trigger == trigger)
+    start, end = _parse_time(created_from, "created_from"), _parse_time(created_to, "created_to")
+    if start:
+        query = query.filter(TaskInstance.created_at >= start)
+    if end:
+        query = query.filter(TaskInstance.created_at < end)
+    total = query.order_by(None).count()
+    rows = query.order_by(TaskInstance.id.desc()).offset(skip).limit(limit).all()
+    return {"total": total, "items": [_row(*r) for r in rows], "skip": skip, "limit": limit}
+
+
+def _mask_env(env) -> Optional[dict]:
+    if not isinstance(env, dict):
+        return None
+    return {k: ("******" if is_sensitive(k) else v) for k, v in env.items()}
+
+
+def _detail(db: Session, run_id: int) -> dict:
+    row = _base_query(db).filter(TaskInstance.id == run_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    run = row[0]
+    data = _row(*row)
+    rev = db.get(CodeRevision, run.revision_id) if run.revision_id else None
+    server = db.get(Server, run.server_id) if run.server_id else None
+    workers = db.query(RunWorker).filter(RunWorker.run_id == run.id).order_by(RunWorker.id).all()
+    data.update({
+        "stats": run.stats,
+        "settings": run.settings,
+        "spider_args": run.spider_args,
+        "env": _mask_env(run.env),
+        "args": run.legacy_args,
+        "memory_limit": run.memory_limit,
+        "cpu_limit": run.cpu_limit,
+        "scheduled_for": _iso(run.scheduled_for),
+        "last_heartbeat_at": _iso(run.last_heartbeat_at),
+        "desired_state_at": _iso(run.desired_state_at),
+        "crawlo_version": run.crawlo_version,
+        "revision": ({"id": rev.id, "seq": rev.seq, "digest": rev.digest, "source": rev.source,
+                      "git_commit": rev.git_commit, "created_at": _iso(rev.created_at)} if rev else None),
+        "server": ({"id": server.id, "name": server.name, "host": server.host, "team_id": server.team_id,
+                    "admin_state": server.admin_state, "agent_state": server.agent_state,
+                    "agent_version": server.agent_version}
+                   if server else ({"id": None, "name": run.server_name} if run.server_name else None)),
+        "workers": [{"worker_id": w.worker_id, "server_id": w.server_id, "status": w.status,
+                     "exit_code": w.exit_code, "last_heartbeat_at": _iso(w.last_heartbeat_at),
+                     "log_bytes": w.log_bytes} for w in workers],
+    })
+    return data
+
+
+@router.get("/{run_id}")
+async def get_run(
+    run_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """运行详情"""
+    get_task_for_user(db, current_user, run_id)
+    return _detail(db, run_id)

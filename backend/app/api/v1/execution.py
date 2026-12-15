@@ -75,25 +75,30 @@ async def create_and_execute_task(
     - **cpu_limit**: CPU 限制
     - **timeout**: 超时时间
     """
-    from app.services.task_service import create_and_run_task, DistributedNotAvailable
+    from app.services.task_service import DistributedNotAvailable, DISTRIBUTED_UNAVAILABLE_MESSAGE
+    from app.services.run_service import RunCreateError, create_run
 
     get_spider_for_user(db, current_user, task_data.spider_id, Perm.TASK_RUN)
     try:
-        result = create_and_run_task(
+        if (task_data.distribution_mode or "standalone") != "standalone":
+            raise DistributedNotAvailable(DISTRIBUTED_UNAVAILABLE_MESSAGE)
+        # V3 P2：转调统一创建服务（同 POST /runs）；target 为新字段，node_id 为旧执行器
+        result = create_run(
             db,
             spider_id=int(task_data.spider_id),
+            target=task_data.target,
             node_id=int(task_data.node_id) if task_data.node_id else None,
             background_tasks=background_tasks,
             memory_limit=task_data.memory_limit,
             cpu_limit=task_data.cpu_limit,
-            timeout=task_data.timeout,
-            distribution_mode=task_data.distribution_mode or "standalone",
-            shared_redis_url=task_data.shared_redis_url,
-            worker_count=task_data.worker_count or 1,
+            timeout_seconds=task_data.timeout,
             actor=current_user,
+            trigger="manual",
         )
     except DistributedNotAvailable as e:
         raise HTTPException(status_code=501, detail=str(e))
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -109,6 +114,9 @@ async def create_and_execute_task(
         status=task.status,
         deploy_mode=task.deploy_mode or "local",
         node_id=task.node_id,
+        server_id=task.server_id,
+        server_name=task.server_name,
+        target=task.target,
         created_at=task.created_at,
         started_at=task.started_at,
         finished_at=task.finished_at
@@ -334,6 +342,7 @@ async def list_tasks(
     spider_id: Optional[str] = None,
     schedule_id: Optional[int] = None,
     node_id: Optional[int] = None,
+    server_id: Optional[int] = None,
     status: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
@@ -362,6 +371,9 @@ async def list_tasks(
 
     if node_id:
         query = query.filter(TaskInstance.node_id == node_id)
+
+    if server_id:
+        query = query.filter(TaskInstance.server_id == server_id)
 
     if status:
         query = query.filter(TaskInstance.status == status)
@@ -507,6 +519,11 @@ def _serialize_task(task: TaskInstance, spider: Optional[Spider] = None) -> dict
         "container_id": task.container_id,
         "node_id": task.node_id,
         "node_name": task.node.name if task.node else None,
+        # V3 P2：Agent v1 服务器（服务器已删除时为名称快照）与创建目标
+        "server_id": task.server_id,
+        "server_name": (task.server.name if task.server else None) or task.server_name
+                       or (task.node.server.name if task.node and task.node.server else None),
+        "target": task.target,
         "deploy_mode": task.deploy_mode.value if hasattr(task.deploy_mode, "value") else task.deploy_mode,
         "memory_limit": task.memory_limit,
         "cpu_limit": task.cpu_limit,

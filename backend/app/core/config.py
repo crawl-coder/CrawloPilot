@@ -190,6 +190,16 @@ class Settings(BaseSettings):
     # 成功判定：exit_code==0 且结束原因属于该集合（逗号分隔，支持末尾 * 前缀匹配）
     AGENT_SUCCESS_REASONS: str = "finished,closespider_*"
 
+    # V3 P2 服务器合并（docs/v3-refactor-plan.md 4.4、第 8 节"旧执行器"）
+    # 旧执行器（SSH / Docker / 旧 Agent 节点）：3.0 beta 期间默认保留；关闭后创建运行时拒绝 node 目标
+    # （POST /runs、/spiders/{id}/run、/execution/tasks、调度触发都经同一服务）。3.0 默认关闭，3.1 删除。
+    LEGACY_EXECUTORS: bool = True
+    # Agent v1 安装时写入 Agent 配置的控制面地址（如 https://pilot.example.com）。
+    # 空 = 用安装请求里的 server_url，再退回请求的 base_url
+    AGENT_PUBLIC_URL: str = ""
+    # 安装 / 升级作业启动 Agent 后等待其 hello 的时长（秒）
+    AGENT_INSTALL_HELLO_WAIT_SECONDS: int = 90
+
     # CORS
     CORS_ORIGINS: list = ["http://localhost:3000", "http://localhost:8080"]
     

@@ -208,6 +208,8 @@ def create_and_run_task(
             server = db.query(Server).filter(Server.id == node.server_id).first()
             if server and server.status == ServerStatus.MAINTENANCE:
                 raise ValueError(f"服务器 {server.name} 处于维护模式，暂不能分配任务")
+            if server and (server.admin_state or "active") != "active":
+                raise ValueError(f"服务器 {server.name} 当前为 {server.admin_state}，暂不能分配任务")
 
     # 代码版本：指定了就校验可用（重试沿用），否则把当前代码目录打包（相同内容复用同一版本）
     if revision_id is not None:
@@ -382,17 +384,22 @@ def retry_run(db, task, actor=None, use_latest_code: bool = False, background_ta
     else:
         timeout = None  # 未记录：按爬虫配置 / 全局默认重新解析
 
-    return create_and_run_task(
+    # V3 P2：经统一创建入口（run_service）——v1 运行沿用目标（服务器 / 标签 / 任意）与结构化参数，
+    # 旧运行沿用 node_id（LEGACY_EXECUTORS 关闭时拒绝）
+    from app.services import run_service
+    return run_service.create_run(
         db,
         spider_id=task.spider_id,
-        node_id=task.node_id,
+        target=run_service.run_target_of(task),
         schedule_id=task.schedule_id,
         scheduled_for=task.scheduled_for,
         background_tasks=background_tasks,
         memory_limit=task.memory_limit,
         cpu_limit=task.cpu_limit,
-        task_args=args,
-        task_env=env or None,
+        settings=task.settings if isinstance(task.settings, dict) else None,
+        spider_args=task.spider_args if isinstance(task.spider_args, dict) else None,
+        legacy_args=args,
+        env=env or None,
         timeout_seconds=timeout,
         actor=actor,
         trigger="retry",

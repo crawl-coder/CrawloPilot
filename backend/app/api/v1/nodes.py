@@ -377,6 +377,8 @@ async def delete_node(
             return {"message": "节点删除成功"}
         else:
             raise HTTPException(status_code=404, detail="节点不存在")
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

@@ -586,6 +586,21 @@ def capability_ok(server: Server, run: TaskInstance) -> bool:
     return required_runtime(run) in runtimes
 
 
+def target_matches(server: Server, run: TaskInstance) -> bool:
+    """运行目标与服务器是否匹配（创建入口 POST /runs 写 run.target）。
+
+    - ``{"server_id": n}``：由 candidate_filter 的 ``server_id = S`` 保证，这里恒真；
+    - ``{"labels": {...}}``：服务器 labels 必须包含全部键值（值按字符串比较）；
+    - ``{"any": true}`` / 空（旧数据、测试直接落库的运行）：恒真。
+    标签在 Python 侧判断（JSON 查询两种方言不通用）；候选每次最多 20 个，不匹配的跳过。"""
+    target = run.target if isinstance(run.target, dict) else None
+    wanted = target.get("labels") if target else None
+    if not isinstance(wanted, dict) or not wanted:
+        return True
+    have = server.labels if isinstance(server.labels, dict) else {}
+    return all(k in have and str(have[k]) == str(v) for k, v in wanted.items())
+
+
 def _spider_has_room(db, run: TaskInstance) -> bool:
     if not run.spider_id:
         return True
@@ -759,7 +774,7 @@ def claim_once(session_factory, server_id: int, slots_free: Optional[int],
             func.coalesce(TaskInstance.queued_at, TaskInstance.created_at).asc(), TaskInstance.id.asc(),
         ).limit(20).all()
         for run in candidates:
-            if not capability_ok(server, run):
+            if not capability_ok(server, run) or not target_matches(server, run):
                 continue
             with _CLAIM_LOCK:
                 db.commit()  # 结束旧快照，锁爬虫行后再计数
@@ -772,8 +787,8 @@ def claim_once(session_factory, server_id: int, slots_free: Optional[int],
                     .where(TaskInstance.id == run.id, TaskInstance.status == S.PENDING,
                            TaskInstance.claimed_at.is_(None),
                            or_(TaskInstance.server_id.is_(None), TaskInstance.server_id == server.id))
-                    .values(server_id=server.id, claimed_at=now, last_heartbeat_at=now,
-                            deploy_mode=DeployMode.AGENT)
+                    .values(server_id=server.id, server_name=server.name, claimed_at=now,
+                            last_heartbeat_at=now, deploy_mode=DeployMode.AGENT)
                     .execution_options(synchronize_session=False)
                 )
                 if res.rowcount != 1:

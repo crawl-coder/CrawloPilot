@@ -998,8 +998,10 @@ class Agent:
 
     def enroll_if_needed(self) -> None:
         enroll = self.args.enroll_token
-        if not enroll and self.args.enroll_token_file:
-            enroll = Path(self.args.enroll_token_file).read_text().strip()
+        token_file = Path(self.args.enroll_token_file) if self.args.enroll_token_file else None
+        if not enroll and token_file is not None and token_file.exists():
+            # 安装脚本写入的一次性注册令牌；注册成功后删除（重启时文件已不存在属正常）
+            enroll = token_file.read_text().strip()
         enroll_sha = hashlib.sha256(enroll.encode()).hexdigest() if enroll else None
         if self.has_token and (not enroll or self.identity.get("enroll_token_sha") == enroll_sha):
             return
@@ -1027,6 +1029,13 @@ class Agent:
             raise SystemExit(1)
         # 先写令牌再更新身份：只保存最后一次成功响应里的令牌（协议 5.1）
         self.save_token(resp["token"])
+        if token_file is not None:
+            try:
+                token_file.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log(f"删除注册令牌文件失败（{e}），请手工删除 {token_file}", "WARN")
         self.identity.update({"server_id": resp.get("server_id"), "server_name": resp.get("server_name"),
                               "server_url": self.server_url, "enroll_token_sha": enroll_sha,
                               "enrolled_at": now_iso(), "token_rotated_at": time.time()})
@@ -2193,7 +2202,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--server", required=True, help="控制面根地址，如 https://pilot.example.com")
     p.add_argument("--enroll-token", default=None, help="注册令牌 cpe_...（首次启动或重新注册时）")
     p.add_argument("--enroll-token-file", default=None, help="从文件读注册令牌（避免出现在进程列表里）")
-    p.add_argument("--data-dir", default=os.environ.get("CRAWLO_AGENT_DATA_DIR", DEFAULT_DATA_DIR))
+    p.add_argument("--data-dir", "--state-dir", dest="data_dir",
+                   default=os.environ.get("CRAWLO_AGENT_DATA_DIR", DEFAULT_DATA_DIR),
+                   help="状态目录（令牌、缓存、运行目录）；--state-dir 为别名，供一键安装脚本使用")
     p.add_argument("--slots", type=int, default=int(os.environ.get("CRAWLO_AGENT_SLOTS", "2")),
                    help="并发运行数上限（默认 2）")
     p.add_argument("--insecure", action="store_true", help="允许以 http 连接非回环地址（仅开发环境）")

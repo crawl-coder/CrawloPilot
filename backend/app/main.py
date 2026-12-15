@@ -326,6 +326,11 @@ app.include_router(agent_v1.router)
 from app.api.v1 import execution
 app.include_router(execution.router, prefix=settings.API_PREFIX)
 
+# 运行统一入口（V3 P2：POST/GET /runs，计划 6.3）与 Agent v1 一行安装脚本
+from app.api.v1 import runs, agent_install
+app.include_router(runs.router, prefix=settings.API_PREFIX)
+app.include_router(agent_install.router, prefix=settings.API_PREFIX)
+
 # 定时任务
 from app.api.v1 import schedules
 app.include_router(schedules.router, prefix=settings.API_PREFIX)

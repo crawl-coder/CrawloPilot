@@ -26,6 +26,10 @@ def decrypt_node_credential(value: Optional[str]) -> Optional[str]:
     return decrypt_or_plain(value)
 
 
+# 人设的维护 / 排空状态：健康检查与旧 Agent 心跳都不覆盖（N3），只有 activate / 退出维护会改回
+MANUAL_NODE_STATES = (NodeStatus.MAINTENANCE, NodeStatus.DRAINING)
+
+
 class NodeService:
     """节点管理服务"""
     
@@ -372,8 +376,8 @@ class NodeService:
         return True
     
     def check_all_nodes_health(self) -> List[Dict[str, Any]]:
-        """检查所有节点健康状态"""
-        nodes = self.db.query(Node).all()
+        """检查所有节点健康状态（维护 / 排空中的节点跳过，不覆盖人设状态）"""
+        nodes = self.db.query(Node).filter(Node.status.notin_(MANUAL_NODE_STATES)).all()
         results = []
         
         for node in nodes:
@@ -404,8 +408,9 @@ class NodeService:
         轻量健康检查（后台定时任务用）
         - ssh/docker: TCP ping（快速探活）
         - agent: 心跳时间
+        - 维护 / 排空中的节点跳过（N3：人设状态不被健康检查冲掉）
         """
-        nodes = self.db.query(Node).all()
+        nodes = self.db.query(Node).filter(Node.status.notin_(MANUAL_NODE_STATES)).all()
         results = []
         now = cn_now()
 
@@ -448,7 +453,7 @@ class NodeService:
         self.db.commit()
         return results
     
-    def drain_node(self, node_id: int) -> bool:
+    def drain_node(self, node_id: int, aggregate: bool = True) -> bool:
         """
         排空节点（停止所有容器，准备维护）
         
@@ -474,7 +479,7 @@ class NodeService:
             self.db.commit()
 
             # 排空后立即聚合所属服务器状态（可能从在线降级）
-            if node.server_id:
+            if node.server_id and aggregate:
                 from app.services.server_service import ServerService
                 try:
                     ServerService(self.db).aggregate_all_servers()
@@ -548,7 +553,21 @@ class NodeService:
         node = self.db.query(Node).get(node_id)
         if not node:
             return False
-        
+
+        # N6：有活跃运行时拒绝；历史运行外键置空并保留名称快照
+        from app.services.server_service import ServerService
+        svc = ServerService(self.db)
+        active = svc.active_run_count(node_ids=[node.id])
+        if active:
+            raise ValueError(f"节点上还有 {active} 个活跃运行（排队 / 运行中），请先停止或等待结束")
+        from app.models import Schedule
+        live = self.db.query(Schedule).filter(Schedule.node_id == node.id, Schedule.deleted_at.is_(None)).count()
+        if live:
+            raise ValueError(f"还有 {live} 个调度指向该节点，请先修改或删除这些调度")
+        self.db.query(Schedule).filter(Schedule.node_id == node.id).update(
+            {Schedule.node_id: None}, synchronize_session=False)
+        svc.detach_history(node.name, node_ids=[node.id])
+
         server_id = node.server_id
         self.db.delete(node)
         self.db.commit()

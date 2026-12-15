@@ -69,7 +69,14 @@
               <span v-if="task?.worker_count > 1">（{{ task.worker_count }} Worker）</span>
               <span v-if="task?.redis_namespace" style="color:#999; margin-left:8px">ns: {{ task.redis_namespace }}</span>
             </el-descriptions-item>
-            <el-descriptions-item label="执行节点">{{ task?.node_name || '本机 (local)' }}</el-descriptions-item>
+            <el-descriptions-item label="服务器">
+              <router-link v-if="task?.server_id" :to="`/servers/${task.server_id}`">{{ task.server_name || `#${task.server_id}` }}</router-link>
+              <span v-else-if="task?.server_name">{{ task.server_name }}（已删除）</span>
+              <span v-else-if="task?.target?.labels">待领取：标签 {{ Object.entries(task.target.labels).map(([k, v]) => `${k}=${v}`).join(', ') }}</span>
+              <span v-else-if="task?.target?.any">待领取：任意服务器</span>
+              <span v-else>-</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="执行节点（旧）">{{ task?.node_name || (task?.deploy_mode === 'agent' ? '-' : '本机 (local)') }}</el-descriptions-item>
             <el-descriptions-item label="进程 PID">{{ task?.process_id || '-' }}</el-descriptions-item>
             <el-descriptions-item label="开始时间">{{ formatTime(task?.started_at || task?.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="结束时间">{{ formatTime(task?.finished_at) }}</el-descriptions-item>
@@ -178,6 +185,7 @@ const isFailed = computed(() => status.value === 'failed')
 const isTimeout = computed(() => status.value === 'timeout')
 const modeText = computed(() => {
   const map = { local: '本地进程', ssh: 'SSH 节点', docker: 'Docker', agent: 'Agent' }
+  if (task.value?.deploy_mode === 'agent' && !task.value?.node_id) return 'Agent v1'
   return map[task.value?.deploy_mode] || task.value?.deploy_mode || '-'
 })
 const distModeText = computed(() => {

@@ -78,9 +78,19 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="节点" min-width="150">
+        <el-table-column label="服务器 / 节点" min-width="160">
           <template #default="{ row }">
-            <template v-if="row.worker_node">
+            <template v-if="row.server_name || row.server_id">
+              <el-tag size="small" type="primary" effect="plain">{{ row.server_name || `#${row.server_id}` }}</el-tag>
+              <el-tag v-if="row.node_id" size="small" type="info" style="margin-left: 4px">{{ row.node_name || '旧通道' }}</el-tag>
+            </template>
+            <template v-else-if="row.target && row.target.labels">
+              <span class="cell-sub">待领取 · 标签 {{ Object.entries(row.target.labels).map(([k, v]) => `${k}=${v}`).join(', ') }}</span>
+            </template>
+            <template v-else-if="row.target && row.target.any">
+              <span class="cell-sub">待领取 · 任意服务器</span>
+            </template>
+            <template v-else-if="row.worker_node">
               <span class="cell-main">{{ row.worker_node }}</span>
             </template>
             <template v-else-if="row.node_name">

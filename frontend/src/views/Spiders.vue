@@ -216,66 +216,8 @@
       @saved="loadSpiders"
     />
 
-    <!-- 运行爬虫对话框 - 选择节点 -->
-    <el-dialog
-      v-model="runDialogVisible"
-      title="运行爬虫"
-      width="420px"
-      :close-on-click-modal="false"
-    >
-      <div style="padding: 10px 0">
-        <p style="margin-bottom: 15px; font-size: 14px; color: #606266">
-          请选择要运行爬虫 <strong>{{ runningSpider?.name }}</strong> 的目标节点：
-        </p>
-        <el-select v-model="selectedNodeId" placeholder="请选择节点" style="width: 100%" clearable>
-          <el-option :value="null" label="本地运行（不通过远程节点）" />
-          <el-option
-            v-for="node in nodes"
-            :key="node.id"
-            :value="node.id"
-            :disabled="node.status !== 'online'"
-          >
-            <span style="display: flex; align-items: center; gap: 6px">
-              <el-tag size="small" :type="node.status === 'online' ? 'success' : 'danger'" style="flex-shrink: 0">
-                {{ node.status === 'online' ? '在线' : '离线' }}
-              </el-tag>
-              {{ node.name }}
-              <span style="color: #909399; font-size: 12px">({{ node.host }})</span>
-            </span>
-          </el-option>
-        </el-select>
-
-        <!-- 资源限制：Docker 节点生效，本地/SSH/Agent 节点忽略 -->
-        <template v-if="selectedNode">
-          <el-divider style="margin: 16px 0" />
-          <p style="margin-bottom: 10px; font-size: 13px; color: #909399">
-            资源限制（仅 Docker 节点生效）
-          </p>
-          <div style="display: flex; gap: 12px">
-            <el-form-item label="内存" label-width="52px" style="margin-bottom: 0">
-              <el-select v-model="memoryLimit" style="width: 130px" placeholder="512m">
-                <el-option v-for="m in memoryOptions" :key="m" :value="m" :label="m" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="CPU(核)" label-width="58px" style="margin-bottom: 0">
-              <el-input-number
-                v-model="cpuLimit"
-                :min="0.1"
-                :max="32"
-                :step="0.5"
-                :precision="1"
-                style="width: 130px"
-                placeholder="1"
-              />
-            </el-form-item>
-          </div>
-        </template>
-      </div>
-      <template #footer>
-        <el-button @click="runDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="runLoading" @click="confirmRun">确定运行</el-button>
-      </template>
-    </el-dialog>
+    <!-- 运行爬虫对话框（V3 P2：目标 = 服务器 / 标签 / 任意；旧节点保留为弃用入口） -->
+    <RunDialog v-model="runDialogVisible" :spider="runningSpider" @started="onRunStarted" />
 
 
   </div>
@@ -287,11 +229,11 @@ import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Plus, Grid, List, VideoPlay, Document, More, CircleCheck, CircleClose, Loading } from '@element-plus/icons-vue'
-import { getSpiders, deleteSpider, runSpider } from '@/api/spider'
+import { getSpiders, deleteSpider } from '@/api/spider'
 import { getProjects } from '@/api/project'
-import { getNodes } from '@/api/node'
 import { getSpiderStatusType as getStatusType, getSpiderStatusText as getStatusText, getSpiderTypeColor, formatDateTime as formatDate, formatRelativeTime, formatDuration as formatTime } from '@/utils/common'
 import SpiderFormDialog from '@/components/SpiderFormDialog.vue'
+import RunDialog from '@/components/RunDialog.vue'
 import { useUserStore } from '@/stores/user'
 
 const userStore = useUserStore()
@@ -308,29 +250,9 @@ const currentPage = ref(1) // 当前页
 // 每页数量按视图模式初始化：卡片 8（2行×4列），列表 10
 const pageSize = ref(localStorage.getItem('spiderViewMode') === 'list' ? 10 : 8)
 
-// 运行爬虫 - 节点选择
-const nodes = ref([])
+// 运行爬虫（RunDialog）
 const runDialogVisible = ref(false)
 const runningSpider = ref(null)
-const selectedNodeId = ref(null)
-const runLoading = ref(false)
-
-// 运行资源限制（Docker 节点生效）
-const memoryOptions = ['256m', '512m', '1g', '2g', '4g']
-const memoryLimit = ref('')
-const cpuLimit = ref(1)
-const selectedNode = computed(() =>
-  nodes.value.find((n) => n.id === selectedNodeId.value) || null
-)
-
-const loadNodes = async () => {
-  try {
-    const res = await getNodes()
-    nodes.value = Array.isArray(res) ? res : []
-  } catch (e) {
-    nodes.value = []
-  }
-}
 
 // 视图模式 - 从localStorage读取或根据数据量智能选择
 const viewMode = ref(localStorage.getItem('spiderViewMode') || null) // null 表示需要根据数据量选择
@@ -379,7 +301,6 @@ const searchForm = reactive({
 
 onMounted(() => {
   loadProjects()
-  loadNodes()
 
   // 从URL参数中读取project_id
   if (route.query.project_id) {
@@ -470,37 +391,13 @@ const viewSpider = (row) => {
   router.push(`/spiders/${row.id}`)
 }
 
-const handleRun = async (row) => {
-  // 加载节点列表（如果还没加载）
-  if (nodes.value.length === 0) {
-    await loadNodes()
-  }
+const handleRun = (row) => {
   runningSpider.value = row
-  selectedNodeId.value = null
-  memoryLimit.value = ''
-  cpuLimit.value = 1
   runDialogVisible.value = true
 }
 
-const confirmRun = async () => {
-  const spider = runningSpider.value
-  if (!spider) return
-  runLoading.value = true
-  try {
-    const payload = { node_id: selectedNodeId.value }
-    // 仅 Docker 节点透传资源限制；本地/SSH/Agent 节点忽略
-    if (selectedNode.value?.connect_type === 'docker') {
-      if (memoryLimit.value) payload.memory_limit = memoryLimit.value
-      if (cpuLimit.value) payload.cpu_limit = cpuLimit.value
-    }
-    await runSpider(spider.id, payload)
-    ElMessage.success('爬虫运行指令已发送')
-    runDialogVisible.value = false
-  } catch (error) {
-    notifyError(error, '运行失败')
-  } finally {
-    runLoading.value = false
-  }
+const onRunStarted = () => {
+  loadSpiders()
 }
 
 

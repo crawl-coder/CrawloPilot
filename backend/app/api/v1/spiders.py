@@ -29,8 +29,11 @@ from pydantic import BaseModel
 
 
 class RunSpiderRequest(BaseModel):
-    """运行爬虫请求"""
-    node_id: Optional[int] = None  # 指定目标节点，None=本地运行
+    """运行爬虫请求（V3 P2：与 POST /runs 同一服务；target / settings / spider_args 为新字段）"""
+    target: Optional[Dict] = None  # {"server_id": n} | {"labels": {...}} | {"any": true}
+    settings: Optional[Dict] = None  # -s KEY=VALUE
+    spider_args: Optional[Dict] = None  # -a key=value
+    node_id: Optional[int] = None  # 指定目标节点（旧执行器），target 与 node_id 都为空 = 本地运行
     memory_limit: Optional[str] = None  # Docker 内存限制，如 "512m" / "1g"
     cpu_limit: Optional[float] = None   # Docker CPU 配额（核数）
     args: Optional[str] = None          # 命令行参数，如 "-a start_date=2026-08-01"
@@ -302,23 +305,29 @@ async def run_spider(
     current_user: User = Depends(get_current_user),
     body: RunSpiderRequest = RunSpiderRequest(),
 ):
-    """运行爬虫（复用统一任务创建/分发服务）"""
-    from app.services.task_service import create_and_run_task
+    """运行爬虫（旧入口，保留一个版本；内部转调统一创建服务 run_service.create_run，同 POST /runs）"""
+    from app.services.run_service import RunCreateError, create_run
 
     get_spider_for_user(db, current_user, spider_id, Perm.TASK_RUN)
     try:
-        return create_and_run_task(
+        return create_run(
             db,
             spider_id=spider_id,
+            target=body.target,
             node_id=body.node_id,
+            settings=body.settings,
+            spider_args=body.spider_args,
             background_tasks=background_tasks,
             memory_limit=body.memory_limit,
             cpu_limit=body.cpu_limit,
-            task_args=body.args,
-            task_env=body.env,
+            legacy_args=body.args,
+            env=body.env,
             timeout_seconds=body.timeout_seconds,
             actor=current_user,
+            trigger="manual",
         )
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

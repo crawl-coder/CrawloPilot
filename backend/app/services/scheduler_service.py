@@ -264,12 +264,12 @@ class SchedulerService:
                 logger.warning(f"调度 {schedule_id} 触发被拦截: {reason}")
                 _record_fire(schedule_id, fire_slot, "skipped_overlap", message=reason)
                 return {"ok": False, "reason": reason, "blocked": True}
-            from app.services.task_service import create_and_run_task
+            from app.services.run_service import create_run
             # 任务参数：优先调度自身的附加配置（args/env），兼容旧 spider.schedule_config
             sched_cfg = sched.retry_strategy or {}
             if not isinstance(sched_cfg, dict):
                 sched_cfg = {}
-            if not sched_cfg.get("args") and not sched_cfg.get("env") and sched.spider:
+            if not any(sched_cfg.get(k) for k in ("args", "env", "settings", "spider_args")) and sched.spider:
                 spider_cfg = sched.spider.schedule_config or {}
                 if isinstance(spider_cfg, dict):
                     sched_cfg = spider_cfg
@@ -278,17 +278,22 @@ class SchedulerService:
             if sched.created_by:
                 from app.models import User
                 actor = db.query(User).get(sched.created_by)
-            result = create_and_run_task(
+            # V3 P2：经统一创建服务——有 target 时创建 Agent v1 运行（排队等领取），否则沿用 node_id（旧执行器 / 本地）
+            result = create_run(
                 db,
                 spider_id=sched.spider_id,
+                target=sched.target,
                 node_id=sched.node_id,
                 schedule_id=sched.id,
-                expected_run_at=expected_run_at,
-                task_args=sched_cfg.get("args"),
-                task_env=sched_cfg.get("env"),
+                scheduled_for=expected_run_at,
+                legacy_args=sched_cfg.get("args"),
+                env=sched_cfg.get("env"),
+                settings=sched_cfg.get("settings") if isinstance(sched_cfg.get("settings"), dict) else None,
+                spider_args=sched_cfg.get("spider_args") if isinstance(sched_cfg.get("spider_args"), dict) else None,
                 # Schedule.timeout_seconds 下发（0 表示不限；为空时按爬虫配置 / 全局默认）
                 timeout_seconds=sched.timeout_seconds,
                 actor=actor,
+                trigger="schedule",
             )
 
             sched.last_run_at = cn_now()

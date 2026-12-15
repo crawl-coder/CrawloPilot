@@ -31,7 +31,9 @@ class ScheduleCreate(BaseModel):
     """创建/更新调度（对同一爬虫 upsert，V1 一对一）"""
     spider_id: int
     name: Optional[str] = None
-    node_id: Optional[int] = None
+    node_id: Optional[int] = None  # 旧执行器节点（target 为空时生效）
+    # V3 P2：{"server_id": n} | {"labels": {...}} | {"any": true}；非空时触发创建 Agent v1 运行
+    target: Optional[Dict] = None
     schedule_type: str = "cron"  # cron / interval / once
     cron_expr: Optional[str] = None
     interval_seconds: Optional[int] = None
@@ -43,11 +45,14 @@ class ScheduleCreate(BaseModel):
     description: Optional[str] = None
     args: Optional[str] = None      # 命令行参数（触发时追加到启动命令）
     env: Optional[Dict[str, str]] = None  # 额外环境变量
+    settings: Optional[Dict] = None  # Crawlo 设置（-s）
+    spider_args: Optional[Dict] = None  # 爬虫参数（-a）
 
 
 class ScheduleUpdate(BaseModel):
     name: Optional[str] = None
     node_id: Optional[int] = None
+    target: Optional[Dict] = None
     schedule_type: Optional[str] = None
     cron_expr: Optional[str] = None
     interval_seconds: Optional[int] = None
@@ -59,6 +64,8 @@ class ScheduleUpdate(BaseModel):
     description: Optional[str] = None
     args: Optional[str] = None
     env: Optional[Dict[str, str]] = None
+    settings: Optional[Dict] = None
+    spider_args: Optional[Dict] = None
 
 
 class ScheduleOut(BaseModel):
@@ -68,6 +75,8 @@ class ScheduleOut(BaseModel):
     spider_id: Optional[int] = None
     spider_name: Optional[str] = None
     node_id: Optional[int] = None
+    target: Optional[Dict] = None
+    server_id: Optional[int] = None
     schedule_type: str
     cron_expr: Optional[str] = None
     interval_seconds: Optional[int] = None
@@ -84,6 +93,8 @@ class ScheduleOut(BaseModel):
     description: Optional[str] = None
     args: Optional[str] = None
     env: Optional[Dict[str, str]] = None
+    settings: Optional[Dict] = None
+    spider_args: Optional[Dict] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -185,6 +196,8 @@ def _serialize(sched: Schedule) -> ScheduleOut:
         spider_id=sched.spider_id,
         spider_name=sched.spider_name,
         node_id=sched.node_id,
+        target=sched.target,
+        server_id=sched.server_id,
         schedule_type=sched.schedule_type.value,
         cron_expr=sched.cron_expr,
         interval_seconds=sched.interval_seconds,
@@ -201,9 +214,48 @@ def _serialize(sched: Schedule) -> ScheduleOut:
         description=sched.description,
         args=(sched.retry_strategy or {}).get("args"),
         env=(sched.retry_strategy or {}).get("env"),
+        settings=(sched.retry_strategy or {}).get("settings"),
+        spider_args=(sched.retry_strategy or {}).get("spider_args"),
         created_at=sched.created_at,
         updated_at=sched.updated_at,
     )
+
+
+def _node_server_id(db, node_id) -> Optional[int]:
+    if not node_id:
+        return None
+    node = db.query(Node).get(node_id)
+    return node.server_id if node else None
+
+
+def _resolve_target(db, target, team_id, node_id):
+    """调度目标：target 优先（服务器 / 标签 / 任意），否则旧 node_id。返回 (target, server_id, node_id)"""
+    from app.services.run_service import RunCreateError, resolve_schedule_target
+    try:
+        tgt, server_id, target_node = resolve_schedule_target(db, target, team_id)
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    if tgt is not None:
+        return tgt, server_id, None
+    node_id = target_node or node_id
+    if node_id:
+        node = db.query(Node).get(node_id)
+        if not node:
+            raise HTTPException(status_code=404, detail="节点不存在")
+        return None, node.server_id, node.id
+    return None, None, None
+
+
+def _extra_params(args, env, settings, spider_args) -> Optional[dict]:
+    """调度触发时的运行参数（存在 retry_strategy JSON 里，沿用 P1 的存放位置）"""
+    from app.services.run_service import RunCreateError, check_params
+    try:
+        settings, spider_args, env = check_params(settings, spider_args, env)
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    extra = {k: v for k, v in (("args", args), ("env", env), ("settings", settings),
+                                ("spider_args", spider_args)) if v not in (None, "", {})}
+    return extra or None
 
 
 def _reload_schedule(schedule_id: int) -> Schedule:
@@ -315,10 +367,9 @@ async def create_schedule(
     spider = db.query(Spider).filter(Spider.id == data.spider_id).first()
     if not spider:
         raise HTTPException(status_code=404, detail="爬虫不存在")
-    if data.node_id:
-        node = db.query(Node).get(data.node_id)
-        if not node:
-            raise HTTPException(status_code=404, detail="节点不存在")
+    team_id = spider.project.team_id if spider.project else spider.team_id
+    target, target_server_id, node_id = _resolve_target(db, data.target, team_id, data.node_id)
+    extra = _extra_params(data.args, data.env, data.settings, data.spider_args)
 
     _validate_payload(
         data.schedule_type, data.cron_expr, data.interval_seconds, data.run_at, data.timezone,
@@ -331,7 +382,9 @@ async def create_schedule(
         team_id=spider.project.team_id if spider.project else spider.team_id,
         spider_id=spider.id,
         spider_name=spider.spider_name or spider.name,
-        node_id=data.node_id,
+        node_id=node_id,
+        target=target,
+        server_id=target_server_id,
         schedule_type=ScheduleType(data.schedule_type),
         cron_expr=data.cron_expr if data.schedule_type == "cron" else None,
         interval_seconds=data.interval_seconds if data.schedule_type == "interval" else None,
@@ -342,7 +395,7 @@ async def create_schedule(
         enabled=data.enabled,
         description=data.description,
         created_by=current_user.id,
-        retry_strategy={"args": data.args, "env": data.env} if (data.args or data.env) else None,
+        retry_strategy=extra,
     )
     db.add(sched)
     db.flush()
@@ -378,18 +431,31 @@ async def update_schedule(
     if sched.deleted_at:
         raise HTTPException(status_code=410, detail="调度已删除，不可修改")
     payload = data.dict(exclude_unset=True)
-    changes = diff_changes(sched, {k: v for k, v in payload.items() if k not in ("args", "env")})
-    for k in ("args", "env"):
+    extra_keys = ("args", "env", "settings", "spider_args")
+    changes = diff_changes(sched, {k: v for k, v in payload.items() if k not in extra_keys + ("target",)})
+    for k in extra_keys:
         if k in payload:
             changes[k] = {"from": (sched.retry_strategy or {}).get(k), "to": payload[k]}
+    if "target" in payload:
+        changes["target"] = {"from": sched.target, "to": payload["target"]}
+        team_id = sched.project.team_id if sched.project else sched.team_id
+        target, target_server_id, node_id = _resolve_target(db, payload.pop("target"), team_id,
+                                                            payload.get("node_id", sched.node_id))
+        sched.target, sched.server_id = target, target_server_id
+        payload["node_id"] = node_id if target is None else None
+    elif "node_id" in payload and payload["node_id"]:
+        _resolve_target(db, None, None, payload["node_id"])
+        sched.target = None
     _apply_payload(sched, payload)
-    if "args" in payload or "env" in payload:
+    if not sched.target:
+        sched.server_id = _node_server_id(db, sched.node_id)
+    if any(k in payload for k in extra_keys):
         extra = dict(sched.retry_strategy or {})
-        if "args" in payload:
-            extra["args"] = payload["args"]
-        if "env" in payload:
-            extra["env"] = payload["env"]
-        sched.retry_strategy = extra or None
+        for k in extra_keys:
+            if k in payload:
+                extra[k] = payload[k]
+        _extra_params(extra.get("args"), extra.get("env"), extra.get("settings"), extra.get("spider_args"))
+        sched.retry_strategy = {k: v for k, v in extra.items() if v not in (None, "", {})} or None
     # 更新后按最新类型/字段整体校验
     _validate_payload(
         sched.schedule_type.value,
