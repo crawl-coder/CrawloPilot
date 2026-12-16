@@ -51,7 +51,11 @@ const routes = [
       },
       {
         path: 'nodes',
-        name: 'Nodes',
+        redirect: '/servers'
+      },
+      {
+        path: 'servers',
+        name: 'Servers',
         meta: { title: '服务器', perm: 'platform:nodes' },
         component: () => import('@/views/Nodes.vue')
       },
@@ -92,10 +96,9 @@ const routes = [
         component: () => import('@/views/Users.vue')
       },
       {
+        // 登录日志并入安全审计页（页签）
         path: 'login-logs',
-        name: 'LoginLogs',
-        meta: { title: '登录日志', perm: 'platform:users' },
-        component: () => import('@/views/LoginLogs.vue')
+        redirect: { path: '/audit', query: { tab: 'login' } }
       },
       {
         path: 'alerts/rules',
@@ -117,9 +120,9 @@ const routes = [
       },
       {
         path: 'audit',
-        name: 'AuditLogs',
-        meta: { title: '操作审计', perm: 'audit:read' },
-        component: () => import('@/views/AuditLogs.vue')
+        name: 'SecurityAudit',
+        meta: { title: '安全审计', perm: 'audit:read' },
+        component: () => import('@/views/SecurityAudit.vue')
       },
       {
         // V3 P5 升级待办：平台管理员看全平台，团队 maintainer（audit:read）看本团队

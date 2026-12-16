@@ -207,7 +207,7 @@ const handleDelete = async () => {
     await ElMessageBox.confirm('删除服务器？有活跃运行或调度指向它时会被拒绝；历史运行保留服务器名称。', '删除', { type: 'warning' })
     await deleteServer(serverId)
     ElMessage.success('服务器已删除')
-    router.push('/nodes')
+    router.push('/servers')
   } catch (error) {
     if (error !== 'cancel') notifyError(error, '删除失败')
   }

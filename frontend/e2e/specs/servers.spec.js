@@ -16,7 +16,7 @@ async function switchState(page, label) {
 
 test.describe('服务器', () => {
   test('列表：本机 Agent 在线、能力与版本；关键字 / Agent 状态筛选', async ({ adminPage: page, stack }) => {
-    await page.goto('/nodes')
+    await page.goto('/servers')
     await expect(page.getByRole('heading', { name: '服务器' })).toBeVisible()
     const row = serverRow(page, stack.serverName)
     await expect(row).toContainText('正常')
@@ -46,7 +46,7 @@ test.describe('服务器', () => {
   })
 
   test('详情：本机服务器 Agent v1 在线（只读查看）', async ({ adminPage: page, api, stack }) => {
-    await page.goto('/nodes')
+    await page.goto('/servers')
     await serverRow(page, stack.serverName).getByRole('button', { name: '详情' }).click()
     await expect(page).toHaveURL(new RegExp(`/servers/${stack.serverId}$`))
     await expect(page.locator('.page-title')).toHaveText(stack.serverName)
@@ -62,7 +62,7 @@ test.describe('服务器', () => {
 
   test('新建服务器（带标签）→ 未安装；生成安装命令 / 注册令牌；维护 / 排空 / 恢复；状态与容量；编辑；删除', async ({ adminPage: page, api }) => {
     const name = uniqName('srv')
-    await page.goto('/nodes')
+    await page.goto('/servers')
 
     // 添加服务器：校验 → 填写
     await page.getByRole('button', { name: '添加服务器' }).click()
@@ -139,7 +139,7 @@ test.describe('服务器', () => {
       await page.locator('.header-actions').getByRole('button', { name: '删除' }).click()
       await confirmBox(page, '确定')
       await expectMessage(page, '服务器已删除')
-      await expect(page).toHaveURL(/\/nodes$/)
+      await expect(page).toHaveURL(/\/servers$/)
       await expect(serverRow(page, name)).toHaveCount(0)
       expect((await api.raw('GET', `/servers/${created.id}`)).status).toBe(404)
     } finally {
@@ -150,7 +150,7 @@ test.describe('服务器', () => {
   test('列表删除服务器（未注册的空服务器）', async ({ adminPage: page, api }) => {
     const name = uniqName('srvd')
     await api.post('/servers', { name, host: '10.255.0.2' })
-    await page.goto('/nodes')
+    await page.goto('/servers')
     await serverRow(page, name).getByRole('button', { name: '删除' }).click()
     await confirmBox(page, '确定')
     await expectMessage(page, '服务器已删除')

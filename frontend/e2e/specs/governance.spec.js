@@ -82,9 +82,11 @@ test.describe('升级待办', () => {
     const projCard = todoCard(page, '没有当前版本的项目')
     await expect(projCard).toContainText(project.name)
     await expect(projCard).not.toContainText(other.name)
-    // 侧边栏有"升级待办"、没有"系统管理"
+    // 侧边栏"系统管理"下有"安全审计""升级待办"，没有"用户管理"（maintainer 无 platform:users）
+    await expect(page.locator('.el-aside').getByText('系统管理')).toBeVisible()
     await expect(page.locator('.el-aside').getByText('升级待办')).toBeVisible()
-    await expect(page.locator('.el-aside').getByText('系统管理')).toHaveCount(0)
+    await expect(page.locator('.el-aside').getByText('安全审计')).toBeVisible()
+    await expect(page.locator('.el-aside').getByText('用户管理')).toHaveCount(0)
   })
 
   test('普通 developer 无权访问升级待办（跳回仪表盘）', async ({ page, api }) => {

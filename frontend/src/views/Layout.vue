@@ -6,7 +6,8 @@
         <span class="logo-text">CrawloPilot</span>
       </div>
       <el-menu
-        :default-active="$route.path"
+        :default-active="activeMenu"
+        :default-openeds="openedMenus"
         router
         background-color="var(--cp-sidebar-bg)"
         text-color="var(--cp-sidebar-text)"
@@ -27,58 +28,56 @@
           <span>爬虫管理</span>
         </el-menu-item>
         
-        <el-menu-item index="/tasks">
-          <el-icon><List /></el-icon>
-          <span>任务管理</span>
-        </el-menu-item>
+        <el-sub-menu index="tasks-group">
+          <template #title>
+            <el-icon><List /></el-icon>
+            <span>任务</span>
+          </template>
+          <el-menu-item index="/tasks">
+            <el-icon><List /></el-icon>
+            <span>任务管理</span>
+          </el-menu-item>
+          <el-menu-item index="/schedules">
+            <el-icon><Clock /></el-icon>
+            <span>定时任务</span>
+          </el-menu-item>
+          <!-- 死信只在分布式运行（Redis 集群连接）中产生 -->
+          <el-menu-item v-if="userStore.canAny('task:read')" index="/dead-letters">
+            <el-icon><Warning /></el-icon>
+            <span>死信管理</span>
+          </el-menu-item>
+        </el-sub-menu>
 
-        <el-menu-item index="/schedules">
-          <el-icon><Clock /></el-icon>
-          <span>定时任务</span>
-        </el-menu-item>
-
-        <el-menu-item v-if="userStore.canAny('task:read')" index="/dead-letters">
-          <el-icon><Warning /></el-icon>
-          <span>死信管理</span>
-        </el-menu-item>
-
-        <el-menu-item v-if="userStore.canAny('platform:nodes')" index="/nodes">
+        <el-menu-item v-if="userStore.canAny('platform:nodes')" index="/servers">
           <el-icon><Monitor /></el-icon>
           <span>服务器</span>
         </el-menu-item>
 
-        <el-menu-item v-if="userStore.canAny('alert:read')" index="/alerts/records">
-          <el-icon><Bell /></el-icon>
-          <span>告警记录</span>
-        </el-menu-item>
-
-        <el-menu-item v-if="userStore.canAny('alert:read')" index="/alerts/rules">
-          <el-icon><Bell /></el-icon>
-          <span>告警规则</span>
-        </el-menu-item>
-
-        <el-menu-item v-if="userStore.canAny('alert:read')" index="/alerts/channels">
-          <el-icon><Message /></el-icon>
-          <span>通知渠道</span>
-        </el-menu-item>
+        <el-sub-menu v-if="userStore.canAny('alert:read')" index="alerts-group">
+          <template #title>
+            <el-icon><Bell /></el-icon>
+            <span>告警</span>
+          </template>
+          <el-menu-item index="/alerts/records">
+            <el-icon><Bell /></el-icon>
+            <span>告警记录</span>
+          </el-menu-item>
+          <el-menu-item index="/alerts/rules">
+            <el-icon><Bell /></el-icon>
+            <span>告警规则</span>
+          </el-menu-item>
+          <el-menu-item index="/alerts/channels">
+            <el-icon><Message /></el-icon>
+            <span>通知渠道</span>
+          </el-menu-item>
+        </el-sub-menu>
 
         <el-menu-item index="/teams">
           <el-icon><UserFilled /></el-icon>
           <span>团队</span>
         </el-menu-item>
 
-        <el-menu-item v-if="userStore.canAny('audit:read') && !userStore.isAdmin" index="/audit">
-          <el-icon><Document /></el-icon>
-          <span>操作审计</span>
-        </el-menu-item>
-
-        <el-menu-item v-if="userStore.canAny('platform:system') || userStore.canAny('audit:read')"
-                      index="/governance/todos">
-          <el-icon><Warning /></el-icon>
-          <span>升级待办</span>
-        </el-menu-item>
-
-        <el-sub-menu v-if="userStore.isAdmin" index="system">
+        <el-sub-menu v-if="showSystemMenu" index="system">
           <template #title>
             <el-icon><Setting /></el-icon>
             <span>系统管理</span>
@@ -87,13 +86,14 @@
             <el-icon><User /></el-icon>
             <span>用户管理</span>
           </el-menu-item>
-          <el-menu-item index="/audit">
+          <el-menu-item v-if="userStore.canAny('audit:read')" index="/audit">
             <el-icon><Document /></el-icon>
-            <span>操作审计</span>
+            <span>安全审计</span>
           </el-menu-item>
-          <el-menu-item v-if="userStore.canAny('platform:users')" index="/login-logs">
-            <el-icon><Document /></el-icon>
-            <span>登录日志</span>
+          <!-- V2 → V3 升级的过渡功能，3.1 随旧执行器一起删除 -->
+          <el-menu-item v-if="canGovernance" index="/governance/todos">
+            <el-icon><Warning /></el-icon>
+            <span>升级待办</span>
           </el-menu-item>
         </el-sub-menu>
       </el-menu>
@@ -156,7 +156,7 @@
 
 <script setup>
 import { computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Odometer, Files, User, UserFilled, ArrowDown, Monitor, List, Aim, Setting, Moon, Sunny, Clock, Document, Bell, Message, Warning } from '@element-plus/icons-vue'
 import { logout as apiLogout } from '@/api/auth'
@@ -165,6 +165,25 @@ import { useThemeStore } from '@/stores/theme'
 
 const router = useRouter()
 const userStore = useUserStore()
+const route = useRoute()
+
+// 详情页高亮对应的列表菜单（/servers/3 → /servers）
+const MENU_ROOTS = ['/projects', '/spiders', '/tasks', '/schedules', '/dead-letters', '/servers',
+  '/alerts/records', '/alerts/rules', '/alerts/channels', '/teams', '/users', '/audit', '/governance/todos']
+const activeMenu = computed(() => MENU_ROOTS.find((r) => route.path === r || route.path.startsWith(`${r}/`)) || route.path)
+
+// 当前页面所在的子菜单默认展开
+const MENU_GROUPS = {
+  'tasks-group': ['/tasks', '/schedules', '/dead-letters'],
+  'alerts-group': ['/alerts/'],
+  system: ['/users', '/audit', '/governance/'],
+}
+const openedMenus = computed(() => Object.entries(MENU_GROUPS)
+  .filter(([, prefixes]) => prefixes.some((p) => route.path.startsWith(p)))
+  .map(([name]) => name))
+
+const canGovernance = computed(() => userStore.canAny('platform:system') || userStore.canAny('audit:read'))
+const showSystemMenu = computed(() => userStore.canAny('platform:users') || userStore.canAny('audit:read') || canGovernance.value)
 const themeStore = useThemeStore()
 
 const username = computed(() => userStore.username || '用户')

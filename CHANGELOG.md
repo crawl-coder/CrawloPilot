@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 前端：侧边栏菜单精简
+
+- 一级菜单由 14 项减为 8 项：任务管理、定时任务、死信管理归入"任务"子菜单；告警记录、告警规则、通知渠道归入"告警"子菜单；"系统管理"子菜单按权限显示（用户管理、安全审计、升级待办），团队 maintainer 也能看到其中有权限的条目。
+- "操作审计"与"登录日志"合并为"安全审计"页（两个页签，登录日志仅 `platform:users` 可见）；`/login-logs` 跳转到 `/audit?tab=login`。
+- 服务器列表路径由 `/nodes` 改为 `/servers`（旧路径跳转）；详情页高亮对应菜单，当前页面所在的子菜单自动展开。
+- E2E 新增导航用例（菜单结构、高亮与展开、旧路径跳转），全量 82 个用例通过。
+
 ### 测试：前端端到端测试
 
 - 新增 Playwright 端到端测试（`frontend/e2e`）：真实启动后端（SQLite）、前端、本机 Agent v1、Crawlo 演示站点与 mock webhook（可选专用 Redis），15 个栏目 spec 与 8 个关联流程（主流程、参数与密钥、失败与告警、团队与权限、版本发布与回滚、删除项目级联、API Token、服务器维护），共 79 个用例。`npm run e2e` 运行（需 `CRAWLO_TEST_PYTHON`、`CRAWLO_DEMO_SERVER`，见 `frontend/e2e/README.md`），不加入默认 CI，提供手动触发的 `e2e` workflow。`vite.config.js` 支持可选的 `VITE_PORT` / `VITE_PROXY_TARGET`。

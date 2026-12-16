@@ -51,7 +51,7 @@
             <div class="panel-header">
               <h3>服务器</h3>
               <el-link v-if="userStore.canAny('platform:nodes')" type="primary" :underline="'never'"
-                       @click="go('/nodes')">管理</el-link>
+                       @click="go('/servers')">管理</el-link>
             </div>
           </template>
           <template v-if="data?.servers">
