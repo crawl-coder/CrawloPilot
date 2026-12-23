@@ -31,7 +31,7 @@
 import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { changePassword } from '@/api/auth'
+import { changePassword, logout as apiLogout } from '@/api/auth'
 import { useUserStore } from '@/stores/user'
 
 const router = useRouter()
@@ -76,7 +76,9 @@ async function submit() {
   }
 }
 
-function handleLogout() {
+async function handleLogout() {
+  // 与顶栏"退出登录"一致：先让服务端吊销本账号的登录 token（失败也照常退出），再清本地状态
+  try { await apiLogout() } catch (e) { /* 忽略 */ }
   userStore.logout()
   router.push('/login')
 }

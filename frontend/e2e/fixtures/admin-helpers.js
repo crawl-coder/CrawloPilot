@@ -67,3 +67,19 @@ export async function pickOption(page, selectLocator, optionText, filterText) {
   }).toPass({ timeout: 20_000 })
 }
 
+/**
+ * 直接在 E2E 栈的 SQLite 库上执行一条写语句（仅用于接口无法构造的前置数据，
+ * 例如把调度的创建时间回拨到统计窗口之前）。params 为位置参数数组。
+ */
+export function sqliteExec(sql, params = []) {
+  const st = stackState()
+  const db = path.join(st.tmp, 'crawlopilot.db')
+  const python = process.env.CRAWLOPILOT_PYTHON || st.python || 'python3'
+  execFileSync(python, ['-I', '-c', [
+    'import json, sqlite3, sys',
+    'c = sqlite3.connect(sys.argv[1], timeout=30)',
+    'c.execute(sys.argv[2], json.loads(sys.argv[3]))',
+    'c.commit()'
+  ].join('\n'), db, sql, JSON.stringify(params)])
+}
+

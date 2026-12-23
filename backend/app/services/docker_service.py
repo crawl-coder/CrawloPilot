@@ -27,7 +27,8 @@ _SOCKET_PATH = None
 def _resolve_docker_socket(configured_host: str) -> str:
     """解析可用的 Docker socket 路径"""
     cfg = configured_host.replace('unix://', '')
-    for path in [cfg, '/var/run/docker.sock', '/Users/oscar/.docker/run/docker.sock']:
+    # Docker Desktop（macOS）的用户级 socket 在当前用户主目录下（不能写死某个开发者的路径）
+    for path in [cfg, '/var/run/docker.sock', os.path.expanduser('~/.docker/run/docker.sock')]:
         if os.path.exists(path):
             return path
     return cfg

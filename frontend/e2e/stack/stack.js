@@ -1,5 +1,6 @@
-// E2E 测试栈：在临时目录里启动 后端（SQLite）+ 前端（vite dev）+ 本机 Agent v1 + Crawlo 演示站点 + mock webhook
-// （可选：专用 Redis 实例，用于死信 / 集群连接）。
+// E2E 测试栈：在临时目录里启动 后端（SQLite）+ 前端（vite build + preview）+ 本机 Agent v1 + Crawlo 演示站点
+// + mock webhook / mock SMTP（可选：专用 Redis 实例，用于分布式运行 / 死信 / 集群连接；本地 HTTPS Git 服务器，
+// 用于 Git 型项目同步）。另导出 startExtraBackend：为个别用例单独起第二个后端（例如开放注册）。
 //
 // 用法：
 //   - Playwright global-setup / global-teardown 自动调用 startStack / stopStack；
@@ -11,7 +12,9 @@
 //   CRAWLO_TEST_PYTHON   必填：装有 crawlo 的 Python，作为 Agent 的任务解释器（--python）与演示站点解释器
 //   CRAWLO_DEMO_SERVER   必填：Crawlo 演示站点脚本（examples/simple_quickstart/demo_server.py）
 //   E2E_BACKEND_PORT=18100 E2E_FRONTEND_PORT=3100 E2E_DEMO_PORT=9150 E2E_WEBHOOK_PORT=9151 E2E_REDIS_PORT=9152
-//   E2E_REDIS_SERVER     redis-server 可执行文件（默认在 PATH 中查找；找不到则不起 Redis，死信用例只测空状态）
+//   E2E_SMTP_PORT=9153 E2E_GIT_PORT=9154 E2E_EXTRA_BACKEND_PORT=18101
+//   E2E_REDIS_SERVER     redis-server 可执行文件（默认在 PATH 中查找；找不到则不起 Redis，分布式 / 死信用例跳过）
+//   E2E_OPENSSL          openssl 可执行文件（默认在 PATH 中查找；找不到则不起 HTTPS Git 服务器，Git 同步用例跳过）
 //   E2E_KEEP_TMP=1       结束时保留临时目录（排查用）
 import { spawn, execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
@@ -87,17 +90,17 @@ function startProc(state, name, cmd, args, opts = {}) {
   return child
 }
 
-function writeEnvFile(state) {
+function writeEnvFile(state, { dir = state.tmp, overrides = {} } = {}) {
   const lines = {
     DEBUG: 'false',
     DATABASE_TYPE: 'sqlite',
-    SQLITE_PATH: path.join(state.tmp, 'crawlopilot.db'),
+    SQLITE_PATH: path.join(dir, 'crawlopilot.db'),
     JWT_SECRET_KEY: crypto.randomBytes(32).toString('hex'),
     CREDENTIAL_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
     INITIAL_ADMIN_PASSWORD: state.adminPassword,
     ALLOW_OPEN_REGISTER: 'false',
-    UPLOAD_DIR: path.join(state.tmp, 'uploads'),
-    RUN_LOG_DIR: path.join(state.tmp, 'run-logs'),
+    UPLOAD_DIR: path.join(dir, 'uploads'),
+    RUN_LOG_DIR: path.join(dir, 'run-logs'),
     PROCESS_ROLE: 'all',
     LOCAL_EXECUTOR_ENABLED: 'false',
     AGENT_PUBLIC_URL: state.backendUrl,
@@ -112,10 +115,13 @@ function writeEnvFile(state) {
     AGENT_CLAIM_MAX_WAIT_SECONDS: '5',
     AGENT_CLAIM_POLL_INTERVAL_SECONDS: '0.5',
     RUN_EVENTS_POLL_SECONDS: '0.5',
+    // Git 自动同步检查周期（默认 600 秒）缩短，自动同步用例几秒内就能看到新提交
+    PROJECT_SYNC_INTERVAL_SECONDS: '3',
     // 登录锁定放宽：登录失败用例不应锁住共享账号
-    LOGIN_MAX_FAILURES: '50'
+    LOGIN_MAX_FAILURES: '50',
+    ...overrides
   }
-  const file = path.join(state.tmp, 'crawlopilot.env')
+  const file = path.join(dir, 'crawlopilot.env')
   fs.writeFileSync(file, Object.entries(lines).map(([k, v]) => `${k}=${v}`).join('\n') + '\n', { mode: 0o600 })
   return file
 }
@@ -160,7 +166,9 @@ export async function startStack() {
     frontend: port('E2E_FRONTEND_PORT', 3100),
     demo: port('E2E_DEMO_PORT', 9150),
     webhook: port('E2E_WEBHOOK_PORT', 9151),
-    redis: port('E2E_REDIS_PORT', 9152)
+    redis: port('E2E_REDIS_PORT', 9152),
+    smtp: port('E2E_SMTP_PORT', 9153),
+    git: port('E2E_GIT_PORT', 9154)
   }
   const state = {
     tmp,
@@ -171,8 +179,11 @@ export async function startStack() {
     demoUrl: `http://127.0.0.1:${ports.demo}`,
     webhookUrl: `http://127.0.0.1:${ports.webhook}`,
     redisUrl: null,
+    smtp: { host: '127.0.0.1', port: ports.smtp },
+    git: null,
     adminPassword: `E2e-${crypto.randomBytes(9).toString('base64url')}9a`,
-    crawloPython
+    crawloPython,
+    python
   }
   try {
     for (const [name, p] of Object.entries(ports)) {
@@ -180,6 +191,14 @@ export async function startStack() {
     }
     const envFile = writeEnvFile(state)
     const backendEnv = { CRAWLOPILOT_ENV_FILE: envFile, PYTHONUNBUFFERED: '1' }
+    // 本地 HTTPS Git 服务器（自签证书）：后端的 git 子进程只通过 GIT_SSL_CAINFO 信任这张测试证书
+    const openssl = process.env.E2E_OPENSSL || which('openssl')
+    if (openssl) {
+      state.git = startGitServer(state, openssl)
+      backendEnv.GIT_SSL_CAINFO = state.git.certFile
+    } else {
+      log('未找到 openssl：不起 HTTPS Git 服务器，Git 同步用例跳过')
+    }
     const backendDir = path.join(REPO_ROOT, 'backend')
 
     log('迁移数据库')
@@ -193,7 +212,7 @@ export async function startStack() {
       cwd: backendDir, env: backendEnv
     })
     startProc(state, 'demo-site', crawloPython, [demoServer, '--port', String(ports.demo)])
-    startProc(state, 'mock-webhook', process.execPath, [path.join(here, 'mock-webhook.js'), String(ports.webhook)])
+    startProc(state, 'mock-webhook', process.execPath, [path.join(here, 'mock-webhook.js'), String(ports.webhook), String(ports.smtp)])
     // 前端：默认 build + preview（产物在临时目录，不在仓库里留 dist）。vite dev 首次访问新页面时会因依赖预构建
     // 整页刷新，导致用例偶发失败；E2E_FRONTEND_MODE=dev 可改用 dev server（调试前端时）
     const vite = path.join(FRONTEND_DIR, 'node_modules/vite/bin/vite.js')
@@ -222,6 +241,8 @@ export async function startStack() {
     await waitFor(() => httpOk(`${state.backendUrl}/api/v1/auth/config`), { timeout: 90000, what: '后端就绪' })
     await waitFor(() => httpOk(`${state.demoUrl}/news/1`), { what: '演示站点就绪' })
     await waitFor(() => httpOk(`${state.webhookUrl}/_requests`), { what: 'mock webhook 就绪' })
+    await waitFor(() => portInUse(ports.smtp), { what: 'mock SMTP 就绪' })
+    if (state.git) await waitFor(() => portInUse(ports.git), { what: 'HTTPS Git 服务器就绪' })
     await waitFor(() => httpOk(`${state.frontendUrl}/login`), { timeout: 90000, what: '前端就绪' })
     if (state.redisUrl) await waitFor(() => portInUse(ports.redis), { what: 'Redis 就绪' })
 
@@ -254,6 +275,55 @@ export async function startStack() {
     await stopStack(state)
     throw e
   }
+}
+
+/** 生成自签证书（仅 127.0.0.1 / localhost）并启动本地 HTTPS Git 服务器，返回 { baseUrl, reposRoot, certFile } */
+function startGitServer(state, openssl) {
+  const dir = path.join(state.tmp, 'git')
+  const reposRoot = path.join(dir, 'repos')
+  fs.mkdirSync(reposRoot, { recursive: true })
+  const certFile = path.join(dir, 'cert.pem')
+  const keyFile = path.join(dir, 'key.pem')
+  execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyFile, '-out', certFile,
+    '-days', '2', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost'],
+  { stdio: ['ignore', 'ignore', 'ignore'] })
+  startProc(state, 'git-https', process.execPath, [path.join(here, 'git-https-server.js'), String(state.ports.git),
+    reposRoot, certFile, keyFile])
+  return { baseUrl: `https://127.0.0.1:${state.ports.git}`, reposRoot, certFile }
+}
+
+/**
+ * 单独起第二个后端实例（独立 SQLite 库与临时目录，不影响共享栈），用于需要不同配置的用例（例如开放注册）。
+ * 浏览器侧用 page.route 把 /api 请求转发到它即可复用同一个前端。返回 { url, adminPassword, stop() }。
+ */
+export async function startExtraBackend(overrides = {}, { python = process.env.CRAWLOPILOT_PYTHON || 'python3' } = {}) {
+  fs.mkdirSync(E2E_ROOT, { recursive: true })
+  const tmp = fs.mkdtempSync(path.join(E2E_ROOT, 'extra-backend-'))
+  fs.mkdirSync(path.join(tmp, 'logs'))
+  const p = port('E2E_EXTRA_BACKEND_PORT', 18101)
+  if (await portInUse(p)) throw new Error(`端口 ${p}（extra backend）已被占用，请释放或用 E2E_EXTRA_BACKEND_PORT 覆盖`)
+  const state = {
+    tmp,
+    procs: [],
+    backendUrl: `http://127.0.0.1:${p}`,
+    frontendUrl: `http://127.0.0.1:${port('E2E_FRONTEND_PORT', 3100)}`,
+    adminPassword: `E2e-${crypto.randomBytes(9).toString('base64url')}9a`
+  }
+  const envFile = writeEnvFile(state, { overrides })
+  const backendEnv = { CRAWLOPILOT_ENV_FILE: envFile, PYTHONUNBUFFERED: '1' }
+  const backendDir = path.join(REPO_ROOT, 'backend')
+  try {
+    const migrateLog = fs.openSync(path.join(tmp, 'logs', 'migrate.log'), 'a')
+    execFileSync(python, ['scripts/migrate.py'], { cwd: backendDir, env: { ...process.env, ...backendEnv }, stdio: ['ignore', migrateLog, migrateLog] })
+    startProc(state, 'extra-backend', python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(p)], {
+      cwd: backendDir, env: backendEnv
+    })
+    await waitFor(() => httpOk(`${state.backendUrl}/api/v1/auth/config`), { timeout: 90000, what: '第二个后端就绪' })
+  } catch (e) {
+    await stopStack(state)
+    throw e
+  }
+  return { url: state.backendUrl, adminPassword: state.adminPassword, stop: () => stopStack(state) }
 }
 
 export async function stopStack(state) {
