@@ -54,39 +54,38 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="规则 / 类型" min-width="150">
+      <el-table-column label="规则 / 类型" min-width="140">
         <template #default="{ row }">
           <div>{{ row.rule_name || `规则#${row.rule_id}` }}</div>
           <div class="sub-text">{{ row.event_type }}</div>
         </template>
       </el-table-column>
-      <el-table-column prop="target_name" label="对象" width="130" show-overflow-tooltip />
-      <el-table-column prop="message" label="消息" min-width="240" show-overflow-tooltip />
-      <el-table-column prop="severity" label="级别" width="90">
+      <el-table-column prop="target_name" label="对象" width="120" show-overflow-tooltip />
+      <el-table-column prop="message" label="消息" min-width="200" show-overflow-tooltip />
+      <el-table-column prop="severity" label="级别" width="84">
         <template #default="{ row }">
           <el-tag :type="severityType(row.severity)" size="small">{{ row.severity }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="命中次数" width="90" align="center">
+      <el-table-column label="命中" width="64" align="center">
         <template #default="{ row }">{{ row.occurrence_count || 1 }}</template>
       </el-table-column>
-      <el-table-column label="首次时间" width="160">
-        <template #default="{ row }">{{ formatTime(row.first_seen_at || row.created_at) }}</template>
+      <!-- 首次 / 最近 / 恢复合为一列：三列各 160px 时表格超出常见屏宽，最近时间被固定的操作列遮住 -->
+      <el-table-column label="时间" width="210">
+        <template #default="{ row }">
+          <div class="time-line"><span class="time-label">首次</span>{{ formatTime(row.first_seen_at || row.created_at) }}</div>
+          <div class="time-line"><span class="time-label">最近</span>{{ formatTime(row.last_seen_at || row.created_at) }}</div>
+          <div v-if="row.resolved_at" class="time-line"><span class="time-label">恢复</span>{{ formatTime(row.resolved_at) }}</div>
+        </template>
       </el-table-column>
-      <el-table-column label="最近时间" width="160">
-        <template #default="{ row }">{{ formatTime(row.last_seen_at || row.created_at) }}</template>
-      </el-table-column>
-      <el-table-column label="恢复时间" width="160">
-        <template #default="{ row }">{{ row.resolved_at ? formatTime(row.resolved_at) : '-' }}</template>
-      </el-table-column>
-      <el-table-column label="确认" width="90">
+      <el-table-column label="确认" width="80">
         <template #default="{ row }">
           <el-tag :type="row.acknowledged ? 'success' : 'info'" size="small">
             {{ row.acknowledged ? '已确认' : '未确认' }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column v-if="canWrite" label="操作" width="150" fixed="right">
+      <el-table-column v-if="canWrite" label="操作" width="140" fixed="right">
         <template #default="{ row }">
           <el-button v-if="!row.acknowledged && canEditRecord(row)" size="small" type="primary" plain @click="handleAck(row)">确认</el-button>
           <el-button v-if="row.status !== 'resolved' && canEditRecord(row)" size="small" type="success" plain @click="handleResolve(row)">解决</el-button>
@@ -221,4 +220,13 @@ onMounted(async () => {
 .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 8px; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .sub-text { color: #999; font-size: 12px; }
+.time-line {
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.time-label {
+  color: var(--el-text-color-secondary);
+  margin-right: 6px;
+}
 </style>

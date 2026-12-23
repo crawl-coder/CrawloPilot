@@ -32,13 +32,14 @@
     <!-- 调度列表 -->
     <el-card shadow="never" class="table-card">
       <el-table v-loading="loading" :data="pagedSchedules" empty-text="暂无定时任务">
-        <el-table-column label="爬虫" min-width="180">
+        <el-table-column label="爬虫 / 项目" min-width="170">
           <template #default="{ row }">
             <el-link type="primary" @click="goSpider(row)">{{ row.spider_name }}</el-link>
+            <div class="sub-project">{{ projectName(row.project_id) }}</div>
           </template>
         </el-table-column>
 
-        <el-table-column label="触发方式" width="120">
+        <el-table-column label="触发方式" width="90">
           <template #default="{ row }">
             <el-tag :type="typeTagType(row.schedule_type)" size="small">
               {{ typeText(row.schedule_type) }}
@@ -46,11 +47,11 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="目标" min-width="140" show-overflow-tooltip>
+        <el-table-column label="目标" min-width="110" show-overflow-tooltip>
           <template #default="{ row }">{{ formatTarget(row) }}</template>
         </el-table-column>
 
-        <el-table-column label="触发配置" min-width="160">
+        <el-table-column label="触发配置" min-width="130">
           <template #default="{ row }">
             <span v-if="row.schedule_type === 'cron'" class="mono">{{ row.cron_expr }}</span>
             <span v-else-if="row.schedule_type === 'interval'">
@@ -62,43 +63,39 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="下次运行" width="180">
+
+        <!-- 下次 / 上次运行与最近结果合为一列，避免表格超出常见屏宽、被固定的操作列遮住 -->
+        <el-table-column label="运行" width="230">
           <template #default="{ row }">
-            <span v-if="row.enabled && (row.next_fire_at || row.next_run_time)" class="nowrap">
-              {{ formatDateTime(row.next_fire_at || row.next_run_time) }}
-            </span>
-            <span v-else>-</span>
+            <div class="time-line">
+              <span class="time-label">下次</span>
+              <span v-if="row.enabled && (row.next_fire_at || row.next_run_time)">{{ formatDateTime(row.next_fire_at || row.next_run_time) }}</span>
+              <span v-else>-</span>
+            </div>
+            <div class="time-line">
+              <span class="time-label">上次</span>
+              <span v-if="row.last_run_at">{{ formatDateTime(row.last_run_at) }}</span>
+              <span v-else>-</span>
+              <el-tag v-if="row.last_run_status" :type="statusTagType(row.last_run_status)" size="small" class="last-status">
+                {{ statusText(row.last_run_status) }}
+              </el-tag>
+            </div>
           </template>
         </el-table-column>
 
-        <el-table-column label="策略" width="150">
+        <el-table-column label="策略" width="110">
           <template #default="{ row }">
-            <el-tag size="small" type="info" style="margin-right: 4px">
+            <el-tag size="small" type="info" class="policy-tag">
               {{ overlapText(row.overlap_policy) }}
             </el-tag>
-            <el-tag size="small" :type="row.misfire_policy === 'run_once' ? 'warning' : 'info'">
+            <el-tag size="small" :type="row.misfire_policy === 'run_once' ? 'warning' : 'info'" class="policy-tag">
               {{ misfireText(row.misfire_policy) }}
             </el-tag>
           </template>
         </el-table-column>
 
-        <el-table-column label="上次运行" width="180">
-          <template #default="{ row }">
-            <span v-if="row.last_run_at" class="nowrap">{{ formatDateTime(row.last_run_at) }}</span>
-            <span v-else>-</span>
-          </template>
-        </el-table-column>
 
-        <el-table-column label="最近结果" width="100">
-          <template #default="{ row }">
-            <el-tag v-if="row.last_run_status" :type="statusTagType(row.last_run_status)" size="small">
-              {{ statusText(row.last_run_status) }}
-            </el-tag>
-            <span v-else>-</span>
-          </template>
-        </el-table-column>
-
-        <el-table-column label="状态" width="90">
+        <el-table-column label="状态" width="70">
           <template #default="{ row }">
             <el-switch
               :model-value="row.enabled"
@@ -109,20 +106,20 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="300" fixed="right">
+        <el-table-column label="操作" width="250" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
               <template v-if="canWrite(row)">
-                <el-button size="small" @click="openEdit(row)">编辑</el-button>
-                <el-button size="small" type="success" plain @click="runNow(row)">
+                <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
+                <el-button link type="success" @click="runNow(row)">
                   运行
                 </el-button>
-                <el-button size="small" type="danger" plain @click="remove(row)">
+                <el-button link type="danger" @click="remove(row)">
                   删除
                 </el-button>
               </template>
-              <el-button size="small" @click="showFires(row)">记录</el-button>
-              <el-button size="small" @click="showHistory(row)">历史</el-button>
+              <el-button link type="primary" @click="showFires(row)">记录</el-button>
+              <el-button link type="primary" @click="showHistory(row)">历史</el-button>
             </div>
           </template>
         </el-table-column>
@@ -224,6 +221,9 @@ const firesSchedule = ref(null)
 // 选项（表单下拉 + 列表"目标"列显示服务器 / 旧节点名称）
 const spiderOptions = ref([])
 const projectOptions = ref([])
+// 不同项目可以有同名爬虫：列表里同时显示项目名
+const projectNames = computed(() => new Map(projectOptions.value.map((p) => [p.id, p.name])))
+const projectName = (id) => (id == null ? '—' : projectNames.value.get(id) || `#${id}`)
 const nodeOptions = ref([])
 const serverOptions = ref([])
 
@@ -434,5 +434,26 @@ onMounted(() => {
 .mono {
   font-family: var(--cp-mono-font, 'SF Mono', Menlo, Consolas, monospace);
   font-size: 12px;
+}
+.sub-project {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.4;
+}
+.time-line {
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+.time-label {
+  color: var(--el-text-color-secondary);
+  margin-right: 6px;
+}
+.last-status {
+  margin-left: 6px;
+}
+.policy-tag {
+  display: table;
+  margin: 2px 0;
 }
 </style>
