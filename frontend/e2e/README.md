@@ -29,7 +29,7 @@ export CRAWLOPILOT_PYTHON=/path/to/venv/bin/python          # 装好 backend/req
 export CRAWLO_TEST_PYTHON=/path/to/crawlo/.venv/bin/python   # 必填：装有 crawlo（与 aiohttp）的解释器
 export CRAWLO_DEMO_SERVER=/path/to/Crawlo/examples/simple_quickstart/demo_server.py   # 必填
 
-npm run e2e                                  # 全部用例（约 6～8 分钟）
+npm run e2e                                  # 全部用例（250 个，约 15 分钟）
 npm run e2e -- specs/projects.spec.js        # 单个文件
 npm run e2e -- --grep 主流程                  # 按名称
 ```

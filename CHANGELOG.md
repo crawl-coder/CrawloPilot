@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 测试：按角色的按钮显隐与界面细节
+
+- 端到端测试 129 → 250 个用例，覆盖矩阵已覆盖 69% → 84%（未覆盖 91 → 26，剩余项需旧执行器 / Docker / 大量数据等）。新增 `role-visibility.spec`：admin / owner / maintainer / developer / viewer 逐页断言写操作按钮的显示与隐藏，隐藏的操作直接调接口确认 403、跨团队 404，受限作用域 API Token 的"无权查看"提示；新增 projects / spiders / tasks / servers / admin 五个界面细节 spec（返回、刷新、对话框校验与取消、调度子表单、趋势图、实时跟随、旧通道、剪贴板复制等）。
+- 已知缺陷（测试已锁定或记录）：developer 界面上看不到"发布 / 回滚"按钮，但发布接口只要求 `code:write`、可直接调用（`test.fail` 锁定）；旧通道列表"服务器"列恒为"未关联"；编辑 SSH 旧通道的端口不更新 `ssh_port`。
+
 ### 修复：密钥轮换后旧运行日志打码失效（安全）
 
 - 日志以原始内容保存、读取时按密钥值打码；此前只按密钥的**当前值**打码，密钥轮换或删除后，历史运行日志里的旧值会以明文显示。现在 Agent 领取运行时，把 env 中 `secret:<name>` 解析出的值加密保存为运行的快照（`task_instance.secret_values_enc`，Fernet，迁移 `p5_secret_snapshot`），日志查询、下载、SSE 按"快照 + 当前值"打码；快照只增不减（重发或分布式多个 worker 领取期间轮换时新旧值都保留）。迁移前领取的运行没有快照，仍按当前值打码。
