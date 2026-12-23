@@ -453,7 +453,7 @@ def _get_schedule_or_404(db, schedule_id) -> Schedule:
 
 @router.get("", response_model=List[ScheduleOut])
 @requires(Perm.SCHEDULE_READ)
-async def list_schedules(
+def list_schedules(
     project_id: Optional[int] = None,
     team_id: Optional[int] = None,
     spider_id: Optional[int] = None,
@@ -508,7 +508,7 @@ def _preview_next_fires(sched_like: Schedule, count: int, now_utc: Optional[date
 
 @router.get("/preview")
 @requires(AUTHENTICATED)
-async def preview_schedule(
+def preview_schedule(
     schedule_type: str,
     cron_expr: Optional[str] = None,
     interval_seconds: Optional[int] = None,
@@ -537,7 +537,7 @@ async def preview_schedule(
 @router.post("", response_model=ScheduleOut, status_code=201)
 @audit_action("schedule.create", "schedule")
 @requires(Perm.SCHEDULE_WRITE)
-async def create_schedule(
+def create_schedule(
     data: ScheduleCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -611,7 +611,7 @@ async def create_schedule(
 @router.post("/{schedule_id}/preview")
 @no_audit("只读预览，不修改调度")
 @requires(Perm.SCHEDULE_READ)
-async def preview_schedule_by_id(
+def preview_schedule_by_id(
     schedule_id: int,
     body: Optional[PreviewRequest] = None,
     count: Optional[int] = None,
@@ -632,7 +632,7 @@ async def preview_schedule_by_id(
 
 @router.get("/{schedule_id}", response_model=ScheduleOut)
 @requires(Perm.SCHEDULE_READ)
-async def get_schedule(
+def get_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -645,7 +645,7 @@ async def get_schedule(
 @router.patch("/{schedule_id}", response_model=ScheduleOut)
 @audit_action("schedule.update", "schedule")
 @requires(Perm.SCHEDULE_WRITE)
-async def update_schedule(
+def update_schedule(
     schedule_id: int,
     data: ScheduleUpdate,
     db: Session = Depends(get_db),
@@ -757,7 +757,7 @@ async def update_schedule(
 @router.delete("/{schedule_id}")
 @audit_action("schedule.delete", "schedule")
 @requires(Perm.SCHEDULE_WRITE)
-async def delete_schedule(
+def delete_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -782,7 +782,7 @@ async def delete_schedule(
 @router.post("/{schedule_id}/enable", response_model=ScheduleOut)
 @audit_action("schedule.enable", "schedule")
 @requires(Perm.SCHEDULE_WRITE)
-async def enable_schedule(
+def enable_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -809,7 +809,7 @@ async def enable_schedule(
 @router.post("/{schedule_id}/disable", response_model=ScheduleOut)
 @audit_action("schedule.disable", "schedule")
 @requires(Perm.SCHEDULE_WRITE)
-async def disable_schedule(
+def disable_schedule(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -832,7 +832,7 @@ async def disable_schedule(
 @router.post("/{schedule_id}/run-now")
 @audit_action("schedule.run_now", "schedule")
 @requires(Perm.SCHEDULE_WRITE)
-async def run_schedule_now(
+def run_schedule_now(
     schedule_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -860,7 +860,7 @@ async def run_schedule_now(
 
 @router.get("/{schedule_id}/fires")
 @requires(Perm.SCHEDULE_READ)
-async def schedule_fires(
+def schedule_fires(
     schedule_id: int,
     outcome: Optional[str] = None,
     skip: int = 0,
@@ -900,7 +900,7 @@ async def schedule_fires(
 
 @router.get("/{schedule_id}/history")
 @requires(Perm.SCHEDULE_READ)
-async def schedule_history(
+def schedule_history(
     schedule_id: int,
     limit: int = 20,
     db: Session = Depends(get_db),

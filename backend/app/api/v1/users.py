@@ -58,7 +58,7 @@ def _ensure_admin_remains(db: Session, target: User, will_be_active: bool, will_
 
 @router.get("")
 @requires(Perm.PLATFORM_USERS)
-async def list_users(
+def list_users(
     skip: int = 0,
     limit: int = 20,
     username: Optional[str] = None,
@@ -106,7 +106,7 @@ async def list_users(
 
 @router.get("/{user_id}", response_model=UserOut)
 @requires(Perm.PLATFORM_USERS)
-async def get_user(
+def get_user(
     user_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_user_admin),
@@ -118,7 +118,7 @@ async def get_user(
 @router.post("", response_model=UserOut, status_code=status.HTTP_201_CREATED)
 @audit_action("user.create", "user")
 @requires(Perm.PLATFORM_USERS)
-async def create_user(
+def create_user(
     user_data: UserCreate,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_user_admin),
@@ -159,7 +159,7 @@ async def create_user(
 @router.put("/{user_id}", response_model=UserOut)
 @audit_action("user.update", "user")
 @requires(Perm.PLATFORM_USERS)
-async def update_user(
+def update_user(
     user_id: int,
     user_data: UserUpdate,
     db: Session = Depends(get_db),
@@ -209,7 +209,7 @@ async def update_user(
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 @audit_action("user.disable", "user")
 @requires(Perm.PLATFORM_USERS)
-async def delete_user(
+def delete_user(
     user_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_user_admin),
@@ -230,7 +230,7 @@ async def delete_user(
 @router.post("/{user_id}/reset-password")
 @audit_action("user.password.reset", "user")
 @requires(Perm.PLATFORM_USERS)
-async def reset_password(
+def reset_password(
     user_id: int,
     body: Optional[ResetPasswordRequest] = Body(None),
     new_password: Optional[str] = Query(None, deprecated=True,
@@ -261,7 +261,7 @@ async def reset_password(
 @router.post("/{user_id}/toggle-status")
 @audit_action("user.status.toggle", "user")
 @requires(Perm.PLATFORM_USERS)
-async def toggle_user_status(
+def toggle_user_status(
     user_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_user_admin),
@@ -286,7 +286,7 @@ async def toggle_user_status(
 @router.post("/{user_id}/approve", response_model=UserOut)
 @audit_action("user.approve", "user")
 @requires(Perm.PLATFORM_USERS)
-async def approve_user(
+def approve_user(
     user_id: int,
     body: Optional[ApproveRequest] = Body(None),
     db: Session = Depends(get_db),

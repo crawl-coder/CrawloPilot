@@ -37,7 +37,7 @@ spider_router = APIRouter(prefix="/spiders", tags=["运行"])
 
 @spider_router.get("/{spider_id}/runs/trend")
 @requires(Perm.SPIDER_READ)
-async def spider_runs_trend(
+def spider_runs_trend(
     spider_id: int,
     limit: int = 30,
     db: Session = Depends(get_db),
@@ -90,7 +90,7 @@ async def get_run_logs(
 
 @router.get("/{run_id}/logs/download")
 @requires(Perm.TASK_READ)
-async def download_run_logs(
+def download_run_logs(
     run_id: int,
     worker: Optional[str] = Query(None, description="worker 名；不传 / all = 全部合并"),
     db: Session = Depends(get_db),
@@ -178,20 +178,29 @@ async def _event_stream(request: Request, run_id: int, worker: Optional[str], of
     started = time.monotonic()
     deadline = started + max(1, int(settings.RUN_EVENTS_MAX_SECONDS))
 
-    def load_run(db):
-        return db.get(TaskInstance, run_id)
+    # 数据库 / 磁盘读取都放进线程池（asyncio.to_thread），每轮轮询不阻塞事件循环
+    def initial():
+        db = SessionLocal()
+        try:
+            run = db.get(TaskInstance, run_id)
+            created = run.created_at
+            values = secret_values_for_run(db, run) if run is not None else []
+            snap = (created, _run_snapshot(db, run_id), _stats_snapshot(db, run_id), values or [])
+        finally:
+            db.close()
+        return snap + (_parse_positions(store, run_id, created, worker, offset),)
 
-    db = SessionLocal()
-    try:
-        run = load_run(db)
-        created_at = run.created_at
-        status = _run_snapshot(db, run_id)
-        stats = _stats_snapshot(db, run_id)
-        mask_values = secret_values_for_run(db, run) if run is not None else []
-    finally:
-        db.close()
-    mask_values = mask_values or []
-    positions = _parse_positions(store, run_id, created_at, worker, offset)
+    def poll_once():
+        db = SessionLocal()
+        try:
+            if db.get(TaskInstance, run_id) is None:
+                return None
+            rows = db.query(RunWorker.worker_id).filter(RunWorker.run_id == run_id).all()
+            return _run_snapshot(db, run_id), _stats_snapshot(db, run_id), rows
+        finally:
+            db.close()
+
+    created_at, status, stats, mask_values, positions = await asyncio.to_thread(initial)
     last_status = status
     last_stats = stats
     last_send = time.monotonic()
@@ -204,17 +213,11 @@ async def _event_stream(request: Request, run_id: int, worker: Optional[str], of
             return
         if time.monotonic() >= deadline:
             return
-        db = SessionLocal()
-        try:
-            run = load_run(db)
-            if run is None:
-                yield _sse("end", {"status": None, "reason": "not_found"})
-                return
-            cur_status = _run_snapshot(db, run_id)
-            cur_stats = _stats_snapshot(db, run_id)
-            worker_rows = db.query(RunWorker.worker_id).filter(RunWorker.run_id == run_id).all()
-        finally:
-            db.close()
+        snap = await asyncio.to_thread(poll_once)
+        if snap is None:
+            yield _sse("end", {"status": None, "reason": "not_found"})
+            return
+        cur_status, cur_stats, worker_rows = snap
         final = cur_status["status"] in {_val(s) for s in TERMINAL}
 
         # 新出现的 worker 从 0 开始读（保留其全部日志）
@@ -276,7 +279,7 @@ async def _event_stream(request: Request, run_id: int, worker: Optional[str], of
 
 @router.get("/{run_id}/events")
 @requires(Perm.TASK_READ)
-async def run_events(
+def run_events(
     run_id: int,
     request: Request,
     worker: Optional[str] = Query(None, description="只看某个 worker；不传 = 全部 worker"),

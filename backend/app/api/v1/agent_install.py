@@ -19,7 +19,7 @@ router = APIRouter(prefix="/agent-install", tags=["Agent 安装"])
 
 @router.get("/install.sh", response_class=PlainTextResponse)
 @requires(PUBLIC)
-async def install_script():
+def install_script():
     if deploy.agent_script_info() is None:
         raise HTTPException(status_code=404, detail="控制面还没有 Agent v1 客户端文件（agent/crawlo_agent_v1.py）")
     return PlainTextResponse(deploy.render_install_script(), media_type="text/x-shellscript")
@@ -27,7 +27,7 @@ async def install_script():
 
 @router.get("/crawlo_agent_v1.py")
 @requires(PUBLIC)
-async def agent_file():
+def agent_file():
     info = deploy.agent_script_info()
     if info is None:
         raise HTTPException(status_code=404, detail="控制面还没有 Agent v1 客户端文件（agent/crawlo_agent_v1.py）")

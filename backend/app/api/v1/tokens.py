@@ -20,7 +20,7 @@ router = APIRouter(prefix="/tokens", tags=["API Token"])
 
 @router.get("", response_model=List[ApiTokenOut])
 @requires(Perm.PLATFORM_TOKENS)
-async def list_tokens(
+def list_tokens(
     user_id: Optional[int] = None,
     include_revoked: bool = False,
     db: Session = Depends(get_db),
@@ -37,7 +37,7 @@ async def list_tokens(
 @router.delete("/{token_id}")
 @audit_action("token.revoke", "api_token")
 @requires(Perm.PLATFORM_TOKENS)
-async def revoke_token(
+def revoke_token(
     token_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require(Perm.PLATFORM_TOKENS)),

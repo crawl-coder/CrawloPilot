@@ -131,7 +131,7 @@ def _require_legacy_or_410() -> None:
 @router.post("", response_model=NodeCreatedResponse)
 @audit_action("node.create", "node")
 @requires(Perm.PLATFORM_NODES)
-async def create_node(
+def create_node(
     node_data: NodeCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
@@ -180,7 +180,7 @@ async def create_node(
 @router.put("/{node_id}", response_model=NodeResponse)
 @audit_action("node.update", "node")
 @requires(Perm.PLATFORM_NODES)
-async def update_node(
+def update_node(
     node_id: int,
     node_data: NodeUpdate,
     db: Session = Depends(get_db),
@@ -223,7 +223,7 @@ async def update_node(
 
 @router.get("", response_model=List[NodeResponse])
 @requires(Perm.NODE_READ)
-async def list_nodes(
+def list_nodes(
     status: Optional[NodeStatus] = None,
     limit: int = 100,
     offset: int = 0,
@@ -252,7 +252,7 @@ async def list_nodes(
 
 @router.get("/{node_id}", response_model=NodeResponse)
 @requires(Perm.NODE_READ)
-async def get_node(
+def get_node(
     node_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.NODE_READ))
@@ -277,7 +277,7 @@ async def get_node(
 @router.post("/{node_id}/agent-token/rotate", response_model=AgentTokenResponse)
 @audit_action("node.agent_token.rotate", "node")
 @requires(Perm.PLATFORM_NODES)
-async def rotate_agent_token(
+def rotate_agent_token(
     node_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
@@ -296,7 +296,7 @@ async def rotate_agent_token(
 @router.post("/{node_id}/test", response_model=NodeTestResult)
 @audit_action("node.test", "node")
 @requires(Perm.PLATFORM_NODES)
-async def test_node_connection(
+def test_node_connection(
     node_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
@@ -320,7 +320,7 @@ async def test_node_connection(
 @router.post("/health-check")
 @audit_action("node.health_check", "node")
 @requires(Perm.PLATFORM_NODES)
-async def check_all_nodes_health(
+def check_all_nodes_health(
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
 ):
@@ -337,7 +337,7 @@ async def check_all_nodes_health(
 @router.post("/{node_id}/drain")
 @audit_action("node.drain", "node")
 @requires(Perm.PLATFORM_NODES)
-async def drain_node(
+def drain_node(
     node_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
@@ -364,7 +364,7 @@ async def drain_node(
 @router.post("/{node_id}/activate")
 @audit_action("node.activate", "node")
 @requires(Perm.PLATFORM_NODES)
-async def activate_node(
+def activate_node(
     node_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
@@ -393,7 +393,7 @@ async def activate_node(
 @router.delete("/{node_id}")
 @audit_action("node.delete", "node")
 @requires(Perm.PLATFORM_NODES)
-async def delete_node(
+def delete_node(
     node_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.PLATFORM_NODES))
@@ -421,7 +421,7 @@ async def delete_node(
 
 @router.get("/{node_id}/containers")
 @requires(Perm.NODE_READ)
-async def get_node_containers(
+def get_node_containers(
     node_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require(Perm.NODE_READ))

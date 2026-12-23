@@ -1,5 +1,7 @@
 from typing import Optional
 
+import anyio.from_thread
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from app.core.audit import AuditContext, audit_action, diff_changes, get_audit
@@ -210,7 +212,7 @@ def get_project(
 @router.patch("/{project_id}", response_model=ProjectInDB)
 @audit_action("project.update", "project")
 @requires(Perm.PROJECT_WRITE, Perm.PROJECT_DELETE)
-async def update_project(
+def update_project(
     project_id: int,
     project_data: ProjectUpdate,
     db: Session = Depends(get_db),
@@ -233,7 +235,7 @@ async def update_project(
         changes = diff_changes(project, update_data)
         for key, value in update_data.items():
             setattr(project, key, value)
-        await _delete_project_cascade(db, project, audit, extra_changes=changes)
+        _delete_project_cascade(db, project, audit, extra_changes=changes)
         db.refresh(project)
         return project
     changes = diff_changes(project, update_data)
@@ -293,8 +295,11 @@ def _cascade_project_delete(db: Session, project: Project) -> dict:
             "legacy_running": legacy_running, "stop_failed": failed}
 
 
-async def _stop_legacy_runs(db: Session, run_ids, failed: dict) -> list:
-    """旧执行器运行中的运行：走现有停止服务（找不到句柄等失败只记录，不阻止删除）"""
+def _stop_legacy_runs(db: Session, run_ids, failed: dict) -> list:
+    """旧执行器运行中的运行：走现有停止服务（找不到句柄等失败只记录，不阻止删除）。
+
+    在线程池里调用（路由是普通 def）；停止服务是 async（旧执行器的 stop_task），用
+    anyio.from_thread.run 回到事件循环执行，本线程等待其结束——会话仍是顺序使用，不会被并发访问。"""
     from app.models import TaskInstance
     from app.services.task_service import TaskStopError, stop_task_instance
     stopped = []
@@ -303,7 +308,7 @@ async def _stop_legacy_runs(db: Session, run_ids, failed: dict) -> list:
         if task is None:
             continue
         try:
-            await stop_task_instance(db, task)
+            anyio.from_thread.run(stop_task_instance, db, task)
             stopped.append(run_id)
         except TaskStopError as e:
             failed[str(run_id)] = str(e)[:200]
@@ -313,14 +318,15 @@ async def _stop_legacy_runs(db: Session, run_ids, failed: dict) -> list:
     return stopped
 
 
-async def _delete_project_cascade(db: Session, project: Project, audit: AuditContext,
-                                  extra_changes: Optional[dict] = None) -> dict:
+def _delete_project_cascade(db: Session, project: Project, audit: AuditContext,
+                            extra_changes: Optional[dict] = None) -> dict:
+    """删除级联（批量改调度 / 运行状态，可能较慢）：同步执行，调用方路由是普通 def（线程池）"""
     old_status = project.status
     project.status = ProjectStatus.DELETED
     stats = _cascade_project_delete(db, project)
     db.commit()  # 项目状态 + 调度停用 + 排队取消 + Agent 运行 STOPPING 同一事务提交
     legacy = stats.pop("legacy_running")
-    stats["legacy_stopped"] = await _stop_legacy_runs(db, legacy, stats["stop_failed"]) if legacy else []
+    stats["legacy_stopped"] = _stop_legacy_runs(db, legacy, stats["stop_failed"]) if legacy else []
     changes = dict(extra_changes or {})
     changes["status"] = {"from": getattr(old_status, "value", old_status), "to": "deleted"}
     changes["cascade"] = {"from": None, "to": stats}
@@ -332,7 +338,7 @@ async def _delete_project_cascade(db: Session, project: Project, audit: AuditCon
 @router.delete("/{project_id}")
 @audit_action("project.delete", "project")
 @requires(Perm.PROJECT_DELETE)
-async def delete_project(
+def delete_project(
     project_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_principal),
@@ -340,5 +346,5 @@ async def delete_project(
 ):
     """删除项目（软删除）：同时停用调度、取消排队运行、停止运行中的运行（停止失败不阻止删除，记入审计）"""
     project = get_project_for_user(db, current_user, project_id, Perm.PROJECT_DELETE)
-    stats = await _delete_project_cascade(db, project, audit)
+    stats = _delete_project_cascade(db, project, audit)
     return {"message": "删除成功", "id": project_id, **stats}

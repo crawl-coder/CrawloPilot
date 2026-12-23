@@ -47,7 +47,7 @@ def _out(r: AuditLog) -> dict:
 
 @router.get("/logs")
 @requires(Perm.AUDIT_READ)
-async def list_audit_logs(
+def list_audit_logs(
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,
     user_id: Optional[int] = None,

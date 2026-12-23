@@ -120,7 +120,7 @@ def _check_manage(db: Session, principal: Principal, cred: GitCredential) -> Non
 
 @router.get("", response_model=List[GitCredentialOut])
 @requires(Perm.CREDENTIAL_READ)
-async def list_git_credentials(
+def list_git_credentials(
     include_inactive: bool = False,
     scope: Optional[str] = None,
     team_id: Optional[int] = None,
@@ -158,7 +158,7 @@ async def list_git_credentials(
 @router.post("", response_model=GitCredentialOut, status_code=status.HTTP_201_CREATED)
 @audit_action("credential.create", "git_credential")
 @requires(AUTHENTICATED, Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
-async def create_git_credential(
+def create_git_credential(
     payload: GitCredentialCreate,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -214,7 +214,7 @@ async def create_git_credential(
 @router.patch("/{cred_id}", response_model=GitCredentialOut)
 @audit_action("credential.update", "git_credential")
 @requires(AUTHENTICATED, Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
-async def update_git_credential(
+def update_git_credential(
     cred_id: int,
     payload: GitCredentialUpdate,
     db: Session = Depends(get_db),
@@ -319,7 +319,7 @@ async def update_git_credential(
 @router.delete("/{cred_id}")
 @audit_action("credential.delete", "git_credential")
 @requires(AUTHENTICATED, Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
-async def delete_git_credential(
+def delete_git_credential(
     cred_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),

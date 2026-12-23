@@ -677,6 +677,185 @@ def test_logs_offsets(client, agent_factory, queued_run, upload_dir, monkeypatch
     assert other.logs(rid, 16, b"zz").status_code == 409
 
 
+def _replica_session_factory():
+    """模拟另一个 API 副本：独立 engine / 连接池（同一个库文件），不共享本进程的会话与连接"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    eng = create_engine(engine.url, connect_args={"check_same_thread": False, "timeout": 30})
+    return eng, sessionmaker(bind=eng, autocommit=False, autoflush=False)
+
+
+def _isolated_log_stores(monkeypatch):
+    """每个线程一个 LocalLogStore 实例、进程内锁改为空操作：模拟多个副本只共享数据库与文件系统"""
+    import contextlib
+    from app.services import log_store as ls
+    root = ls.get_log_store().root
+    local = threading.local()
+
+    def _store():
+        if not hasattr(local, "store"):
+            local.store = ls.LocalLogStore(root=root)
+            local.store._lock = lambda run_id, worker: contextlib.nullcontext()
+        return local.store
+    monkeypatch.setattr(ls, "get_log_store", _store)
+    return _store
+
+
+def test_logs_concurrent_replicas_no_duplicates(client, agent_factory, queued_run, upload_dir, monkeypatch):
+    """两个"副本"（独立 engine + 独立 LogStore、无共享进程内锁）同时为同一运行追加同一串日志块：
+    以数据库行锁 + 条件 UPDATE 串行，最终文件恰好是完整内容一次、offset 正确、无重复 / 错位。"""
+    from app.services import log_store as ls
+    agent = agent_factory()
+    rid = queued_run()
+    _claim_run(agent, rid)
+    _isolated_log_stores(monkeypatch)
+    real_append = ls.LocalLogStore.append
+
+    def slow_append(self, *a, **kw):  # 拉长"读 offset → 写文件 → 推进 offset"的窗口，放大竞争
+        time.sleep(0.002)
+        return real_append(self, *a, **kw)
+    monkeypatch.setattr(ls.LocalLogStore, "append", slow_append)
+
+    chunks = [(f"line-{i:04d} " + "x" * 40 + "\n").encode() for i in range(40)]
+    expected = b"".join(chunks)
+    errors, results = [], []
+
+    def replica(seed_order):
+        eng, Session = _replica_session_factory()
+        try:
+            offset = 0
+            pos = 0
+            while pos < len(expected):
+                # 与 Agent 一样按 offset 切块上传；两个副本交错收到同一 Agent 的重试
+                body = expected[offset:offset + 50 + seed_order * 7]
+                db = Session()
+                try:
+                    out = svc.append_logs(db, agent.server_id, rid, 1, offset, body)
+                    offset = out["next_offset"]
+                except svc.AgentError as e:
+                    if e.status_code != 409 or e.code != "log_offset_mismatch":
+                        raise
+                    offset = e.extra["expected_offset"]
+                finally:
+                    db.close()
+                pos = offset
+            results.append(offset)
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+        finally:
+            eng.dispose()
+
+    threads = [threading.Thread(target=replica, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors, errors
+    assert results == [len(expected)] * 2
+    assert ls.LocalLogStore().read(rid, "w0", 0, 1 << 20) == expected
+    w = _get_w0(rid)
+    assert w.log_bytes == len(expected)
+
+
+def _get_w0(rid):
+    db = SessionLocal()
+    try:
+        return db.query(RunWorker).filter(RunWorker.run_id == rid, RunWorker.worker_id == "w0").one()
+    finally:
+        db.close()
+
+
+def test_logs_offset_conflict_and_duplicate_idempotent(client, agent_factory, queued_run, upload_dir):
+    from app.services.log_store import get_log_store
+    agent = agent_factory()
+    rid = queued_run()
+    _claim_run(agent, rid)
+    db = SessionLocal()
+    try:
+        assert svc.append_logs(db, agent.server_id, rid, 1, 0, b"hello ") == {"next_offset": 6, "truncated": False}
+        # offset 超过已确认值 → 409 + expected_offset
+        with pytest.raises(svc.AgentError) as ei:
+            svc.append_logs(db, agent.server_id, rid, 1, 9, b"zzz")
+        assert ei.value.status_code == 409 and ei.value.code == "log_offset_mismatch"
+        assert ei.value.extra["expected_offset"] == 6
+        # 同一请求重复多次：幂等
+        for _ in range(3):
+            assert svc.append_logs(db, agent.server_id, rid, 1, 6, b"world")["next_offset"] == 11
+        assert svc.append_logs(db, agent.server_id, rid, 1, 0, b"hello world")["next_offset"] == 11
+    finally:
+        db.close()
+    assert get_log_store().read(rid, "w0", 0, 1 << 20) == b"hello world"
+    assert _get_w0(rid).log_bytes == 11
+
+
+def test_logs_commit_failure_then_retry_consistent(client, agent_factory, queued_run, upload_dir):
+    """写文件成功、提交失败：库中 offset 不动；重试时按库中 offset 截掉残留再写，最终与一次成功相同"""
+    from app.services.log_store import get_log_store
+    agent = agent_factory()
+    rid = queued_run()
+    _claim_run(agent, rid)
+    db = SessionLocal()
+    try:
+        assert svc.append_logs(db, agent.server_id, rid, 1, 0, b"abc")["next_offset"] == 3
+    finally:
+        db.close()
+
+    db = SessionLocal()
+    real_commit = db.commit
+
+    def failing_commit():
+        raise RuntimeError("模拟提交失败（连接断开）")
+    db.commit = failing_commit
+    try:
+        with pytest.raises(RuntimeError):
+            svc.append_logs(db, agent.server_id, rid, 1, 3, b"def")
+    finally:
+        db.commit = real_commit
+        db.close()
+    # 文件里已有残留，库中 offset 仍是 3
+    assert get_log_store().read(rid, "w0", 0, 1 << 20) == b"abcdef"
+    assert _get_w0(rid).log_bytes == 3
+    # Agent 没拿到成功响应，原样重试（也可能先被别的副本以不同切块收到）
+    db = SessionLocal()
+    try:
+        assert svc.append_logs(db, agent.server_id, rid, 1, 3, b"def")["next_offset"] == 6
+        assert svc.append_logs(db, agent.server_id, rid, 1, 6, b"gh")["next_offset"] == 8
+    finally:
+        db.close()
+    assert get_log_store().read(rid, "w0", 0, 1 << 20) == b"abcdefgh"
+    assert _get_w0(rid).log_bytes == 8
+
+
+def test_logs_conditional_update_conflict(client, agent_factory, queued_run, upload_dir, monkeypatch):
+    """条件 UPDATE 落空（读到 offset 之后行被改动，模拟锁失效）→ 409 + 库中 offset；
+    本次写进文件的字节不算数，下一次追加按库中 offset 截掉后重写"""
+    from app.services.log_store import get_log_store
+    agent = agent_factory()
+    rid = queued_run()
+    _claim_run(agent, rid)
+    db = SessionLocal()
+    try:
+        assert svc.append_logs(db, agent.server_id, rid, 1, 0, b"abc")["next_offset"] == 3
+        real_lock = svc._lock_log_offset
+
+        def racing_lock(d, pk):
+            value = real_lock(d, pk)
+            # 读完之后行被改动（同一事务里改，避免与持锁的本会话互等）→ 条件 UPDATE 必然落空
+            d.execute(svc.update(RunWorker).where(RunWorker.id == pk).values(log_bytes=RunWorker.log_bytes + 100))
+            return value
+        monkeypatch.setattr(svc, "_lock_log_offset", racing_lock)
+        with pytest.raises(svc.AgentError) as ei:
+            svc.append_logs(db, agent.server_id, rid, 1, 3, b"XYZ")
+        assert ei.value.code == "log_offset_mismatch" and ei.value.extra["expected_offset"] == 3
+        monkeypatch.setattr(svc, "_lock_log_offset", real_lock)
+        assert _get_w0(rid).log_bytes == 3
+        assert get_log_store().read(rid, "w0", 0, 1 << 20) == b"abcXYZ"  # 残留，未确认
+        assert svc.append_logs(db, agent.server_id, rid, 1, 3, b"def")["next_offset"] == 6
+    finally:
+        db.close()
+    assert get_log_store().read(rid, "w0", 0, 1 << 20) == b"abcdef"
+
+
 # ---------------------------------------------------------------------------
 # 指令与对账
 # ---------------------------------------------------------------------------

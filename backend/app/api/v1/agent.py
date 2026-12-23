@@ -191,7 +191,7 @@ def _append_task_logs(task_id, logs: str):
 @router.post("/register")
 @no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 @requires(AGENT_TOKEN)
-async def agent_register(
+def agent_register(
     data: AgentRegister,
     request: Request,
     db: Session = Depends(get_db),
@@ -239,7 +239,7 @@ async def agent_register(
 @router.post("/heartbeat")
 @no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 @requires(AGENT_TOKEN)
-async def agent_heartbeat(
+def agent_heartbeat(
     data: AgentHeartbeat,
     request: Request,
     db: Session = Depends(get_db),
@@ -329,7 +329,7 @@ async def agent_get_tasks(
 
 @router.get("/tasks/{task_id}/status")
 @requires(AGENT_TOKEN)
-async def agent_get_task_status(
+def agent_get_task_status(
     task_id: int,
     node_id: int,
     request: Request,
@@ -353,7 +353,7 @@ async def agent_get_task_status(
 
 @router.get("/tasks/{task_id}/code")
 @requires(AGENT_TOKEN)
-async def agent_get_task_code(
+def agent_get_task_code(
     task_id: int,
     node_id: int,
     request: Request,
@@ -390,7 +390,7 @@ async def agent_get_task_code(
 @router.post("/tasks/{task_id}/logs")
 @no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 @requires(AGENT_TOKEN)
-async def agent_upload_logs(
+def agent_upload_logs(
     task_id: int,
     data: AgentLogs,
     request: Request,
@@ -408,7 +408,7 @@ async def agent_upload_logs(
 @router.post("/tasks/{task_id}/report")
 @no_audit("Agent 内部通信（令牌认证，高频；任务状态变化记在任务记录里）")
 @requires(AGENT_TOKEN)
-async def agent_report_task(
+def agent_report_task(
     task_id: int,
     data: AgentTaskReport,
     request: Request,

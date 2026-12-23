@@ -166,7 +166,7 @@ def _start_after_commit(job_id: int) -> None:
 @router.post("/batch-deploy-agent")
 @audit_action("server.agent.install", "server")
 @requires(Perm.PLATFORM_NODES)
-async def batch_deploy_agent(
+def batch_deploy_agent(
     data: AgentBatchDeployRequest,
     request: Request,
     db: Session = Depends(get_db),
@@ -200,7 +200,7 @@ async def batch_deploy_agent(
 @router.post("")
 @audit_action("server.create", "server")
 @requires(Perm.PLATFORM_NODES)
-async def create_server(
+def create_server(
     data: ServerCreate,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.PLATFORM_NODES)),
@@ -224,7 +224,7 @@ async def create_server(
 
 @router.get("")
 @requires(Perm.NODE_READ, Perm.PLATFORM_NODES)
-async def list_servers(
+def list_servers(
     status: Optional[str] = None,
     keyword: Optional[str] = None,
     admin_state: Optional[str] = None,
@@ -264,7 +264,7 @@ async def list_servers(
 
 @router.get("/{server_id}")
 @requires(Perm.NODE_READ, Perm.PLATFORM_NODES)
-async def get_server(
+def get_server(
     server_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.NODE_READ)),
@@ -277,7 +277,7 @@ async def get_server(
 @router.put("/{server_id}")
 @audit_action("server.update", "server")
 @requires(Perm.PLATFORM_NODES)
-async def update_server(
+def update_server(
     server_id: int,
     data: ServerUpdate,
     db: Session = Depends(get_db),
@@ -304,7 +304,7 @@ async def update_server(
 @router.patch("/{server_id}/admin")
 @audit_action("server.admin", "server")
 @requires(Perm.PLATFORM_NODES)
-async def update_server_admin(
+def update_server_admin(
     server_id: int,
     data: ServerAdminUpdate,
     db: Session = Depends(get_db),
@@ -330,7 +330,7 @@ async def update_server_admin(
 @router.delete("/{server_id}")
 @audit_action("server.delete", "server")
 @requires(Perm.PLATFORM_NODES)
-async def delete_server(
+def delete_server(
     server_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.PLATFORM_NODES)),
@@ -365,7 +365,7 @@ async def probe_server(
 @router.post("/{server_id}/maintenance")
 @audit_action("server.maintenance", "server")
 @requires(Perm.PLATFORM_NODES)
-async def enter_maintenance(
+def enter_maintenance(
     server_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.PLATFORM_NODES)),
@@ -380,7 +380,7 @@ async def enter_maintenance(
 @router.post("/{server_id}/recover")
 @audit_action("server.recover", "server")
 @requires(Perm.PLATFORM_NODES)
-async def exit_maintenance(
+def exit_maintenance(
     server_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.PLATFORM_NODES)),
@@ -395,7 +395,7 @@ async def exit_maintenance(
 @router.post("/{server_id}/enroll-token")
 @audit_action("server.agent.enroll_token", "server")
 @requires(Perm.PLATFORM_NODES)
-async def create_enroll_token(
+def create_enroll_token(
     server_id: int,
     data: Optional[EnrollTokenIn] = None,
     db: Session = Depends(get_db),
@@ -428,7 +428,7 @@ async def create_enroll_token(
 
 @router.get("/{server_id}/access")
 @requires(Perm.PLATFORM_NODES)
-async def get_access(
+def get_access(
     server_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.PLATFORM_NODES)),
@@ -442,7 +442,7 @@ async def get_access(
 @router.put("/{server_id}/access")
 @audit_action("server.access.update", "server")
 @requires(Perm.PLATFORM_NODES)
-async def put_access(
+def put_access(
     server_id: int,
     data: AccessIn,
     db: Session = Depends(get_db),
@@ -466,7 +466,7 @@ async def put_access(
 @router.delete("/{server_id}/access")
 @audit_action("server.access.delete", "server")
 @requires(Perm.PLATFORM_NODES)
-async def delete_access(
+def delete_access(
     server_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.PLATFORM_NODES)),
@@ -483,7 +483,7 @@ async def delete_access(
 
 # ==================== Agent 安装 / 升级 / 诊断（后台作业） ====================
 
-async def _agent_job(job_type: str, server_id: int, data: Optional[AgentJobIn], request: Request, db, principal):
+def _agent_job(job_type: str, server_id: int, data: Optional[AgentJobIn], request: Request, db, principal):
     server = _get_or_404(db, server_id)
     if job_type == "install" and server.admin_state == "disabled":
         raise HTTPException(status_code=409, detail="服务器已停用，请先改为 active 再安装 Agent")
@@ -501,37 +501,37 @@ async def _agent_job(job_type: str, server_id: int, data: Optional[AgentJobIn], 
 @router.post("/{server_id}/agent/install", status_code=202)
 @audit_action("server.agent.install", "server")
 @requires(Perm.PLATFORM_NODES)
-async def install_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
-                        db: Session = Depends(get_db),
-                        current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
+def install_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
+                  db: Session = Depends(get_db),
+                  current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
     """经管理通道安装 Agent v1（后台作业）：生成注册令牌 → 上传 → systemd（专用用户、KillMode=process）→ 等待 hello"""
-    return await _agent_job("install", server_id, data, request, db, current_user)
+    return _agent_job("install", server_id, data, request, db, current_user)
 
 
 @router.post("/{server_id}/agent/upgrade", status_code=202)
 @audit_action("server.agent.upgrade", "server")
 @requires(Perm.PLATFORM_NODES)
-async def upgrade_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
-                        db: Session = Depends(get_db),
-                        current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
+def upgrade_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
+                  db: Session = Depends(get_db),
+                  current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
     """升级 Agent v1（后台作业）：上传当前版本 → systemctl restart → 等待新的 hello"""
-    return await _agent_job("upgrade", server_id, data, request, db, current_user)
+    return _agent_job("upgrade", server_id, data, request, db, current_user)
 
 
 @router.post("/{server_id}/agent/diagnose", status_code=202)
 @audit_action("server.agent.diagnose", "server")
 @requires(Perm.PLATFORM_NODES)
-async def diagnose_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
-                         db: Session = Depends(get_db),
-                         current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
+def diagnose_agent(server_id: int, request: Request, data: Optional[AgentJobIn] = None,
+                   db: Session = Depends(get_db),
+                   current_user: Principal = Depends(require(Perm.PLATFORM_NODES))):
     """诊断（后台作业）：服务状态、最近日志、Python、目录、到控制面的连通性"""
-    return await _agent_job("diagnose", server_id, data, request, db, current_user)
+    return _agent_job("diagnose", server_id, data, request, db, current_user)
 
 
 @router.post("/{server_id}/agent/install-command")
 @audit_action("server.agent.install_command", "server")
 @requires(Perm.PLATFORM_NODES)
-async def agent_install_command(
+def agent_install_command(
     server_id: int,
     request: Request,
     data: Optional[InstallCommandIn] = None,
@@ -565,7 +565,7 @@ async def agent_install_command(
 
 @router.get("/{server_id}/jobs")
 @requires(Perm.PLATFORM_NODES)
-async def list_jobs(
+def list_jobs(
     server_id: int,
     limit: int = 20,
     db: Session = Depends(get_db),
@@ -581,7 +581,7 @@ async def list_jobs(
 
 @router.get("/{server_id}/jobs/{job_id}")
 @requires(Perm.PLATFORM_NODES)
-async def get_job(
+def get_job(
     server_id: int,
     job_id: int,
     db: Session = Depends(get_db),
@@ -597,7 +597,7 @@ async def get_job(
 
 @router.get("/{server_id}/nodes")
 @requires(Perm.NODE_READ, Perm.PLATFORM_NODES)
-async def list_server_nodes(
+def list_server_nodes(
     server_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(require(Perm.NODE_READ)),
@@ -630,7 +630,7 @@ async def list_server_nodes(
 @router.post("/{server_id}/nodes")
 @audit_action("server.node.create", "server")
 @requires(Perm.PLATFORM_NODES)
-async def create_server_node(
+def create_server_node(
     server_id: int,
     data: ServerChannelCreate,
     db: Session = Depends(get_db),

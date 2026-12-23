@@ -303,7 +303,7 @@ async def readyz():
 
 
 @app.get("/health")
-async def health_check():
+def health_check():
     """公开的健康检查（供负载均衡 / compose 探活）。
 
     不返回密钥配置告警与数据库异常文本（会泄露部署细节）；

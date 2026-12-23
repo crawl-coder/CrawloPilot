@@ -136,7 +136,7 @@ def validate_upload_filename(filename: str) -> str:
     return ext
 
 
-async def create_revision_from_upload(
+def create_revision_from_upload(
     db: Session,
     project: Project,
     upload_file,
@@ -147,15 +147,20 @@ async def create_revision_from_upload(
     actor=None,
     auto_publish: bool = False,
 ) -> Tuple[CodeRevision, bool]:
-    """流式读取上传包 → 安全解压 → 规范化打包 → 生成 code_revision(source=upload)。"""
+    """流式读取上传包 → 安全解压 → 规范化打包 → 生成 code_revision(source=upload)。
+
+    同步函数（解压 / 打包 / 静态发现都是磁盘与 CPU 重活）：路由用普通 ``def``，由 FastAPI 放进线程池，
+    不阻塞事件循环。``upload_file`` 是 FastAPI 的 UploadFile（读其底层 ``.file``，multipart 已由框架
+    异步解析并落到临时文件）或任意可 ``read(n)`` 的二进制文件对象。"""
     ext = validate_upload_filename(filename)
+    src = getattr(upload_file, "file", upload_file)
     tmp_dir = tempfile.mkdtemp(prefix="crawlo_upload_")
     try:
         archive_path = os.path.join(tmp_dir, "code" + ext)
         total = 0
         with open(archive_path, "wb") as f:
             while True:
-                chunk = await upload_file.read(1024 * 1024)
+                chunk = src.read(1024 * 1024)
                 if not chunk:
                     break
                 total += len(chunk)

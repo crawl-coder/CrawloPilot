@@ -1713,20 +1713,54 @@ def post_events(db, server_id: int, run_id: int, attempt: int, events: List[dict
 
 # ==================== 日志 ====================
 
-_LOG_LOCKS: Dict[int, threading.Lock] = {}
-_LOG_LOCKS_GUARD = threading.Lock()
 TRUNCATED_MARKER = "\n[CrawloPilot] 日志超过单任务上限 {limit} 字节，之后的内容已丢弃\n"
 
 
-def _log_lock(run_id: int) -> threading.Lock:
-    with _LOG_LOCKS_GUARD:
-        return _LOG_LOCKS.setdefault(run_id, threading.Lock())
+def _lock_log_offset(db, worker_pk: int) -> Optional[int]:
+    """在当前事务里锁住 run_worker 行，读出库中已确认的日志 offset（log_bytes，可能为 None）。
+
+    以数据库为准做跨副本串行：同一运行同一 worker 的日志追加在多个 API 副本之间排队，
+    锁持有到本事务 commit / rollback。
+    - MySQL 等：``SELECT ... FOR UPDATE``（行锁；锁定读总是读到最新已提交值）；
+    - SQLite：不支持 FOR UPDATE，先执行一次不改值的 UPDATE，让驱动开启事务并拿到库级写锁
+      （RESERVED，其他连接的写会等待 busy timeout），再读值。"""
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(update(RunWorker).where(RunWorker.id == worker_pk)
+                   .values(log_bytes=RunWorker.log_bytes).execution_options(synchronize_session=False))
+        stmt = select(RunWorker.log_bytes).where(RunWorker.id == worker_pk)
+    else:
+        stmt = select(RunWorker.log_bytes).where(RunWorker.id == worker_pk).with_for_update()
+    return db.execute(stmt).scalar_one()
+
+
+def _log_worker_row(db, run: TaskInstance, server_id: int, worker: str, w: Optional[RunWorker]) -> RunWorker:
+    """日志要落到的 run_worker 行；不存在时创建并提交（并发创建撞唯一键时改读对方建好的行）。"""
+    if w is not None:
+        return w
+    w = _ensure_worker(db, run, server_id, worker)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        w = _worker_by_worker_id(db, run.id, worker)
+        if w is None:  # pragma: no cover - 唯一键冲突后一定能读到
+            raise
+    return w
 
 
 def append_logs(db, server_id: int, run_id: int, attempt: int, offset: int, body: bytes,
                 worker_id: Optional[str] = None) -> dict:
     """按字节 offset 幂等追加（协议文档 8.4）。逻辑 offset 存 run_worker.log_bytes（含截断后丢弃的部分）。
-    实际存储走 LogStore（services/log_store.py）。分布式运行按 worker_id 选 run_worker 行。"""
+    实际存储走 LogStore（services/log_store.py）。分布式运行按 worker_id 选 run_worker 行。
+
+    并发控制以数据库为准（多 API 副本安全）：
+    1. 事务内锁住 run_worker 行并读出 log_bytes（``_lock_log_offset``）；
+    2. offset > log_bytes → 409 ``log_offset_mismatch``（expected_offset = log_bytes）；
+       offset ≤ log_bytes → 跳过重叠部分（重复请求幂等）；
+    3. 写文件前先把文件截到库中 offset（上次"写文件成功、提交失败"留下的多余字节被丢掉），再追加；
+    4. 带条件的 UPDATE（``log_bytes`` 仍等于第 1 步读到的值）推进 offset 并提交；
+       rowcount 为 0（锁失效等异常情况）按冲突处理：回滚，返回 409 与库中最新 offset，
+       文件里多写的字节由下一次追加按库中 offset 截掉。"""
     from app.services.log_store import LogOffsetError, get_log_store
 
     run = db.get(TaskInstance, int(run_id))
@@ -1750,35 +1784,35 @@ def append_logs(db, server_id: int, run_id: int, attempt: int, offset: int, body
                          max_bytes=settings.AGENT_LOG_CHUNK_MAX_BYTES)
     limit = int(settings.AGENT_RUN_LOG_MAX_BYTES)
     store = get_log_store()
-    with _log_lock(run.id):
-        if w is None:
-            w = _ensure_worker(db, run, server_id, worker)
-        db.flush()
-        current = w.log_bytes
-        if current is None:
-            current = store.size(run.id, worker, created_at=run.created_at)
-        current = int(current)
+    run_pk, created_at = run.id, run.created_at
+    w = _log_worker_row(db, run, server_id, worker, w)
+    worker_pk, store_worker = w.id, (w.worker_id or worker)
+    try:
+        stored = _lock_log_offset(db, worker_pk)
+        current = int(stored) if stored is not None else store.received(run_pk, store_worker, created_at=created_at)
         if offset > current:
-            db.rollback()
             raise AgentError(409, "log_offset_mismatch", f"offset {offset} 超过已接收的 {current} 字节",
                              expected_offset=current)
         try:
-            result = store.append(run.id, worker, offset, body, received=current, created_at=run.created_at)
-        except LogOffsetError as e:
-            db.rollback()
+            result = store.append(run_pk, store_worker, offset, body, received=current, created_at=created_at)
+        except LogOffsetError as e:  # pragma: no cover - received 已给定，store 不会再判空洞
             raise AgentError(409, "log_offset_mismatch", f"offset {offset} 超过已接收的 {e.expected} 字节",
                              expected_offset=e.expected)
         new = result.next_offset
-        if new != current:
-            res = db.execute(update(RunWorker).where(RunWorker.id == w.id)
+        if new != current or stored is None:
+            cond = RunWorker.log_bytes.is_(None) if stored is None else RunWorker.log_bytes == stored
+            res = db.execute(update(RunWorker).where(RunWorker.id == worker_pk, cond)
                              .values(log_bytes=new).execution_options(synchronize_session=False))
-            db.commit()
-            if not res.rowcount:  # pragma: no cover
-                raise AgentError(409, "log_offset_mismatch", "并发写入冲突，请重试", expected_offset=current)
-        else:
-            db.commit()
-        truncated = result.truncated or new > limit
-    return {"next_offset": new, "truncated": truncated}
+            if not res.rowcount:
+                db.rollback()
+                latest = db.execute(select(RunWorker.log_bytes).where(RunWorker.id == worker_pk)).scalar()
+                raise AgentError(409, "log_offset_mismatch", "日志 offset 并发写入冲突，请从 expected_offset 重传",
+                                 expected_offset=int(latest or 0))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return {"next_offset": new, "truncated": result.truncated or new > limit}
 
 
 # ==================== 代码包 ====================

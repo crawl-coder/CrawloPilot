@@ -145,7 +145,7 @@ def _validate_spider_params(db: Session, data: dict) -> None:
 
 @router.get("")
 @requires(Perm.SPIDER_READ)
-async def list_spiders(
+def list_spiders(
     project_id: Optional[int] = None,
     team_id: Optional[int] = None,
     status: Optional[str] = None,
@@ -188,7 +188,7 @@ async def list_spiders(
 
 @router.get("/{spider_id}", response_model=SpiderOut)
 @requires(Perm.SPIDER_READ)
-async def get_spider(
+def get_spider(
     spider_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -221,7 +221,7 @@ async def get_spider(
 @router.post("", response_model=SpiderOut, status_code=status.HTTP_201_CREATED)
 @audit_action("spider.create", "spider")
 @requires(Perm.SPIDER_CREATE)
-async def create_spider(
+def create_spider(
     spider_data: SpiderCreate,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_current_user),
@@ -307,7 +307,7 @@ def _check_entry_file(value: Optional[str], *, current: Optional[str] = None) ->
 @router.patch("/{spider_id}", response_model=SpiderOut)
 @audit_action("spider.update", "spider")
 @requires(Perm.SPIDER_WRITE)
-async def update_spider(
+def update_spider(
     spider_id: int,
     spider_data: SpiderUpdate,
     db: Session = Depends(get_db),
@@ -353,7 +353,7 @@ async def update_spider(
 @router.delete("/{spider_id}")
 @audit_action("spider.delete", "spider")
 @requires(Perm.SPIDER_DELETE)
-async def delete_spider(
+def delete_spider(
     spider_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_current_user),
@@ -392,7 +392,7 @@ async def delete_spider(
 @router.post("/{spider_id}/run")
 @audit_action("task.run", "spider")
 @requires(Perm.TASK_RUN)
-async def run_spider(
+def run_spider(
     spider_id: int,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
@@ -499,7 +499,7 @@ def _current_revision(db: Session, project):
 
 @router.get("/{spider_id}/files/tree")
 @requires(Perm.CODE_READ)
-async def get_spider_file_tree(
+def get_spider_file_tree(
     spider_id: int,
     path: str = "",
     db: Session = Depends(get_db),
@@ -531,7 +531,7 @@ async def get_spider_file_tree(
 
 @router.get("/{spider_id}/files/content")
 @requires(Perm.CODE_READ)
-async def get_spider_file_content(
+def get_spider_file_content(
     spider_id: int,
     path: str,
     db: Session = Depends(get_db),
@@ -565,7 +565,7 @@ async def get_spider_file_content(
 @router.post("/{spider_id}/upload")
 @audit_action("code.upload", "spider")
 @requires(Perm.CODE_WRITE)
-async def upload_spider_code(
+def upload_spider_code(
     spider_id: int,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -580,7 +580,7 @@ async def upload_spider_code(
     if project is None:
         raise HTTPException(status_code=400, detail="爬虫所属项目不存在")
     filename = file.filename or ""
-    rev, created = await create_revision_from_upload(
+    rev, created = create_revision_from_upload(
         db, project, file, filename, created_by=getattr(current_user, "id", None), actor=current_user,
         auto_publish=True,
     )
@@ -654,7 +654,7 @@ def _clone_compat(db: Session, current_user: Principal, audit: AuditContext, spi
 @router.post("/{spider_id}/git/clone")
 @audit_action("code.git.clone", "spider")
 @requires(Perm.CODE_WRITE)
-async def clone_spider_git_repo(
+def clone_spider_git_repo(
     spider_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_current_user),
@@ -667,7 +667,7 @@ async def clone_spider_git_repo(
 @router.post("/{spider_id}/clone")
 @audit_action("code.git.clone", "spider")
 @requires(Perm.CODE_WRITE)
-async def clone_spider_alias(
+def clone_spider_alias(
     spider_id: int,
     db: Session = Depends(get_db),
     current_user: Principal = Depends(get_current_user),
@@ -701,7 +701,7 @@ def _get_git_service(spider_id: int, db: Session, current_user: Principal, perm:
 
 @router.get("/{spider_id}/git/status")
 @requires(Perm.CODE_READ)
-async def get_git_status(
+def get_git_status(
     spider_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -723,7 +723,7 @@ async def get_git_status(
 
 @router.get("/{spider_id}/git/branches")
 @requires(Perm.CODE_READ)
-async def get_git_branches(
+def get_git_branches(
     spider_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)

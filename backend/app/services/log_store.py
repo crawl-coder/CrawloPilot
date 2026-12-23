@@ -11,8 +11,10 @@
   每个 worker 第一次丢弃时写一次截断标记；逻辑 offset（含丢弃部分）照常前进，记在 ``{worker}.meta.json``。
 - ``read`` / ``open_stream`` / ``size``：偏移量一律是**未压缩**字节；终态后可选压缩为 ``{worker}.log.gz``
   （``compress``），读取透明解压。压缩后再收到追加会先解压回普通文件。
-- 多进程：同一运行同一 worker 的追加只会来自一个 Agent 连接，进程内用锁串行；跨进程的幂等由
-  调用方（Agent v1 的 run_worker.log_bytes 条件更新）保证。
+- 多进程 / 多副本：跨进程的串行与幂等由调用方保证——Agent v1 的 ``append_logs`` 在事务里锁住
+  run_worker 行、以库中 ``log_bytes`` 作为 ``received`` 传进来，写完再用带条件的 UPDATE 推进 offset。
+  传了 ``received`` 时，文件（未截断状态）比它长的部分视为上次"写成功、提交失败"的残留，先截掉再追加，
+  所以重试最终一致。进程内另用固定数量的分段锁（按 run/worker 取模，不随运行数增长）串行追加与压缩。
 """
 from __future__ import annotations
 
@@ -34,6 +36,7 @@ WORKER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 DEFAULT_WORKER = "w0"
 TRUNCATED_MARKER = "\n[CrawloPilot] 日志超过单任务上限 {limit} 字节，之后的内容已丢弃\n"
 _MONTH_RE = re.compile(r"^\d{6}$")
+_LOCK_STRIPES = 64
 
 
 class LogOffsetError(Exception):
@@ -84,8 +87,8 @@ class LocalLogStore(LogStore):
     def __init__(self, root: Optional[Path] = None, legacy_dir: Optional[Path] = None):
         self._root = Path(root) if root else None
         self._legacy = Path(legacy_dir) if legacy_dir else None
-        self._locks: Dict[Tuple[int, str], threading.Lock] = {}
-        self._guard = threading.Lock()
+        # 固定数量的分段锁：进程内串行同一 run/worker 的追加与压缩；不按运行建锁，内存不随运行数增长
+        self._locks: Tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(_LOCK_STRIPES))
 
     # ---------- 路径 ----------
     @property
@@ -178,8 +181,7 @@ class LocalLogStore(LogStore):
         os.replace(tmp, mp)
 
     def _lock(self, run_id: int, worker: str) -> threading.Lock:
-        with self._guard:
-            return self._locks.setdefault((int(run_id), worker), threading.Lock())
+        return self._locks[hash((int(run_id), worker)) % len(self._locks)]
 
     # ---------- 大小 ----------
     def size(self, run_id: int, worker: str = DEFAULT_WORKER, *, created_at: Optional[datetime] = None) -> int:
@@ -233,6 +235,12 @@ class LocalLogStore(LogStore):
             current = int(current)
             if offset > current:
                 raise LogOffsetError(current)
+            if received is not None and not meta.get("truncated") and physical > current:
+                # 调用方以数据库为准：文件比已确认 offset 长，说明上次写文件成功但 offset 没提交
+                # （提交失败 / 并发冲突），截掉多余部分后再按 offset 追加，重试结果与一次成功相同
+                with open(plain, "r+b") as f:
+                    f.truncate(current)
+                physical = current
             skip = current - offset
             data = data[skip:] if skip < len(data) else b""
             truncated = bool(meta.get("truncated"))

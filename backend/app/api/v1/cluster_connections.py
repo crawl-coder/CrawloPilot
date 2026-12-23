@@ -129,7 +129,7 @@ def _find_by_name(db: Session, team_id: Optional[int], name: str, exclude_id: Op
 
 @router.get("", response_model=List[ClusterConnectionOut])
 @requires(Perm.CREDENTIAL_READ, Perm.PLATFORM_CREDENTIALS)
-async def list_connections(
+def list_connections(
     team_id: Optional[int] = None,
     include_inactive: bool = False,
     db: Session = Depends(get_db),
@@ -156,7 +156,7 @@ async def list_connections(
 
 @router.get("/{conn_id}", response_model=ClusterConnectionOut)
 @requires(Perm.CREDENTIAL_READ, Perm.PLATFORM_CREDENTIALS)
-async def get_connection(
+def get_connection(
     conn_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -168,7 +168,7 @@ async def get_connection(
 @router.post("", response_model=ClusterConnectionOut, status_code=status.HTTP_201_CREATED)
 @audit_action("cluster_connection.create", "cluster_connection")
 @requires(Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
-async def create_connection(
+def create_connection(
     payload: ClusterConnectionCreate,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -211,7 +211,7 @@ async def create_connection(
 @router.patch("/{conn_id}", response_model=ClusterConnectionOut)
 @audit_action("cluster_connection.update", "cluster_connection")
 @requires(Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
-async def update_connection(
+def update_connection(
     conn_id: int,
     payload: ClusterConnectionUpdate,
     db: Session = Depends(get_db),
@@ -253,7 +253,7 @@ async def update_connection(
 @router.delete("/{conn_id}")
 @audit_action("cluster_connection.delete", "cluster_connection")
 @requires(Perm.CREDENTIAL_WRITE, Perm.PLATFORM_CREDENTIALS)
-async def delete_connection(
+def delete_connection(
     conn_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),

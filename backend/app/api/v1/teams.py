@@ -116,7 +116,7 @@ def _can_manage_owner(principal: Principal, team_id: int) -> bool:
 
 @router.get("", response_model=List[TeamResponse])
 @requires(Perm.TEAM_READ, Perm.PLATFORM_TEAMS)
-async def list_teams(
+def list_teams(
     include_archived: bool = False,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -134,7 +134,7 @@ async def list_teams(
 
 @router.get("/roles")
 @requires(AUTHENTICATED)
-async def list_team_roles(principal: Principal = Depends(get_principal)):
+def list_team_roles(principal: Principal = Depends(get_principal)):
     """团队角色预设与权限码说明"""
     return permission_catalog()
 
@@ -142,7 +142,7 @@ async def list_team_roles(principal: Principal = Depends(get_principal)):
 @router.post("", response_model=TeamResponse, status_code=201)
 @audit_action("team.create", "team")
 @requires(Perm.PLATFORM_TEAMS)
-async def create_team(
+def create_team(
     body: TeamCreate,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require(Perm.PLATFORM_TEAMS)),
@@ -173,7 +173,7 @@ def _get_team(db: Session, principal: Principal, team_id: int, perm: str) -> Tea
 
 @router.get("/{team_id}", response_model=TeamResponse)
 @requires(Perm.TEAM_READ)
-async def get_team(
+def get_team(
     team_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -184,7 +184,7 @@ async def get_team(
 @router.patch("/{team_id}", response_model=TeamResponse)
 @audit_action("team.update", "team")
 @requires(Perm.TEAM_WRITE)
-async def update_team(
+def update_team(
     team_id: int,
     body: TeamUpdate,
     db: Session = Depends(get_db),
@@ -210,7 +210,7 @@ async def update_team(
 @router.delete("/{team_id}")
 @audit_action("team.archive", "team")
 @requires(Perm.TEAM_WRITE)
-async def archive_team(
+def archive_team(
     team_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -232,7 +232,7 @@ async def archive_team(
 
 @router.get("/{team_id}/members")
 @requires(Perm.TEAM_READ)
-async def list_members(
+def list_members(
     team_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(get_principal),
@@ -248,7 +248,7 @@ async def list_members(
 @router.post("/{team_id}/members", status_code=201)
 @audit_action("team.member.add", "team_member")
 @requires(Perm.TEAM_MEMBERS, Perm.TEAM_WRITE, Perm.PLATFORM_TEAMS)
-async def add_member(
+def add_member(
     team_id: int,
     body: MemberAdd,
     db: Session = Depends(get_db),
@@ -283,7 +283,7 @@ def _get_member(db: Session, team_id: int, user_id: int) -> TeamMember:
 @router.patch("/{team_id}/members/{user_id}")
 @audit_action("team.member.update", "team_member")
 @requires(Perm.TEAM_MEMBERS, Perm.TEAM_WRITE, Perm.PLATFORM_TEAMS)
-async def update_member(
+def update_member(
     team_id: int,
     user_id: int,
     body: MemberUpdate,
@@ -310,7 +310,7 @@ async def update_member(
 @router.delete("/{team_id}/members/{user_id}")
 @audit_action("team.member.remove", "team_member")
 @requires(Perm.TEAM_MEMBERS, Perm.TEAM_WRITE, Perm.PLATFORM_TEAMS)
-async def remove_member(
+def remove_member(
     team_id: int,
     user_id: int,
     db: Session = Depends(get_db),

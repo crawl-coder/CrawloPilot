@@ -22,6 +22,7 @@ import uuid
 from typing import Any, Callable, Optional
 
 from fastapi import Depends, Request
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -39,7 +40,7 @@ _SENSITIVE_RE = re.compile(
 # ==================== 声明 ====================
 
 def audit_action(action: str, resource_type: Optional[str] = None) -> Callable:
-    """声明接口的审计动作（点分枚举值，如 spider.update）"""
+    """声明接口的审计动作（点分枚举值，如 spider.update）。只在函数上留标记、不包装函数，sync / async 路由都适用"""
     def deco(fn):
         fn.__audit__ = {"action": action, "resource_type": resource_type}
         return fn
@@ -274,7 +275,8 @@ class AuditMiddleware:
 
         await self.app(scope, receive, send_wrapper)
         try:
-            self._after(scope, headers, state, status_holder.get("status"))
+            # 兜底审计会同步写库（write_separately 开独立会话）：放进线程池，不阻塞事件循环
+            await run_in_threadpool(self._after, scope, headers, state, status_holder.get("status"))
         except Exception as e:  # pragma: no cover
             logger.warning(f"审计兜底记录失败: {e}")
 

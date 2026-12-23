@@ -75,7 +75,7 @@ def _has_store_logs(task) -> bool:
 @router.post("/tasks", response_model=TaskResponse)
 @audit_action("task.run", "task")
 @requires(Perm.TASK_RUN)
-async def create_and_execute_task(
+def create_and_execute_task(
     task_data: TaskCreate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
@@ -145,7 +145,7 @@ async def create_and_execute_task(
 @router.post("/tasks/distributed")
 @audit_action("task.run_distributed", "task")
 @requires(Perm.TASK_RUN)
-async def create_distributed_tasks(
+def create_distributed_tasks(
     spider_id: Optional[int] = None,
     node_ids: Optional[List[int]] = Body(None, embed=True),
     shared_redis_url: str = None,
@@ -273,7 +273,7 @@ async def stop_task(
 
 @router.get("/tasks/{task_id}/status", response_model=TaskStatusResponse)
 @requires(Perm.TASK_READ)
-async def get_task_status(
+def get_task_status(
     task_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -386,7 +386,7 @@ async def get_task_logs(
 
 @router.get("/tasks")
 @requires(Perm.TASK_READ)
-async def list_tasks(
+def list_tasks(
     spider_id: Optional[str] = None,
     schedule_id: Optional[int] = None,
     node_id: Optional[int] = None,
@@ -451,7 +451,7 @@ async def list_tasks(
 
 @router.get("/tasks/running")
 @requires(Perm.TASK_READ)
-async def get_running_tasks(
+def get_running_tasks(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -464,7 +464,7 @@ async def get_running_tasks(
 
 @router.get("/tasks/stats/summary")
 @requires(Perm.TASK_READ)
-async def get_task_stats(
+def get_task_stats(
     schedule_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -494,7 +494,7 @@ async def get_task_stats(
 
 @router.get("/tasks/recent")
 @requires(Perm.TASK_READ)
-async def get_recent_tasks(
+def get_recent_tasks(
     limit: int = 100,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -510,7 +510,7 @@ async def get_recent_tasks(
 
 @router.get("/tasks/schedule/{schedule_id}")
 @requires(Perm.SCHEDULE_READ, Perm.TASK_READ)
-async def get_tasks_by_schedule(
+def get_tasks_by_schedule(
     schedule_id: int,
     limit: int = 50,
     db: Session = Depends(get_db),
@@ -528,7 +528,7 @@ async def get_tasks_by_schedule(
 
 @router.get("/tasks/status/{status}")
 @requires(Perm.TASK_READ)
-async def get_tasks_by_status(
+def get_tasks_by_status(
     status: str,
     limit: int = 50,
     db: Session = Depends(get_db),
@@ -625,7 +625,7 @@ def _serialize_task(task: TaskInstance, spider: Optional[Spider] = None) -> dict
 
 @router.get("/tasks/{task_id}")
 @requires(Perm.TASK_READ)
-async def get_task_detail(
+def get_task_detail(
     task_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -655,7 +655,7 @@ async def get_task_detail(
 @router.post("/tasks/{task_id}/retry")
 @audit_action("task.retry", "task")
 @requires(Perm.TASK_RUN)
-async def retry_task(
+def retry_task(
     task_id: str,
     background_tasks: BackgroundTasks,
     use_latest_code: bool = False,
@@ -708,7 +708,12 @@ async def delete_task(
         except Exception as e:
             logger.warning(f"停止任务失败: {e}")
     
-    # 删除数据库记录
+    # 删库与删日志目录（可能很大）放进线程池，不阻塞事件循环；会话只是顺序交给工作线程使用
+    await asyncio.to_thread(_delete_task_records, db, task, audit)
+    return {"message": "Task deleted successfully"}
+
+
+def _delete_task_records(db: Session, task: TaskInstance, audit: AuditContext) -> None:
     audit.log(resource_type="task", resource_id=task.id, resource_name=task.spider_name,
               detail=f"status={getattr(task.status, 'value', task.status)}")
     # 子表显式删除：MySQL 外键 ON DELETE CASCADE 会处理，SQLite 默认不检查外键会留下孤儿行；
@@ -722,5 +727,3 @@ async def delete_task(
     db.delete(task)
     db.commit()
     shutil.rmtree(log_dir, ignore_errors=True)
-
-    return {"message": "Task deleted successfully"}

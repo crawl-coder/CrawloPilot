@@ -178,7 +178,7 @@ def _status_list(value: Optional[str]):
 @router.post("", status_code=201)
 @audit_action("task.run", "task")
 @requires(Perm.TASK_RUN)
-async def create_run(
+def create_run(
     body: RunCreateIn,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
@@ -223,7 +223,7 @@ async def create_run(
 
 @router.get("")
 @requires(Perm.TASK_READ)
-async def list_runs(
+def list_runs(
     spider_id: Optional[int] = None,
     project_id: Optional[int] = None,
     schedule_id: Optional[int] = None,
@@ -354,7 +354,7 @@ def _detail(db: Session, run_id: int) -> dict:
 
 @router.get("/{run_id}")
 @requires(Perm.TASK_READ)
-async def get_run(
+def get_run(
     run_id: int,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
@@ -393,7 +393,7 @@ async def stop_run(
 @router.post("/{run_id}/resume")
 @audit_action("task.resume", "task")
 @requires(Perm.TASK_RUN)
-async def resume_run(
+def resume_run(
     run_id: int,
     body: Optional[RunResumeIn] = Body(None),
     db: Session = Depends(get_db),
