@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.core.database import SessionLocal, get_db
 from app.models import Server
 from app.services import agent_v1 as svc
+from app.services import agent_wake
 from app.services.agent_v1 import AgentError, AgentPrincipal
 from app.core.permissions import requires, AGENT_TOKEN
 
@@ -86,6 +87,9 @@ class ClaimIn(BaseModel):
     slots_free: Optional[int] = Field(default=None, ge=0)
     holding: List[RunRef] = Field(default_factory=list)
     wait_s: int = Field(default=25, ge=0, le=60)
+    # 3.0.x（可选，旧 Agent 不带）：响应带 commands；seen_commands = Agent 最近已收到的指令 id（不因它们提前返回）
+    want_commands: bool = False
+    seen_commands: List[str] = Field(default_factory=list, max_length=500)
 
 
 class EventIn(BaseModel):
@@ -216,24 +220,51 @@ def heartbeat(data: HeartbeatIn, request: Request, principal: AgentPrincipal = D
 @requires(AGENT_TOKEN)
 async def claim(data: ClaimIn, request: Request, principal: AgentPrincipal = Depends(agent_principal)):
     """长轮询领取（≤ AGENT_CLAIM_MAX_WAIT_SECONDS）。等待期间不持有数据库连接：
-    每次检查在线程池里单独开关会话，两次检查之间 asyncio.sleep。"""
+    每次检查在线程池里单独开关会话，两次检查之间 asyncio.sleep。
+
+    3.0.x（协议 6.4）：请求带 ``want_commands=true`` 时响应另带 ``commands``（与心跳同一套），
+    出现 Agent 没见过（不在 ``seen_commands`` 里）的指令即提前返回；运行的 desired_state 变化时
+    本进程内挂起的长轮询被立即唤醒（agent_wake），其他 API 副本上的靠 AGENT_CLAIM_POLL_INTERVAL_SECONDS 轮询兜底。
+    want_commands 时排空不提前返回（照常等指令，响应 drain=true）。旧 Agent 不带该字段，行为不变。"""
     _check_protocol_header(request)
     svc.check_version(_header_version(request))
     wait = max(0, min(int(data.wait_s), int(settings.AGENT_CLAIM_MAX_WAIT_SECONDS)))
     interval = max(0.05, float(settings.AGENT_CLAIM_POLL_INTERVAL_SECONDS))
     deadline = time.monotonic() + wait
     holding = [(h.run_id, h.attempt, h.worker_id or "w0") for h in data.holding]
-    while True:
-        result = await run_in_threadpool(svc.claim_once, SessionLocal, principal.server_id,
-                                         data.slots_free, holding)
-        if result["run"] is not None or result["drain"]:
-            return result
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return result
-        await _sleep(min(interval, remaining))
-        if await request.is_disconnected():
-            return result
+    want = bool(data.want_commands)
+    seen = list(data.seen_commands or [])
+    waiter = agent_wake.register(principal.server_id)
+    try:
+        while True:
+            waiter[1].clear()  # 先清再查：查库之后到来的唤醒不会丢
+            result = await run_in_threadpool(svc.claim_once, SessionLocal, principal.server_id,
+                                             data.slots_free, holding, want_commands=want, seen_commands=seen)
+            new_commands = result.pop("_new_commands", False)
+            if result["run"] is not None or new_commands or (result["drain"] and not want):
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return result
+            await _sleep_or_wake(min(interval, remaining), waiter[1])
+            if await request.is_disconnected():
+                return result
+    finally:
+        agent_wake.unregister(principal.server_id, waiter)
+
+
+async def _sleep_or_wake(seconds: float, wake: asyncio.Event) -> None:
+    """等 seconds 秒（_sleep，测试可替换），期间被 agent_wake 唤醒则提前结束"""
+    if wake.is_set():
+        return
+    sleeper = asyncio.ensure_future(_sleep(seconds))
+    waker = asyncio.ensure_future(wake.wait())
+    try:
+        await asyncio.wait({sleeper, waker}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for fut in (sleeper, waker):
+            if not fut.done():
+                fut.cancel()
 
 
 # ==================== 代码包 ====================

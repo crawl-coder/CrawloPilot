@@ -1,0 +1,64 @@
+# -*- coding: UTF-8 -*-
+"""
+爬虫：{{spider_name}}
+
+运行：crawlo run {{spider_name}}（或 python run.py {{spider_name}}）
+"""
+
+from crawlo import Response, Spider
+from crawlo.errors import Failure
+
+from ..items import {{package_class}}Item
+
+
+class {{spider_class}}(Spider):
+    """{{spider_name}} 爬虫"""
+
+    name = '{{spider_name}}'
+    allowed_domains = ['{{domain}}']
+    start_urls = ['{{start_url}}']
+
+    # 爬虫级配置（可选，覆盖 settings.py 中的同名项），例如 {'CONCURRENCY': 4}
+    custom_settings = {}
+
+    # 无需重写 start_requests()：基类按 start_urls 生成初始请求（跳过 allowed_domains
+    # 之外的地址），回调为 parse()。
+
+    async def parse(self, response: Response):
+        """解析页面：yield 数据项（Item）或后续请求（Request）"""
+        yield {{package_class}}Item(
+            title=response.xpath('//title/text()').get(default=''),
+            url=response.url,
+        )
+
+        # 翻页 / 跟进链接：response.follow() 自动拼接相对地址；
+        # errback 在下载失败、请求被过滤或回调出错时调用
+        next_page = response.css('a[rel="next"]::attr(href)').get()
+        if next_page:
+            yield response.follow(next_page, callback=self.parse, errback=self.on_error)
+
+        # ===== Response 选择器用法示例（按需取消注释） =====
+        #
+        # 1. get() / getall() — 文本提取（CSS 或 XPath）
+        # title = response.get('title', '')               # 第一个匹配的文本，带默认值
+        # texts = response.getall('.item')                # 所有匹配的文本列表
+        #
+        # 2. attr() / attrs() — 属性提取
+        # href = response.attr('a', 'href')               # 第一个链接的 href
+        # hrefs = response.attrs('a', 'href')             # 所有链接的 href 列表
+        #
+        # 3. css() / xpath() — parsel 原生 API
+        # for row in response.css('div.item'):
+        #     name = row.css('h2::text').get()
+        #
+        # 4. re_findone() / re_findall() — 正则提取
+        # price = response.re_findone(r'\d+\.\d+')        # 第一个匹配
+        #
+        # 5. get_outer() — 保留标签的 HTML
+        # content_html = response.get_outer('.content')
+
+    async def on_error(self, failure: Failure):
+        """请求失败时调用（规则见 docs/concepts/request-lifecycle.md 第 4 节）"""
+        self.logger.warning(
+            f'请求失败: {failure.request.url} - {failure.getErrorMessage()}'
+        )

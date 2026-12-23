@@ -22,7 +22,7 @@ pytestmark = pytest.mark.usefixtures("legacy_executors")
 def schedule_factory(db_session, make_spider, seed):
     def _make(**fields):
         spider_id = fields.pop("spider_id", None) or make_spider(max_concurrent=0)["id"]
-        spider = db_session.query(Spider).get(spider_id)
+        spider = db_session.get(Spider, spider_id)
         values = dict(
             project_id=spider.project_id, spider_id=spider.id, spider_name=spider.name,
             schedule_type=ScheduleType.INTERVAL, interval_seconds=60, max_concurrency=1,
@@ -84,7 +84,7 @@ def test_run_now_success_passes_schedule_timeout(client, admin_token, db_session
     code.mkdir(parents=True)
     resp = client.post(f"{API}/schedules/{sched.id}/run-now", headers=auth(admin_token))
     assert resp.status_code == 200, resp.text
-    task = db_session.query(TaskInstance).get(resp.json()["task_id"])
+    task = db_session.get(TaskInstance, resp.json()["task_id"])
     assert task.schedule_id == sched.id
     assert task.timeout_seconds == 120 and task.trigger == "schedule"
     from app.services.task_service import agent_task_env
@@ -96,7 +96,7 @@ def test_scheduler_passes_zero_timeout_as_unlimited(schedule_factory, agent_node
     (upload_dir / f"project_{sched.project_id}" / f"spider_{sched.spider_id}").mkdir(parents=True)
     result = SchedulerService().run_now(sched.id)
     assert result["ok"], result
-    task = db_session.query(TaskInstance).get(result["task_id"])
+    task = db_session.get(TaskInstance, result["task_id"])
     assert task.timeout_seconds == 0  # 0 = 不限
 
 

@@ -36,7 +36,7 @@ npm run e2e -- --grep 分布式          # 按名称
 | 部分 | 44（10%） | 48（11%） | 46（10%） | 45（10%） |
 | 未覆盖 | 179（40%） | 116（26%） | 91（20%） | 26（6%） |
 | 用例文件 | specs 16 + flows 8 | specs 27 + flows 15 | specs 33 + flows 15 | specs 39 + flows 15 |
-| 用例数（test） | 82 | — | 129（含 flows/13 的 1 个 test.fail） | 250（含 role-visibility 的 1 个 test.fail） |
+| 用例数（test） | 82 | — | 129（含 flows/13 的 1 个 test.fail） | 250（缺陷 4 已修，test.fail 已去掉） |
 
 ### 未覆盖原因分类（第二轮 → 第三轮补测后）
 
@@ -225,7 +225,7 @@ npm run e2e -- --grep 分布式          # 按名称
 | 发现结果对话框（警告 / 错误 / 爬虫表） | `projects.spec`「版本页签…」 | 部分 | 只测了正常结果；警告/错误分支未测（需造有问题的包） |
 | 事件记录对话框（动作 / 操作人 / 从→到版本） | `projects.spec`「版本页签…」 | 已覆盖 |  |
 | 版本分页 | — | 未覆盖 | 需要构造特定数据（分页量级 / 异常包 / 特殊文件等），暂未补 —— 需造超过一页的版本 |
-| 无 project:write 时隐藏发布 | `role-visibility.spec`「项目工作台 · 版本 · admin / owner / maintainer / developer / viewer」；`role-visibility.spec`「developer：后端允许发布 / 回滚（code:write），界面应显示"发布 / 回滚"按钮」 | 已覆盖 | 界面按 project:write 显示发布 / 回滚，后端发布接口只要求 code:write：developer 看不到按钮但接口可发布（见"发现的缺陷"4，test.fail 锁定）；viewer 接口 403 |
+| 无 project:write 时隐藏发布 | `role-visibility.spec`「项目工作台 · 版本 · admin / owner / maintainer / developer / viewer」；`role-visibility.spec`「developer：发布 / 回滚要求 project:write——界面不显示按钮，接口返回 403」 | 已覆盖 | 发布 / 回滚前后端统一为 project:write（缺陷 4 已修）；developer、viewer 接口 403 |
 
 ### 9. 项目工作台 · 爬虫页签（ProjectSpidersTab）
 
@@ -724,7 +724,7 @@ npm run e2e -- --grep 分布式          # 按名称
 | 项目列表 | 创建项目 / 编辑 | project:write | ✓ | ✓ | ✓ | ✗ | ✗ |
 | 项目列表 | 删除 | project:delete | ✓ | ✓ | ✓ | ✗ | ✗ |
 | 项目工作台 · 代码 / 版本 | 上传新版本、从 Git 同步 | code:write | ✓ | ✓ | ✓ | ✓ | ✗ |
-| 项目工作台 · 版本 | 发布 / 回滚到此版本 | 界面 project:write，接口 code:write | ✓ | ✓ | ✓ | ✗（接口允许，缺陷 4） | ✗ |
+| 项目工作台 · 版本 | 发布 / 回滚到此版本 | project:write | ✓ | ✓ | ✓ | ✗ | ✗ |
 | 项目工作台 · 爬虫 | 立即发现 | code:write | ✓ | ✓ | ✓ | ✓ | ✗ |
 | 项目工作台 · 爬虫 | 登记爬虫 | spider:create | ✓ | ✓ | ✓ | ✗ | ✗ |
 | 项目工作台 · 爬虫 | 启用开关 | spider:write | ✓ | ✓ | ✓ | ✓ | ✗（禁用） |
@@ -806,20 +806,17 @@ npm run e2e -- --grep 分布式          # 按名称
    - 修复（方案 A）：Agent 领取运行时，把 env 中 `secret:<name>` 解析出的值加密保存为运行的快照（`task_instance.secret_values_enc`，迁移 `p5_secret_snapshot`）；日志查询、下载、SSE 按"快照 + 当前值"打码。迁移前领取的运行没有快照，仍按当前值打码。
    - 回归：`backend/tests/test_p3_params_secrets.py`「test_log_mask_survives_secret_rotation_and_deletion」；`flows/13-secret-rotation`「密钥轮换后，旧运行日志里的旧值仍打码」（原 `test.fail` 已去掉）。
 
-#### 未修（第三轮补测发现，只记录）
+#### 已修（第三轮补测发现）
 
-4. **developer 看不到"发布 / 回滚到此版本"按钮，但后端允许其发布**
-   - 现象：版本页签的"发布 / 回滚到此版本"按 `project:write` 显示（maintainer 及以上），后端发布接口 `POST /projects/{id}/revisions/{rid}/publish` 只要求 `code:write`（developer 有）。developer 能上传版本却不能在界面发布，但直接调接口可以发布 / 回滚。
-   - 复现：以 developer 登录打开项目工作台 → 版本页签，非当前版本行没有"发布 / 回滚"；用同一账号的 token 调发布接口返回 200。
-   - 涉及：`frontend/src/components/project/ProjectRevisionsTab.vue`（`can('project:write')`）与 `backend/app/api/v1/project_revisions.py`（`@requires(Perm.CODE_WRITE)`）；需要产品决定以哪边为准。
-   - 锁定：`role-visibility.spec`「developer：后端允许发布 / 回滚（code:write），界面应显示"发布 / 回滚"按钮」（`test.fail`；修复后去掉）。
-5. **旧通道列表"服务器"列永远显示"未关联"**
-   - 现象：已关联服务器的旧通道，列表里也显示"未关联"。
-   - 复现：库里有一条带 `server_id` 的 node 记录，打开 /servers →「旧通道（弃用）」页签。
-   - 涉及：`backend/app/api/v1/nodes.py` 的 `NodeResponse` 没有 `server_id` 字段，`frontend/src/components/servers/LegacyChannels.vue` 按 `row.server_id` 渲染该列。`servers-ui.spec` 未断言该列。
-6. **编辑 SSH 旧通道时，"端口"只改 `port`，不改 `ssh_port`**
-   - 现象：编辑对话框里改"端口"后接口里 `port` 变了，但地址列显示的 `ssh_host:ssh_port` 不变（实际 SSH 连接端口应也未变，未验证）。
-   - 涉及：`LegacyChannels.vue` 的 `save`（只提交 `port` / `host`）与 `nodes.py` 的 `update_node`。`servers-ui.spec` 只断言接口 `port`。
+4. **developer 看不到"发布 / 回滚"按钮，但后端发布接口只要求 `code:write`、可直接调用**
+   - 决定：以界面为准，发布 / 回滚要求 `project:write`（maintainer 及以上）——发布直接改变线上运行的代码；上传 / 同步 / 发现仍只要 `code:write`。
+   - 修复：`backend/app/api/v1/project_revisions.py` 发布接口改为 `project:write`；旧接口 `POST /spiders/{id}/upload` 在项目无当前版本时只有具备 `project:write` 才自动发布。
+   - 回归：`backend/tests/test_p3_code.py`（developer 发布 403、maintainer 200）；`role-visibility.spec`「developer：发布 / 回滚要求 project:write——界面不显示按钮，接口返回 403」。
+
+#### 已修（旧通道）
+
+5. **旧通道列表"服务器"列永远显示"未关联"**（已修）：`NodeResponse` 增加 `server_id`；回归 `servers-ui.spec` 断言该列不是"未关联"。
+6. **编辑 SSH 旧通道时"端口"只改 `port`、不改 `ssh_port`**（已修）：编辑对话框回显 `ssh_port`，保存时一并提交；回归 `servers-ui.spec` 断言接口 `ssh_port` 与地址列都为新端口。
 
 #### 观察（非缺陷）
 

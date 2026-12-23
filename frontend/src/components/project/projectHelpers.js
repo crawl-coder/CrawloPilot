@@ -4,7 +4,7 @@
 import { computed, toValue } from 'vue'
 import { useUserStore } from '@/stores/user'
 
-const SOURCE_LABELS = { git: 'Git', upload: '上传' }
+const SOURCE_LABELS = { git: 'Git', upload: '上传', template: '模板' }
 const SCOPE_LABELS = { platform: '平台', team: '团队', personal: '个人' }
 
 export const sourceLabel = (v) => SOURCE_LABELS[v] || v || '-'

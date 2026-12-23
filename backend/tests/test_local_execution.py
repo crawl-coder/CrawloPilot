@@ -64,7 +64,7 @@ def run_task(client, token, spider_id, **body):
 def get_task(task_id):
     db = SessionLocal()
     try:
-        return db.query(TaskInstance).get(task_id)
+        return db.get(TaskInstance, task_id)
     finally:
         db.close()
 

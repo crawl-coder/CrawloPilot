@@ -110,7 +110,8 @@ test.describe('服务器（界面补充）', () => {
       await expect(page.locator('.legacy-alert')).toContainText('LEGACY_EXECUTORS')
       await expect(page.locator('.toolbar .el-input', { has: page.getByPlaceholder('搜索名称 / 地址') })).toHaveCount(0)
       await expect(legacyRow(sshName)).toContainText('SSH')
-      // "服务器"列：GET /nodes 的 NodeResponse 不含 server_id，界面恒显示"未关联"（已知缺陷，见 COVERAGE.md），这里不断言
+      // "服务器"列显示关联的服务器（回归：NodeResponse 此前不含 server_id，恒显示"未关联"）
+      await expect(legacyRow(sshName)).not.toContainText('未关联')
       await expect(legacyRow(dockerName)).toContainText('Docker')
 
       // 类型筛选：SSH / Docker / 旧 Agent / 全部
@@ -143,8 +144,9 @@ test.describe('服务器（界面补充）', () => {
       await expect(legacyRow(`${sshName}-v2`)).toBeVisible()
       await expect(legacyRow(sshName).filter({ hasNotText: '-v2' })).toHaveCount(0)
       const edited = (await api.get('/nodes')).find((n) => n.name === `${sshName}-v2`)
-      // 地址列显示 ssh_host:ssh_port，而编辑对话框的"端口"只改 port（SSH 通道的 ssh_port 不变，已知缺陷，见 COVERAGE.md）
-      expect(edited).toMatchObject({ connect_type: 'ssh', port: 2202, ssh_user: 'e2e-ops' })
+      // SSH 通道编辑端口时 ssh_port 一起更新，地址列显示新端口（回归：此前只改 port）
+      expect(edited).toMatchObject({ connect_type: 'ssh', port: 2202, ssh_port: 2202, ssh_user: 'e2e-ops' })
+      await expect(legacyRow(`${sshName}-v2`)).toContainText(':2202')
 
       // 删除（取消 → 仍在；确认 → 消失）
       await legacyRow(dockerName).getByRole('button', { name: '删除' }).click()

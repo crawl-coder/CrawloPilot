@@ -18,6 +18,7 @@ from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.core.permissions import Perm, requires
 from app.models import TaskInstance, TaskStatus, Spider, User, DeployMode
+from app.services import agent_wake
 from app.schemas.task import TaskCreate, TaskResponse, TaskStatusResponse, TaskLogResponse
 from app.core.access import get_spider_for_user, get_task_for_user, get_schedule_for_user, scope_tasks
 
@@ -182,6 +183,7 @@ async def pause_task(
     if _is_v1_agent_task(task):
         task.desired_state = "pause"
         task.desired_state_at = cn_now()
+        agent_wake.mark_run(db, task.id)  # 提交后唤醒该服务器挂起中的 claim 长轮询
         db.commit()
         return {"message": "已请求暂停（等待 Agent 执行 cluster pause / SIGSTOP）", "task_id": str(task_id),
                 "desired_state": "pause"}
@@ -223,6 +225,7 @@ async def resume_task(
     if _is_v1_agent_task(task):
         task.desired_state = "run"
         task.desired_state_at = cn_now()
+        agent_wake.mark_run(db, task.id)  # 提交后唤醒该服务器挂起中的 claim 长轮询
         db.commit()
         return {"message": "已请求恢复（等待 Agent 执行 cluster resume / SIGCONT）", "task_id": str(task_id),
                 "desired_state": "run"}

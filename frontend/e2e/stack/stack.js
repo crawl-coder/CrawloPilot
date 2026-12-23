@@ -114,6 +114,8 @@ function writeEnvFile(state, { dir = state.tmp, overrides = {} } = {}) {
     AGENT_HEARTBEAT_INTERVAL_SECONDS: '3',
     AGENT_CLAIM_MAX_WAIT_SECONDS: '5',
     AGENT_CLAIM_POLL_INTERVAL_SECONDS: '0.5',
+    // 栈里只有一台本机服务器：分布式 worker 不打散（否则第二个 worker 要等打散窗口）
+    DISTRIBUTED_SPREAD_WAIT_SECONDS: '0',
     RUN_EVENTS_POLL_SECONDS: '0.5',
     // Git 自动同步检查周期（默认 600 秒）缩短，自动同步用例几秒内就能看到新提交
     PROJECT_SYNC_INTERVAL_SECONDS: '3',

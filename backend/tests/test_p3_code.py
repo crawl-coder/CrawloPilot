@@ -293,9 +293,12 @@ def test_p3_permissions_and_audit(client, admin_token, make_project, make_member
     assert _upload(client, viewer_token, project["id"], files).status_code == 403
     assert _publish(client, viewer_token, project["id"], rev["id"]).status_code == 403
     assert client.post(f"{API}/projects/{project['id']}/discover", headers=h_v).status_code == 403
-    # developer 有 code:write：可以发布 / 发现（不能上传新版本？code:write 包含上传）
-    assert _publish(client, dev_token, project["id"], rev["id"]).status_code == 200
+    # developer 有 code:write：可以上传 / 发现，但发布 / 回滚要求 project:write（maintainer 及以上）
+    assert _upload(client, dev_token, project["id"], files).status_code in (200, 201)
     assert client.post(f"{API}/projects/{project['id']}/discover", headers=h_d).status_code == 200
+    assert _publish(client, dev_token, project["id"], rev["id"]).status_code == 403
+    _m_id, maint_token = make_member(seed["team_a"], TeamRole.MAINTAINER)
+    assert _publish(client, maint_token, project["id"], rev["id"]).status_code == 200
     # 跨团队：看不见 → 404
     assert client.get(f"{API}/projects/{project['id']}/revisions", headers=h_o).status_code == 404
     assert client.post(f"{API}/projects/{project['id']}/discover", headers=h_o).status_code == 404
@@ -435,7 +438,7 @@ def test_git_mirror_fetch_archive_and_stable_digest(tmp_path, db_session, make_p
     assert pack1.digest == direct.digest
 
     # 同步服务：首次生成版本；同名重复同步不产生新版本；新提交后生成新版本
-    project = db_session.query(Project).get(make_project()["id"])
+    project = db_session.get(Project, make_project()["id"])
     project.source_type = "git"
     project.git_url = str(bare)
     project.git_ref = "main"
@@ -537,7 +540,7 @@ def test_git_subdir_sync_and_auto_sync_tick(tmp_path, db_session, make_project, 
     monkeypatch.setattr(git_mirror, "validate_git_url", lambda u: u)
     monkeypatch.setattr(git_mirror, "git_env", lambda: {
         **os.environ, "GIT_ALLOW_PROTOCOL": "file:https:ssh", "GIT_TERMINAL_PROMPT": "0"})
-    project = db_session.query(Project).get(make_project()["id"])
+    project = db_session.get(Project, make_project()["id"])
     project.source_type = "git"
     project.git_url = str(bare)
     project.git_ref = "main"

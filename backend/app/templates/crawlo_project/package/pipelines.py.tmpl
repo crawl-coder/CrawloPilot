@@ -1,0 +1,46 @@
+# -*- coding: UTF-8 -*-
+"""
+{{package}}.pipelines — 数据管道
+"""
+
+from crawlo.logging import get_logger
+from crawlo.pipelines import BasePipeline
+
+
+class {{package_class}}Pipeline(BasePipeline):
+    """
+    {{package}} 项目的数据管道
+
+    启用：在 settings.py 的 PIPELINES 中加入
+    '{{package}}.pipelines.{{package_class}}Pipeline': 600
+
+    BasePipeline 规定了接口：子类必须实现 from_crawler()（框架用它创建实例）
+    和 process_item()；open_spider() / close_spider() 可选。
+    """
+
+    @classmethod
+    def from_crawler(cls, crawler):
+        """创建 Pipeline 实例（必须实现；可在此读取 crawler.settings）"""
+        return cls()
+
+    def __init__(self):
+        self.logger = get_logger(self.__class__.__name__)
+
+    async def process_item(self, item, spider):
+        """
+        处理数据项
+
+        Returns:
+            Item: 返回处理后的 item
+            None: 丢弃该 item
+        """
+        self.logger.debug(f"处理数据项: {item}")
+        return item
+
+    async def open_spider(self, spider):
+        """爬虫启动时调用"""
+        self.logger.info(f"管道已启动，准备处理爬虫 '{spider.name}' 的数据")
+
+    async def close_spider(self, spider):
+        """爬虫关闭时调用"""
+        self.logger.info("管道已关闭")

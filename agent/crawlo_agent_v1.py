@@ -1153,6 +1153,11 @@ class Agent:
         self.boot_id = uuid.uuid4().hex
         self.hb_seq = 0
         self.pending_acks: List[str] = []
+        # 3.0.x：指令也随 claim 响应下发（协议 6.4）。心跳线程与领取线程都会处理指令，用锁串行；
+        # seen_cmds = 最近收到过的指令 id（随 claim 请求带上，控制面不会因它们提前返回长轮询）
+        self.cmd_lock = threading.RLock()
+        self.seen_cmds: deque = deque(maxlen=200)
+        self.claim_commands = True  # 控制面是否支持 claim 下发指令（响应里没有 commands 字段 = 旧控制面）
         self.need_hello = True
         self.auth_failed = False
         self.upgrade_required = False
@@ -1474,8 +1479,7 @@ class Agent:
                 log(f"控制面要求升级 Agent（最低 {resp.get('min_agent_version')}，最新 "
                     f"{resp.get('latest_agent_version')}）：停止领取，运行中的任务继续上报", "WARN")
             self.upgrade_required = True
-        for cmd in resp.get("commands") or []:
-            self.handle_command(cmd)
+        self.handle_commands(resp.get("commands"))
         for kr in resp.get("kill_runs") or []:
             self.handle_kill_run(kr)
         self.claim_wake.set()
@@ -1487,7 +1491,20 @@ class Agent:
         except (TypeError, ValueError):
             raise ValueError("invalid run key")
 
+    def handle_commands(self, commands) -> None:
+        """处理一批指令（心跳响应或 claim 响应；同一 id 只执行一次，见 handle_command）"""
+        for cmd in commands or []:
+            if isinstance(cmd, dict):
+                self.handle_command(cmd)
+
     def handle_command(self, cmd: dict) -> None:
+        with self.cmd_lock:
+            cid = cmd.get("id")
+            if cid and cid not in self.seen_cmds:
+                self.seen_cmds.append(str(cid))
+            self._handle_command(cmd)
+
+    def _handle_command(self, cmd: dict) -> None:
         ctype, cid = cmd.get("type"), cmd.get("id")
         if ctype not in ("stop", "kill", "pause", "resume", "cluster") or not cid:
             log(f"不认识的指令 {cmd!r}：不确认", "WARN")
@@ -1545,7 +1562,8 @@ class Agent:
 
     def heartbeat_once(self) -> None:
         self.hb_seq += 1
-        acks = list(self.pending_acks)
+        with self.cmd_lock:
+            acks = list(self.pending_acks)
         total = self.slots
         body = {"boot_id": self.boot_id, "seq": self.hb_seq, "resources": self.resources.collect(),
                 "slots": {"total": total, "used": min(self.slots_used(), 1024)},
@@ -1553,7 +1571,8 @@ class Agent:
         resp = self.http.json("POST", f"{API_PREFIX}/heartbeat", body)
         self.auth_failed = False
         if not resp.get("stale"):
-            self.pending_acks = [a for a in self.pending_acks if a not in acks]
+            with self.cmd_lock:
+                self.pending_acks = [a for a in self.pending_acks if a not in acks]
         self.apply_control(resp)
 
     def touch_heartbeat_file(self) -> None:
@@ -1626,13 +1645,25 @@ class Agent:
             return False
         return self.slots - self.slots_used() > 0
 
+    def can_listen_commands(self) -> bool:
+        """不能领新任务（槽位满 / 排空 / --once 已领过）但有运行中的任务时，仍用 claim 长轮询收指令
+        （slots_free=0，控制面不会分配新任务），停止在 1~2 秒内生效；旧控制面不支持时退回只靠心跳。"""
+        if not self.claim_commands:
+            return False
+        if self.stopping.is_set() or self.need_hello or self.auth_failed or self.upgrade_required:
+            return False
+        return any(r.state in ACTIVE_STATES and not r.meta.get("discarded") for r in self.runs_snapshot())
+
     def claim_loop(self) -> None:
         failures = 0
         while not self.stopping.is_set():
+            listen_only = False
             if not self.can_claim():
-                self.claim_wake.wait(1.0)
-                self.claim_wake.clear()
-                continue
+                if not self.can_listen_commands():
+                    self.claim_wake.wait(1.0)
+                    self.claim_wake.clear()
+                    continue
+                listen_only = True
             holding = []
             for r in self.runs_snapshot():
                 if int(r.meta.get("events_acked") or 0) < 1 and not r.meta.get("discarded"):
@@ -1640,8 +1671,12 @@ class Agent:
                     if r.distributed or r.worker_id != "w0":
                         item["worker_id"] = r.worker_id
                     holding.append(item)
-            body = {"wait_s": self.claim_wait, "slots_free": max(0, self.slots - self.slots_used()),
-                    "holding": holding}
+            with self.cmd_lock:
+                seen = list(self.seen_cmds)
+            body = {"wait_s": self.claim_wait,
+                    "slots_free": 0 if listen_only else max(0, self.slots - self.slots_used()),
+                    "holding": holding, "want_commands": True, "seen_commands": seen}
+            started = time.monotonic()
             try:
                 resp = self.http.json("POST", f"{API_PREFIX}/runs/claim", body,
                                       timeout=self.claim_wait + CLAIM_EXTRA_TIMEOUT)
@@ -1664,11 +1699,19 @@ class Agent:
                 log(f"领取网络错误：{e}", "WARN")
                 self.stopping.wait(backoff_delay(failures))
                 continue
+            if "commands" in resp:
+                self.handle_commands(resp.get("commands"))
+            elif listen_only:
+                # 旧控制面：claim 不下发指令，不再用 claim 收指令（指令只随心跳下发）
+                self.claim_commands = False
             if resp.get("drain"):
                 self.drain = True
+                if listen_only and time.monotonic() - started < 1.0:
+                    self.stopping.wait(1.0)  # 防御：排空时快速返回的控制面不形成忙循环
                 continue
             spec = resp.get("run")
             if spec:
+                # listen_only（slots_free=0）时控制面只会重发本机已领取、尚未确认的运行（响应丢失），照常接收
                 self.accept_run(spec, bool(resp.get("redelivered")))
 
     def accept_run(self, spec: dict, redelivered: bool) -> None:

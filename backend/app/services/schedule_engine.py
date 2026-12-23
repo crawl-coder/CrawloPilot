@@ -423,7 +423,7 @@ def create_scheduled_run(db, schedule: Schedule, slot_utc: Optional[datetime], *
         scheduled_for_cn = utc_to_cn_naive(slot_utc)
     actor = None
     if schedule.created_by:
-        actor = db.query(User).get(schedule.created_by)
+        actor = db.get(User, schedule.created_by)
     return create_run(
         db,
         spider_id=schedule.spider_id,
@@ -465,7 +465,7 @@ def _update_schedule_run_stats(db, schedule_id: int, run_id: Optional[int],
 
 def _process_due_schedule(db, schedule_id: int, now_utc: datetime, out: dict) -> None:
     db.expire_all()
-    schedule = db.query(Schedule).get(schedule_id)
+    schedule = db.get(Schedule, schedule_id)
     if schedule is None or schedule.deleted_at is not None or not schedule.enabled:
         return
     if schedule.next_fire_at is None or schedule.next_fire_at > now_utc:
@@ -536,7 +536,7 @@ def _process_due_schedule(db, schedule_id: int, now_utc: datetime, out: dict) ->
     fire_id = marker.id
 
     db.expire_all()
-    fresh = db.query(Schedule).get(schedule_id)
+    fresh = db.get(Schedule, schedule_id)
     if fresh is None:
         return
     try:
@@ -635,7 +635,7 @@ def run_now(schedule_id: int, db=None, *, ignore_enabled: bool = True) -> dict:
     own = db is None
     db = db or SessionLocal()
     try:
-        schedule = db.query(Schedule).get(schedule_id)
+        schedule = db.get(Schedule, schedule_id)
         if schedule is None:
             return {"ok": False, "reason": "调度不存在", "blocked": False}
         if schedule.deleted_at is not None:
@@ -697,7 +697,7 @@ def fire_direct(schedule_id: int, expected_run_at: Optional[datetime] = None,
     own = db is None
     db = db or SessionLocal()
     try:
-        schedule = db.query(Schedule).get(schedule_id)
+        schedule = db.get(Schedule, schedule_id)
         if schedule is None:
             return {"ok": False, "reason": "调度不存在", "blocked": False}
         if not ignore_enabled and not schedule.enabled:
@@ -764,12 +764,12 @@ def _process_retry_candidate(db, run_id: int, now_utc: datetime, out: dict) -> N
     from app.services.run_service import create_run, run_target_of
 
     db.expire_all()
-    run = db.query(TaskInstance).get(run_id)
+    run = db.get(TaskInstance, run_id)
     if run is None or run.status not in (TaskStatus.FAILED, TaskStatus.LOST, TaskStatus.TIMEOUT):
         return
     if not run.schedule_id or run.scheduled_for is None:
         return
-    schedule = db.query(Schedule).get(run.schedule_id)
+    schedule = db.get(Schedule, run.schedule_id)
     if schedule is None:
         return
 
@@ -786,7 +786,7 @@ def _process_retry_candidate(db, run_id: int, now_utc: datetime, out: dict) -> N
         abandon("调度已停用 / 删除，放弃剩余自动重试")
         return
     spider_id = run.spider_id or schedule.spider_id
-    spider = db.query(Spider).get(spider_id) if spider_id else None
+    spider = db.get(Spider, spider_id) if spider_id else None
     if spider is None:
         abandon("爬虫不存在，放弃剩余自动重试")
         return
@@ -833,7 +833,7 @@ def _process_retry_candidate(db, run_id: int, now_utc: datetime, out: dict) -> N
 
     actor = None
     if schedule.created_by:
-        actor = db.query(User).get(schedule.created_by)
+        actor = db.get(User, schedule.created_by)
     try:
         result = create_run(
             db,

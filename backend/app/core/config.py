@@ -244,6 +244,9 @@ class Settings(BaseSettings):
     AGENT_SUCCESS_REASONS: str = "finished,closespider_*"
     # V3 P4 分布式运行：队列序列化兼容开关（空 = 不传 -s QUEUE_SERIALIZATION_COMPAT；如设为 v1 则所有分布式运行附带）
     DISTRIBUTED_SERIALIZATION_COMPAT: str = ""
+    # 3.0.x 分布式 worker 打散：已持有该运行某个 worker 的服务器，要等该运行连续这么多秒没有任何服务器领取
+    # worker 之后才允许再领（优先分给其他服务器；只有一台服务器时等待后也能领完）。0 = 不打散（先到先得）
+    DISTRIBUTED_SPREAD_WAIT_SECONDS: int = 30
 
     # V3 P2 运行日志与实时推送（app/services/log_store.py、GET /runs/{id}/logs、/runs/{id}/events）
     # 运行日志根目录：logs/{yyyymm}/run_{id}/{worker}.log。空 = {UPLOAD_DIR}/logs

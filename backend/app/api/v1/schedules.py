@@ -248,7 +248,7 @@ def _validate_revision_policy(db, project_id, revision_policy, pinned_revision_i
             pinned_id = int(pinned_revision_id)
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="pinned_revision_id 必须是整数")
-        rev = db.query(CodeRevision).get(pinned_id)
+        rev = db.get(CodeRevision, pinned_id)
         if rev is None:
             raise HTTPException(status_code=400, detail="pinned_revision_id 对应的代码版本不存在")
         if rev.project_id is not None and int(rev.project_id) != int(project_id):
@@ -368,7 +368,7 @@ def _serialize(sched: Schedule) -> ScheduleOut:
 def _node_server_id(db, node_id) -> Optional[int]:
     if not node_id:
         return None
-    node = db.query(Node).get(node_id)
+    node = db.get(Node, node_id)
     return node.server_id if node else None
 
 
@@ -394,7 +394,7 @@ def _resolve_target(db, target, team_id, node_id):
         return tgt, server_id, None
     node_id = target_node or node_id
     if node_id:
-        node = db.query(Node).get(node_id)
+        node = db.get(Node, node_id)
         if not node:
             raise HTTPException(status_code=404, detail="节点不存在")
         from app.services.run_service import legacy_disabled_message, legacy_executors_enabled
@@ -434,7 +434,7 @@ def _reload_schedule(schedule_id: int) -> Schedule:
     from app.core.database import SessionLocal
     db = SessionLocal()
     try:
-        sched = db.query(Schedule).get(schedule_id)
+        sched = db.get(Schedule, schedule_id)
         if not sched:
             raise HTTPException(status_code=404, detail="调度不存在")
         return _serialize(sched)
@@ -443,7 +443,7 @@ def _reload_schedule(schedule_id: int) -> Schedule:
 
 
 def _get_schedule_or_404(db, schedule_id) -> Schedule:
-    sched = db.query(Schedule).get(schedule_id)
+    sched = db.get(Schedule, schedule_id)
     if not sched:
         raise HTTPException(status_code=404, detail="调度不存在")
     return sched

@@ -2,7 +2,7 @@
 // 平台管理员 admin（对照组，验证定位器本身正确）/ 团队 owner / maintainer / developer / viewer。
 // 期望值由 backend/app/core/permissions.py 的角色预设（fixtures/role-helpers.js 的 ROLE_PERMS）推出；
 // 界面隐藏 / 禁用的操作再用该角色的 token 直接调接口，确认后端返回 403（跨团队为 404）。
-import { Api, expect, poll, rowWithCell, stackState, tableRow } from '../fixtures/index.js'
+import { Api, expect, rowWithCell, stackState, tableRow } from '../fixtures/index.js'
 import { test } from '../fixtures/admin-helpers.js'
 import {
   ROLE_PERMS, expectApiDenied, expectUi, junkUpload, loginAs, roleApis, roleHas, seedRoleTeam
@@ -420,19 +420,14 @@ test.describe('按角色的按钮显隐（页面 × 角色）', () => {
     }
   })
 
-  test('developer：后端允许发布 / 回滚（code:write），界面应显示"发布 / 回滚"按钮', async ({ page }) => {
-    test.fail(true, '已知缺陷：ProjectRevisionsTab 按 project:write 显示发布 / 回滚，后端发布接口只要求 code:write，developer 看不到按钮但可调接口发布')
-    // 接口：developer 可以发布 #3（随后回滚回 #2，恢复共享数据）
+  test('developer：发布 / 回滚要求 project:write——界面不显示按钮，接口返回 403', async ({ page }) => {
     const dev = apis.developer
     const res = await dev.raw('POST', `/projects/${ctx.project.id}/revisions/${ctx.rev3.id}/publish`, {})
-    expect(res.status).toBe(200)
-    const revs = dev.items(await dev.get(`/projects/${ctx.project.id}/revisions?limit=10`))
-    const rev2 = revs.find((r) => r.seq === 2)
-    await dev.post(`/projects/${ctx.project.id}/revisions/${rev2.id}/publish`, {})
-    await poll(async () => (await dev.get(`/projects/${ctx.project.id}`)).current_revision_id === rev2.id, { what: '回到 #2' })
+    expect(res.status).toBe(403)
     await loginAs(page, dev.token, `/projects/${ctx.project.id}?tab=revisions`)
     await expect(revRow(page, 1)).toBeVisible()
-    await expect(revRow(page, 3).getByRole('button', { name: '发布' })).toBeVisible({ timeout: 5000 })
+    await expect(revRow(page, 3).getByRole('button', { name: '发布' })).toHaveCount(0)
+    await expect(revRow(page, 1).getByRole('button', { name: '回滚' })).toHaveCount(0)
   })
 })
 

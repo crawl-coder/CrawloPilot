@@ -8,6 +8,12 @@ export function createRun(data) {
   return request.post('/runs', data)
 }
 
+// 3.0.x：预览最终执行命令（输入同 createRun；不创建运行，密钥只显示 secret:<名称>）
+// 返回 { merged, layers, argv, command, env, secrets, runtime, cluster, ... }
+export function previewRun(data) {
+  return request.post('/runs/preview', data)
+}
+
 // params: spider_id / project_id / schedule_id / server_id / status(逗号分隔) / trigger /
 //         created_from / created_to / skip / limit
 export function listRuns(params, config = {}) {

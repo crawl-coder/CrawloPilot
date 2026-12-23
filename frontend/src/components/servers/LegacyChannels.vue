@@ -185,7 +185,9 @@ const openAdd = () => {
 
 const openEdit = (row) => {
   Object.assign(form, { id: row.id, server_id: row.server_id, name: row.name, connect_type: row.connect_type,
-    host: row.host, port: row.port, ssh_user: row.ssh_user || 'root', ssh_pwd: '', ssh_key: '' })
+    // SSH 通道实际连接用 ssh_port：编辑时回显它（没有再用 port）
+    host: row.host, port: (row.connect_type === 'ssh' && row.ssh_port) || row.port,
+    ssh_user: row.ssh_user || 'root', ssh_pwd: '', ssh_key: '' })
   showForm.value = true
 }
 
@@ -198,6 +200,7 @@ const save = async () => {
   try {
     const data = { name: form.name, port: form.port }
     if (form.connect_type === 'ssh') {
+      data.ssh_port = form.port  // 与 port 一起更新：SSH 连接实际使用 ssh_port
       data.ssh_user = form.ssh_user
       if (form.ssh_pwd) data.ssh_pwd = form.ssh_pwd
       if (form.ssh_key) data.ssh_key = form.ssh_key

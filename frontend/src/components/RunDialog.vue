@@ -136,8 +136,40 @@
         </el-collapse-item>
       </el-collapse>
     </el-form>
+    <div v-if="preview" class="preview-box" data-test="run-preview">
+      <div class="preview-head">
+        <b>将执行的命令</b>
+        <span class="muted">
+          {{ preview.runtime?.kind === 'docker' ? 'Docker' : 'venv' }}
+          · Python {{ preview.runtime?.python || '默认' }}
+          · crawlo {{ preview.runtime?.crawlo_version || '默认' }}
+          <template v-if="preview.mode === 'distributed'"> · 分布式 {{ preview.worker_count }} worker</template>
+        </span>
+        <el-button link type="primary" size="small" @click="copyArgv">复制</el-button>
+      </div>
+      <pre class="argv">{{ argvText }}</pre>
+      <div class="preview-head"><b>合并后的参数</b></div>
+      <el-descriptions :column="1" size="small" border>
+        <el-descriptions-item label="settings（-s）">
+          <code v-for="(v, k) in preview.merged?.settings" :key="'s' + k" class="kv">{{ k }}={{ v }}</code>
+          <span v-if="!Object.keys(preview.merged?.settings || {}).length" class="muted">无</span>
+        </el-descriptions-item>
+        <el-descriptions-item label="爬虫参数（-a）">
+          <code v-for="(v, k) in preview.merged?.spider_args" :key="'a' + k" class="kv">{{ k }}={{ v }}</code>
+          <span v-if="!Object.keys(preview.merged?.spider_args || {}).length" class="muted">无</span>
+        </el-descriptions-item>
+        <el-descriptions-item label="环境变量">
+          <code v-for="(v, k) in preview.env" :key="'e' + k" class="kv">{{ k }}={{ v }}</code>
+        </el-descriptions-item>
+      </el-descriptions>
+      <div v-for="sec in preview.secrets || []" :key="sec.env" class="hint" :class="{ warn: !sec.available }">
+        {{ sec.env }} 引用密钥 <code>{{ sec.ref }}</code>：{{ sec.available ? '可用（领取时解析，预览不显示值）' : '不存在或已停用，运行会失败（env_error）' }}
+      </div>
+      <div class="hint"><code>${RUN_DIR}</code> 等占位符由 Agent 在运行时替换；解释器为 Agent 准备的运行环境。</div>
+    </div>
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
+      <el-button :loading="previewing" :disabled="cannotRun" @click="doPreview">预览命令</el-button>
       <el-button type="primary" :loading="submitting" :disabled="cannotRun" @click="submit">确认运行</el-button>
     </template>
   </el-dialog>
@@ -149,7 +181,7 @@ import { ElMessage } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { getServers } from '@/api/server'
 import { getNodes } from '@/api/node'
-import { createRun } from '@/api/run'
+import { createRun, previewRun } from '@/api/run'
 import { runSpider } from '@/api/spider'
 import { listClusterConnections } from '@/api/cluster-connection'
 import { useUserStore } from '@/stores/user'
@@ -167,6 +199,31 @@ const clusterConnections = ref([])
 const loadingTargets = ref(false)
 const loadingConnections = ref(false)
 const submitting = ref(false)
+const previewing = ref(false)
+const preview = ref(null)
+// argv 逐项显示；含空格 / 引号等字符的项加单引号，便于阅读与复制
+const SAFE_ARG = /^[A-Za-z0-9_@%+=:,./${}-]+$/
+const shellQuote = (a) => (SAFE_ARG.test(a) ? a : `'${String(a).replace(/'/g, `'"'"'`)}'`)
+// 显示：命令头一行，之后每个 -s / -a 参数一行（续行符 \）
+const argvText = computed(() => {
+  const argv = preview.value?.argv || []
+  const lines = []
+  let head = []
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i]
+    if ((tok === '-s' || tok === '-a') && i + 1 < argv.length) {
+      if (head.length) { lines.push(head.join(' ')); head = [] }
+      lines.push(`${tok} ${shellQuote(argv[i + 1])}`)
+      i++
+    } else if (lines.length) {
+      lines.push(shellQuote(tok))
+    } else {
+      head.push(shellQuote(tok))
+    }
+  }
+  if (head.length) lines.push(head.join(' '))
+  return lines.join(' \\\n  ')
+})
 const blank = () => ({
   kind: 'server', serverId: null, labels: [{ key: '', value: '' }], nodeId: null,
   mode: 'standalone', workerCount: 2, clusterConnectionId: null, projectName: '',
@@ -184,6 +241,7 @@ const timeoutPlaceholder = computed(() => {
 
 const onOpen = async () => {
   Object.assign(form, blank())
+  preview.value = null
   loadingConnections.value = true
   try {
     const list = await listClusterConnections({ include_inactive: false })
@@ -224,26 +282,27 @@ const buildTarget = () => {
   return form.nodeId ? { node_id: form.nodeId } : undefined // undefined = 本地（走旧入口）
 }
 
-const submit = async () => {
+// 校验表单并组装请求体（运行与预览共用）；校验不通过返回 null
+const buildRequest = () => {
   const spider = props.spider
-  if (!spider) return
+  if (!spider) return null
   if (cannotRun.value) {
     ElMessage.warning(spider.missing ? '爬虫在当前版本中已不存在，请先发现 / 发布包含它的版本' : '爬虫已禁用，请先启用')
-    return
+    return null
   }
   const target = buildTarget()
   if (target === null) {
     ElMessage.warning(form.kind === 'server' ? '请选择服务器' : '请至少填写一个标签')
-    return
+    return null
   }
   if (showDistributed.value && form.mode === 'distributed') {
     if (!form.clusterConnectionId) {
       ElMessage.warning('请选择集群连接')
-      return
+      return null
     }
     if (!form.workerCount || form.workerCount < 1) {
       ElMessage.warning('Worker 数至少为 1')
-      return
+      return null
     }
   }
   const body = {
@@ -266,7 +325,37 @@ const submit = async () => {
     if (form.projectName && form.projectName.trim()) body.project_name = form.projectName.trim()
   }
   for (const k of ['settings', 'spider_args', 'env']) if (!Object.keys(body[k]).length) delete body[k]
+  return { spider, target, body, resources }
+}
 
+const doPreview = async () => {
+  const req = buildRequest()
+  if (!req) return
+  const { target, body } = req
+  previewing.value = true
+  try {
+    preview.value = await previewRun(target === undefined ? body : { ...body, target })
+  } catch (error) {
+    preview.value = null
+    notifyError(error, '预览失败')
+  } finally {
+    previewing.value = false
+  }
+}
+
+const copyArgv = async () => {
+  try {
+    await navigator.clipboard.writeText((preview.value?.argv || []).map(shellQuote).join(' '))
+    ElMessage.success('已复制')
+  } catch (e) {
+    ElMessage.warning('复制失败，请手动选择文本')
+  }
+}
+
+const submit = async () => {
+  const req = buildRequest()
+  if (!req) return
+  const { spider, target, body, resources } = req
   submitting.value = true
   try {
     let res
@@ -329,6 +418,37 @@ const submit = async () => {
   line-height: 1.7;
   color: var(--el-text-color-regular);
   margin-top: 4px;
+}
+.preview-box {
+  margin-top: 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+.argv {
+  background: var(--cp-page-bg, #f5f7fa);
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0 0 10px;
+  max-height: 220px;
+  overflow: auto;
+}
+.kv {
+  display: inline-block;
+  margin: 0 6px 4px 0;
+  font-size: 12px;
+  background: var(--cp-page-bg, #f5f7fa);
+  padding: 1px 5px;
+  border-radius: 4px;
 }
 .adv {
   border: none;

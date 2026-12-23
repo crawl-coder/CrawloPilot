@@ -17,7 +17,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
 
 from app.core.access import get_spider_for_user, get_task_for_user, scope_tasks
-from app.core.audit import AuditContext, audit_action, get_audit
+from app.core.audit import AuditContext, audit_action, get_audit, no_audit
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.core.permissions import Perm, requires
@@ -219,6 +219,34 @@ def create_run(
     data = _detail(db, run_id)
     data["message"] = result.get("message")
     return data
+
+
+@router.post("/preview")
+@no_audit("只读预览：不创建运行、不解析密钥值")
+@requires(Perm.TASK_RUN)
+def preview_run(
+    body: RunCreateIn,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """预览最终执行命令（3.0.x）：输入与 POST /runs 相同，返回四层合并后的参数、Agent 将执行的 argv
+    （占位符原样）、环境变量（密钥只显示 secret:<名称>，不解析真实值）与选中的运行环境。不创建运行。"""
+    from app.services.run_preview import preview_run as svc_preview
+    from app.services.run_service import RunCreateError
+
+    spider = get_spider_for_user(db, current_user, body.spider_id, Perm.TASK_RUN)
+    try:
+        return svc_preview(
+            db, spider, actor=current_user, target=body.target, node_id=body.node_id,
+            settings=body.settings, spider_args=body.spider_args, env=body.env, legacy_args=body.args,
+            timeout_seconds=body.timeout_seconds, resources=body.resources, mode=body.mode,
+            worker_count=body.worker_count, cluster_connection_id=body.cluster_connection_id,
+            project_name=body.project_name,
+        )
+    except RunCreateError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("")

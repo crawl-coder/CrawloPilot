@@ -210,7 +210,7 @@ def create_and_run_task(
 
     node = None
     if node_id:
-        node = db.query(Node).get(node_id)
+        node = db.get(Node, node_id)
         if not node:
             raise ValueError("节点不存在")
         if node.status.value != "online":

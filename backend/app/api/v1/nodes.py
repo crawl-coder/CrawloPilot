@@ -67,6 +67,7 @@ class NodeResponse(BaseModel):
     host: str
     port: int
     connect_type: str
+    server_id: Optional[int] = None  # 所属服务器（旧通道列表的"服务器"列）
     ssh_host: Optional[str] = None
     ssh_port: Optional[int] = None
     ssh_user: Optional[str] = None

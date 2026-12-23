@@ -1,0 +1,18 @@
+# -*- coding: UTF-8 -*-
+"""
+{{package}} 数据项定义
+"""
+
+from crawlo.items import Item, Field
+
+
+class {{package_class}}Item(Item):
+    """数据项 — 对应爬虫采集的每一条结构化数据"""
+
+    title = Field()                          # 无参（全部默认）
+    url = Field(desc="页面地址")              # desc: 简短描述
+    # 更多字段写法（按需取消注释；示例爬虫只填 title / url）：
+    # price = Field(field_type=float)        # field_type: 自动校验类型
+    # content = Field(default="")            # default: 空值时填充默认值
+    # author = Field(nullable=False)         # nullable: 不允许为空
+    # summary = Field(max_length=500)        # max_length: 字符串最大长度

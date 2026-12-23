@@ -8,6 +8,12 @@ export function createProject(data) {
   return request.post('/projects', data)
 }
 
+// 3.0.x：从内置最小 Crawlo 模板创建项目（生成第 1 个版本，publish=true 时自动发布）
+// body: { team_id, name, description, package, spider_name, start_url, publish }
+export function createProjectFromTemplate(data) {
+  return request.post('/projects/from-template', data)
+}
+
 export function getProject(id, config) {
   return request.get(`/projects/${id}`, config)
 }

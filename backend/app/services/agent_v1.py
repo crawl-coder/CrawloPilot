@@ -896,6 +896,42 @@ def _worker_index(worker_id: str) -> int:
     return 0
 
 
+def command_for_run(run, spider, spider_name: str, entry_file: Optional[str], settings_dict: dict,
+                    distributed: bool) -> Tuple[dict, Optional[dict]]:
+    """run spec 的 command（与检查点信息）。build_run_spec 与运行预览（POST /runs/preview）共用，保证一致。
+
+    run 只读这些属性：trigger、checkpoint_dir、project_id、spider_id、spider_args、legacy_args。"""
+    forced_settings = {"STATS_RECORD_DIR": f"{RUN_DIR_PLACEHOLDER}/stats", "CRON_ENABLED": False}
+    checkpoint_info = None
+    resuming = (run.trigger or "manual") == "resume"
+    if not distributed and uses_crawlo_cli(entry_file):
+        want_checkpoint = bool(spider is not None and getattr(spider, "checkpoint_enabled", False))
+        if want_checkpoint or (resuming and (run.checkpoint_dir or getattr(spider, "checkpoint_enabled", False))):
+            ckpt_dir = run.checkpoint_dir or runtime_config.checkpoint_dir_key(
+                run.project_id or (spider.project_id if spider is not None else 0),
+                run.spider_id or (spider.id if spider is not None else 0))
+            # 检查点目录在节点 data_dir 下按项目 + 爬虫固定（占位符由 Agent 替换；容器内映射到挂载点）
+            forced_settings["CHECKPOINT_ENABLED"] = True
+            forced_settings["CHECKPOINT_SAVE_ON_SIGNAL"] = True
+            forced_settings["CHECKPOINT_DIR"] = runtime_config.checkpoint_dir_setting(ckpt_dir)
+            checkpoint_info = {
+                "enabled": True,
+                "dir": ckpt_dir,
+                "keep_runs": int(getattr(spider, "checkpoint_keep_runs", None) or 5),
+            }
+    command = build_command_spec(
+        spider_name,
+        entry_file,
+        settings=settings_dict,
+        spider_args=run.spider_args if isinstance(run.spider_args, dict) else None,
+        legacy_args=run.legacy_args,
+        fresh=not resuming,
+        forced_settings=forced_settings,
+        mode="distributed" if distributed else None,
+    )
+    return command, checkpoint_info
+
+
 def build_run_spec(db, run: TaskInstance, worker_id: Optional[str] = None) -> dict:
     """run spec（协议文档第 7 节）。代码包不可用时抛 RevisionUnavailable / ValueError。
 
@@ -935,34 +971,7 @@ def build_run_spec(db, run: TaskInstance, worker_id: Optional[str] = None) -> di
         if compat:
             settings_dict["QUEUE_SERIALIZATION_COMPAT"] = compat
         cluster_obj = {"project_name": project_name, "spider": spider_name, "redis_url": resolved_url}
-    forced_settings = {"STATS_RECORD_DIR": f"{RUN_DIR_PLACEHOLDER}/stats", "CRON_ENABLED": False}
-    checkpoint_info = None
-    resuming = (run.trigger or "manual") == "resume"
-    if not distributed and uses_crawlo_cli(entry_file):
-        want_checkpoint = bool(spider is not None and getattr(spider, "checkpoint_enabled", False))
-        if want_checkpoint or (resuming and (run.checkpoint_dir or getattr(spider, "checkpoint_enabled", False))):
-            ckpt_dir = run.checkpoint_dir or runtime_config.checkpoint_dir_key(
-                run.project_id or (spider.project_id if spider is not None else 0),
-                run.spider_id or (spider.id if spider is not None else 0))
-            # 检查点目录在节点 data_dir 下按项目 + 爬虫固定（占位符由 Agent 替换；容器内映射到挂载点）
-            forced_settings["CHECKPOINT_ENABLED"] = True
-            forced_settings["CHECKPOINT_SAVE_ON_SIGNAL"] = True
-            forced_settings["CHECKPOINT_DIR"] = runtime_config.checkpoint_dir_setting(ckpt_dir)
-            checkpoint_info = {
-                "enabled": True,
-                "dir": ckpt_dir,
-                "keep_runs": int(getattr(spider, "checkpoint_keep_runs", None) or 5),
-            }
-    command = build_command_spec(
-        spider_name,
-        entry_file,
-        settings=settings_dict,
-        spider_args=run.spider_args if isinstance(run.spider_args, dict) else None,
-        legacy_args=run.legacy_args,
-        fresh=not resuming,
-        forced_settings=forced_settings,
-        mode="distributed" if distributed else None,
-    )
+    command, checkpoint_info = command_for_run(run, spider, spider_name, entry_file, settings_dict, distributed)
     timeout = int(run.timeout_seconds or 0)
     # V3 P3：env 里的 secret:<name> 引用在构造 run spec（领取时）解析为真实值；
     # 只放进发往 Agent 的 spec，不写回 run.env。解析失败抛 ValueError（_spec_or_fail 记为 env_error）。
@@ -1050,12 +1059,39 @@ def _spec_or_fail(db, run: TaskInstance, worker_id: Optional[str] = None) -> Opt
         return None
 
 
+def _spread_blocked(db, server: Server, run: TaskInstance, now: datetime) -> bool:
+    """分布式 worker 打散（3.0.x）：本服务器已持有该运行的 worker 时，先把剩余 worker 让给其他服务器。
+
+    该运行最近一次被任何服务器领取 worker（没有时按排队时间）之后，等待 DISTRIBUTED_SPREAD_WAIT_SECONDS
+    仍没有其他服务器来领，才允许本服务器再领一个（只有一台服务器时不会卡住）。
+    0 = 不打散；运行明确指定到本服务器（target.server_id）时也不打散。"""
+    wait = int(getattr(settings, "DISTRIBUTED_SPREAD_WAIT_SECONDS", 0) or 0)
+    if wait <= 0 or run.server_id == server.id:
+        return False
+    rows = (db.query(RunWorker.server_id, RunWorker.claimed_at)
+            .filter(RunWorker.run_id == run.id, RunWorker.server_id.isnot(None)).all())
+    if not any(int(sid) == int(server.id) for sid, _ in rows):
+        return False
+    stamps = [c for _, c in rows if c is not None]
+    base = run.queued_at or run.created_at
+    if base is not None:
+        stamps.append(base)
+    if not stamps:
+        return False
+    return (now - max(stamps)).total_seconds() < wait
+
+
 def claim_once(session_factory, server_id: int, slots_free: Optional[int],
-               holding: Iterable) -> dict:
+               holding: Iterable, *, want_commands: bool = False,
+               seen_commands: Iterable[str] = ()) -> dict:
     """一次领取尝试（单独开关会话）。返回 {"run": spec|None, "redelivered": bool, "drain": bool}。
 
     holding 接受 (run_id, attempt) 或 (run_id, attempt, worker_id)；分布式运行按 run_worker 行领取，
-    返回的 spec 带 worker_id / worker_index。"""
+    返回的 spec 带 worker_id / worker_index。
+
+    want_commands（3.0.x，协议 6.4）：响应另带 ``commands``（与心跳同一套、同一 id），并在内部字段
+    ``_new_commands`` 里标出是否有 Agent 尚未见过（不在 seen_commands 里）的指令——长轮询据此提前返回。
+    排空中也照样计算指令（排空只停止领取新任务，不影响运行中任务的停止 / 暂停）。"""
     db = session_factory()
     try:
         server = db.get(Server, server_id)
@@ -1064,176 +1100,192 @@ def claim_once(session_factory, server_id: int, slots_free: Optional[int],
         if not server.boot_id:
             raise AgentError(409, "hello_required", "请先调用 hello")
         if is_draining(server):
-            return {"run": None, "redelivered": False, "drain": True}
-        holding_keys = set()
-        for item in holding or []:
-            try:
-                if len(item) >= 3:
-                    holding_keys.add((int(item[0]), int(item[1]), str(item[2] or "w0")))
-                else:
-                    r, a = item
-                    holding_keys.add((int(r), int(a), "w0"))
-            except (TypeError, ValueError):
-                continue
-
-        # 1) 响应丢失重发（单机）：已领取、尚无任何事件、Agent 没说自己持有
-        unacked = db.query(TaskInstance).filter(
-            TaskInstance.server_id == server.id, TaskInstance.status == S.PENDING,
-            TaskInstance.claimed_at.isnot(None),
-            func.coalesce(TaskInstance.distribution_mode, "standalone") != DISTRIBUTED_MODE,
-        ).order_by(TaskInstance.claimed_at, TaskInstance.id).all()
-        unacked = [r for r in unacked if (r.id, r.attempt or 1, "w0") not in holding_keys]
-        acked = _acked_run_ids(db, [(r.id, r.attempt or 1) for r in unacked])
-        for run in unacked:
-            if (run.id, run.attempt or 1) in acked:
-                continue
-            spec = _spec_or_fail(db, run)
-            if spec is not None:
-                return {"run": spec, "redelivered": True, "drain": False}
-
-        # 1b) 响应丢失重发（分布式）：已分配给本服务器、尚无任何事件的 worker
-        unacked_rows = (db.query(RunWorker, TaskInstance)
-                        .join(TaskInstance, TaskInstance.id == RunWorker.run_id)
-                        .filter(RunWorker.server_id == server.id,
-                                TaskInstance.distribution_mode == DISTRIBUTED_MODE,
-                                TaskInstance.status.in_([S.PENDING, S.RUNNING, S.PAUSED, S.STOPPING]),
-                                RunWorker.status.in_(["pending", "preparing"]))
-                        .order_by(RunWorker.claimed_at, RunWorker.id).all())
-        pending_keys = []
-        for w, run in unacked_rows:
-            if w.status == "pending" and w.claimed_at is None:
-                continue
-            key = (run.id, run.attempt or 1, w.worker_id)
-            if key in holding_keys:
-                continue
-            pending_keys.append(key)
-        acked_w = _acked_worker_keys(db, pending_keys)
-        for w, run in unacked_rows:
-            if w.status == "pending" and w.claimed_at is None:
-                continue
-            key = (run.id, run.attempt or 1, w.worker_id)
-            if key in holding_keys or key in acked_w:
-                continue
-            spec = _spec_or_fail(db, run, w.worker_id)
-            if spec is not None:
-                return {"run": spec, "redelivered": True, "drain": False}
-
-        # 2) 容量（单机运行 + 本服务器已分配的分布式活跃 worker）
-        held = server_held_count(db, server)
-        free = server_capacity(server) - held
-        if slots_free is not None:
-            free = min(free, int(slots_free))
-        if free <= 0:
-            return {"run": None, "redelivered": False, "drain": False}
-
-        # 3) 候选：本服务器指定的优先，其次按排队先后
-        candidates = db.query(TaskInstance).filter(candidate_filter(server)).order_by(
-            (TaskInstance.server_id.is_(None)).asc(),
-            func.coalesce(TaskInstance.queued_at, TaskInstance.created_at).asc(), TaskInstance.id.asc(),
-        ).limit(20).all()
-        for run in candidates:
-            if not capability_ok(server, run) or not target_matches(server, run):
-                continue
-            with _CLAIM_LOCK:
-                db.commit()  # 结束旧快照，锁爬虫行后再计数
-                if not _spider_has_room(db, run):
-                    db.rollback()
-                    continue
-                now = cn_now()
-                res = db.execute(
-                    update(TaskInstance)
-                    .where(TaskInstance.id == run.id, TaskInstance.status == S.PENDING,
-                           TaskInstance.claimed_at.is_(None),
-                           or_(TaskInstance.server_id.is_(None), TaskInstance.server_id == server.id))
-                    .values(server_id=server.id, server_name=server.name, claimed_at=now,
-                            last_heartbeat_at=now, deploy_mode=DeployMode.AGENT)
-                    .execution_options(synchronize_session=False)
-                )
-                if res.rowcount != 1:
-                    db.rollback()
-                    continue
-                db.refresh(run)
-                _ensure_worker(db, run, server.id)
-                db.add(EventOutbox(type="run.claimed", created_at=now, payload={
-                    "run_id": run.id, "attempt": run.attempt or 1, "server_id": server.id,
-                    "spider_id": run.spider_id, "team_id": run.team_id, "at": now.isoformat()}))
-                db.commit()
-            spec = _spec_or_fail(db, run)
-            if spec is not None:
-                logger.info(f"[run {run.id}] 由服务器 {server.id} 领取")
-                return {"run": spec, "redelivered": False, "drain": False}
-
-        # 4) 分布式候选 worker：未分配的 run_worker（run 可以为 PENDING / RUNNING / PAUSED）
-        if server.is_local:
-            dist_target = TaskInstance.server_id == server.id
+            result = {"run": None, "redelivered": False, "drain": True}
         else:
-            dist_target = or_(
-                TaskInstance.server_id == server.id,
-                and_(TaskInstance.server_id.is_(None), TaskInstance.node_id.is_(None),
-                     TaskInstance.deploy_mode == DeployMode.AGENT),
-            )
-        dist_conds = [
-            RunWorker.status == "pending",
-            RunWorker.server_id.is_(None),
-            TaskInstance.distribution_mode == DISTRIBUTED_MODE,
-            TaskInstance.status.in_([S.PENDING, S.RUNNING, S.PAUSED]),
-            TaskInstance.desired_state != "stop",
-            dist_target,
-        ]
-        if server.team_id is not None:
-            dist_conds.append(TaskInstance.team_id == server.team_id)
-        dist_rows = (db.query(RunWorker, TaskInstance)
-                     .join(TaskInstance, TaskInstance.id == RunWorker.run_id)
-                     .filter(*dist_conds)
-                     .order_by((TaskInstance.server_id.is_(None)).asc(),
-                               func.coalesce(TaskInstance.queued_at, TaskInstance.created_at).asc(),
-                               TaskInstance.id.asc(), RunWorker.id.asc())
-                     .limit(40).all())
-        for worker, run in dist_rows:
-            if not capability_ok(server, run) or not target_matches(server, run):
-                continue
-            with _CLAIM_LOCK:
-                db.commit()
-                if not _spider_has_room(db, run):
-                    db.rollback()
-                    continue
-                now = cn_now()
-                res = db.execute(
-                    update(RunWorker)
-                    .where(RunWorker.id == worker.id, RunWorker.status == "pending",
-                           RunWorker.server_id.is_(None))
-                    .values(server_id=server.id, status="preparing", claimed_at=now)
-                    .execution_options(synchronize_session=False)
-                )
-                if res.rowcount != 1:
-                    db.rollback()
-                    continue
-                res2 = db.execute(
-                    update(TaskInstance)
-                    .where(TaskInstance.id == run.id,
-                           TaskInstance.status.in_([S.PENDING, S.RUNNING, S.PAUSED]),
-                           TaskInstance.desired_state != "stop")
-                    .values(claimed_at=func.coalesce(TaskInstance.claimed_at, now),
-                            last_heartbeat_at=now, deploy_mode=DeployMode.AGENT)
-                    .execution_options(synchronize_session=False)
-                )
-                if res2.rowcount != 1:
-                    db.rollback()
-                    continue
-                db.refresh(run)
-                db.refresh(worker)
-                db.add(EventOutbox(type="run.claimed", created_at=now, payload={
-                    "run_id": run.id, "attempt": run.attempt or 1, "worker_id": worker.worker_id,
-                    "server_id": server.id, "spider_id": run.spider_id, "team_id": run.team_id,
-                    "at": now.isoformat()}))
-                db.commit()
-            spec = _spec_or_fail(db, run, worker.worker_id)
-            if spec is not None:
-                logger.info(f"[run {run.id}] worker {worker.worker_id} 由服务器 {server.id} 领取")
-                return {"run": spec, "redelivered": False, "drain": False}
-        return {"run": None, "redelivered": False, "drain": False}
+            result = _claim_run(db, server, slots_free, holding)
+        if want_commands:
+            db.rollback()  # 结束领取过程中的快照，按最新状态推导指令
+            commands = pending_commands(db, server.id)
+            seen = {str(c) for c in (seen_commands or [])}
+            result["commands"] = commands
+            result["_new_commands"] = any(c["id"] not in seen for c in commands)
+        return result
     finally:
         db.close()
+
+
+def _claim_run(db, server: Server, slots_free: Optional[int], holding: Iterable) -> dict:
+    """claim_once 的领取部分（服务器存在、已 hello、未排空）"""
+    holding_keys = set()
+    for item in holding or []:
+        try:
+            if len(item) >= 3:
+                holding_keys.add((int(item[0]), int(item[1]), str(item[2] or "w0")))
+            else:
+                r, a = item
+                holding_keys.add((int(r), int(a), "w0"))
+        except (TypeError, ValueError):
+            continue
+
+    # 1) 响应丢失重发（单机）：已领取、尚无任何事件、Agent 没说自己持有
+    unacked = db.query(TaskInstance).filter(
+        TaskInstance.server_id == server.id, TaskInstance.status == S.PENDING,
+        TaskInstance.claimed_at.isnot(None),
+        func.coalesce(TaskInstance.distribution_mode, "standalone") != DISTRIBUTED_MODE,
+    ).order_by(TaskInstance.claimed_at, TaskInstance.id).all()
+    unacked = [r for r in unacked if (r.id, r.attempt or 1, "w0") not in holding_keys]
+    acked = _acked_run_ids(db, [(r.id, r.attempt or 1) for r in unacked])
+    for run in unacked:
+        if (run.id, run.attempt or 1) in acked:
+            continue
+        spec = _spec_or_fail(db, run)
+        if spec is not None:
+            return {"run": spec, "redelivered": True, "drain": False}
+
+    # 1b) 响应丢失重发（分布式）：已分配给本服务器、尚无任何事件的 worker
+    unacked_rows = (db.query(RunWorker, TaskInstance)
+                    .join(TaskInstance, TaskInstance.id == RunWorker.run_id)
+                    .filter(RunWorker.server_id == server.id,
+                            TaskInstance.distribution_mode == DISTRIBUTED_MODE,
+                            TaskInstance.status.in_([S.PENDING, S.RUNNING, S.PAUSED, S.STOPPING]),
+                            RunWorker.status.in_(["pending", "preparing"]))
+                    .order_by(RunWorker.claimed_at, RunWorker.id).all())
+    pending_keys = []
+    for w, run in unacked_rows:
+        if w.status == "pending" and w.claimed_at is None:
+            continue
+        key = (run.id, run.attempt or 1, w.worker_id)
+        if key in holding_keys:
+            continue
+        pending_keys.append(key)
+    acked_w = _acked_worker_keys(db, pending_keys)
+    for w, run in unacked_rows:
+        if w.status == "pending" and w.claimed_at is None:
+            continue
+        key = (run.id, run.attempt or 1, w.worker_id)
+        if key in holding_keys or key in acked_w:
+            continue
+        spec = _spec_or_fail(db, run, w.worker_id)
+        if spec is not None:
+            return {"run": spec, "redelivered": True, "drain": False}
+
+    # 2) 容量（单机运行 + 本服务器已分配的分布式活跃 worker）
+    held = server_held_count(db, server)
+    free = server_capacity(server) - held
+    if slots_free is not None:
+        free = min(free, int(slots_free))
+    if free <= 0:
+        return {"run": None, "redelivered": False, "drain": False}
+
+    # 3) 候选：本服务器指定的优先，其次按排队先后
+    candidates = db.query(TaskInstance).filter(candidate_filter(server)).order_by(
+        (TaskInstance.server_id.is_(None)).asc(),
+        func.coalesce(TaskInstance.queued_at, TaskInstance.created_at).asc(), TaskInstance.id.asc(),
+    ).limit(20).all()
+    for run in candidates:
+        if not capability_ok(server, run) or not target_matches(server, run):
+            continue
+        with _CLAIM_LOCK:
+            db.commit()  # 结束旧快照，锁爬虫行后再计数
+            if not _spider_has_room(db, run):
+                db.rollback()
+                continue
+            now = cn_now()
+            res = db.execute(
+                update(TaskInstance)
+                .where(TaskInstance.id == run.id, TaskInstance.status == S.PENDING,
+                       TaskInstance.claimed_at.is_(None),
+                       or_(TaskInstance.server_id.is_(None), TaskInstance.server_id == server.id))
+                .values(server_id=server.id, server_name=server.name, claimed_at=now,
+                        last_heartbeat_at=now, deploy_mode=DeployMode.AGENT)
+                .execution_options(synchronize_session=False)
+            )
+            if res.rowcount != 1:
+                db.rollback()
+                continue
+            db.refresh(run)
+            _ensure_worker(db, run, server.id)
+            db.add(EventOutbox(type="run.claimed", created_at=now, payload={
+                "run_id": run.id, "attempt": run.attempt or 1, "server_id": server.id,
+                "spider_id": run.spider_id, "team_id": run.team_id, "at": now.isoformat()}))
+            db.commit()
+        spec = _spec_or_fail(db, run)
+        if spec is not None:
+            logger.info(f"[run {run.id}] 由服务器 {server.id} 领取")
+            return {"run": spec, "redelivered": False, "drain": False}
+
+    # 4) 分布式候选 worker：未分配的 run_worker（run 可以为 PENDING / RUNNING / PAUSED）
+    if server.is_local:
+        dist_target = TaskInstance.server_id == server.id
+    else:
+        dist_target = or_(
+            TaskInstance.server_id == server.id,
+            and_(TaskInstance.server_id.is_(None), TaskInstance.node_id.is_(None),
+                 TaskInstance.deploy_mode == DeployMode.AGENT),
+        )
+    dist_conds = [
+        RunWorker.status == "pending",
+        RunWorker.server_id.is_(None),
+        TaskInstance.distribution_mode == DISTRIBUTED_MODE,
+        TaskInstance.status.in_([S.PENDING, S.RUNNING, S.PAUSED]),
+        TaskInstance.desired_state != "stop",
+        dist_target,
+    ]
+    if server.team_id is not None:
+        dist_conds.append(TaskInstance.team_id == server.team_id)
+    dist_rows = (db.query(RunWorker, TaskInstance)
+                 .join(TaskInstance, TaskInstance.id == RunWorker.run_id)
+                 .filter(*dist_conds)
+                 .order_by((TaskInstance.server_id.is_(None)).asc(),
+                           func.coalesce(TaskInstance.queued_at, TaskInstance.created_at).asc(),
+                           TaskInstance.id.asc(), RunWorker.id.asc())
+                 .limit(40).all())
+    spread_now = cn_now()
+    for worker, run in dist_rows:
+        if not capability_ok(server, run) or not target_matches(server, run):
+            continue
+        if _spread_blocked(db, server, run, spread_now):
+            continue
+        with _CLAIM_LOCK:
+            db.commit()
+            if not _spider_has_room(db, run):
+                db.rollback()
+                continue
+            now = cn_now()
+            res = db.execute(
+                update(RunWorker)
+                .where(RunWorker.id == worker.id, RunWorker.status == "pending",
+                       RunWorker.server_id.is_(None))
+                .values(server_id=server.id, status="preparing", claimed_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            if res.rowcount != 1:
+                db.rollback()
+                continue
+            res2 = db.execute(
+                update(TaskInstance)
+                .where(TaskInstance.id == run.id,
+                       TaskInstance.status.in_([S.PENDING, S.RUNNING, S.PAUSED]),
+                       TaskInstance.desired_state != "stop")
+                .values(claimed_at=func.coalesce(TaskInstance.claimed_at, now),
+                        last_heartbeat_at=now, deploy_mode=DeployMode.AGENT)
+                .execution_options(synchronize_session=False)
+            )
+            if res2.rowcount != 1:
+                db.rollback()
+                continue
+            db.refresh(run)
+            db.refresh(worker)
+            db.add(EventOutbox(type="run.claimed", created_at=now, payload={
+                "run_id": run.id, "attempt": run.attempt or 1, "worker_id": worker.worker_id,
+                "server_id": server.id, "spider_id": run.spider_id, "team_id": run.team_id,
+                "at": now.isoformat()}))
+            db.commit()
+        spec = _spec_or_fail(db, run, worker.worker_id)
+        if spec is not None:
+            logger.info(f"[run {run.id}] worker {worker.worker_id} 由服务器 {server.id} 领取")
+            return {"run": spec, "redelivered": False, "drain": False}
+    return {"run": None, "redelivered": False, "drain": False}
 
 
 def owned_run(db, server_id: int, run_id: int) -> TaskInstance:

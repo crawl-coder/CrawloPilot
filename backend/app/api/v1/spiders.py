@@ -205,7 +205,7 @@ def get_spider(
 
     deploy_nodes = []
     for s in schedules:
-        node = db.query(Node).get(s.node_id)
+        node = db.get(Node, s.node_id)
         if node:
             deploy_nodes.append({
                 "id": node.id,
@@ -564,7 +564,7 @@ def get_spider_file_content(
 
 @router.post("/{spider_id}/upload")
 @audit_action("code.upload", "spider")
-@requires(Perm.CODE_WRITE)
+@requires(Perm.CODE_WRITE, Perm.PROJECT_WRITE, note="project:write 只决定项目无当前版本时是否自动发布")
 def upload_spider_code(
     spider_id: int,
     file: UploadFile = File(...),
@@ -580,9 +580,11 @@ def upload_spider_code(
     if project is None:
         raise HTTPException(status_code=400, detail="爬虫所属项目不存在")
     filename = file.filename or ""
+    # 项目无当前版本时自动发布——发布需要 project:write，developer 走旧接口只生成版本、不发布
+    can_publish = current_user.has(Perm.PROJECT_WRITE, project.team_id)
     rev, created = create_revision_from_upload(
         db, project, file, filename, created_by=getattr(current_user, "id", None), actor=current_user,
-        auto_publish=True,
+        auto_publish=can_publish,
     )
     audit.log(resource=spider, detail=f"project={project.id} revision={rev.id} digest={rev.digest[:12]} "
                                       f"file={filename[:128]}")

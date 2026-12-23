@@ -99,7 +99,7 @@ class SchedulerService:
         """
         db = SessionLocal()
         try:
-            sched = db.query(Schedule).get(schedule_id)
+            sched = db.get(Schedule, schedule_id)
             if not sched:
                 return
             active = bool(sched.enabled) and sched.deleted_at is None

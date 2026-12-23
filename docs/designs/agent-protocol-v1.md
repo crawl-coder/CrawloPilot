@@ -289,6 +289,8 @@
 | `wait_s` | int(0–60) | 否，默认 25 | 长轮询等待；服务端取 `min(wait_s, AGENT_CLAIM_MAX_WAIT_SECONDS=25)` |
 | `slots_free` | int ≥0 | 否 | Agent 本地空槽数；省略时只按服务端计数 |
 | `holding` | `[{"run_id": int, "attempt": int}]` | 否 | Agent 已持有、**尚未发出 accepted** 的运行（见 6.3） |
+| `want_commands` | bool | 否，默认 false | 3.0.x 增量：响应带 `commands`，并在出现新指令时提前返回（见 6.4） |
+| `seen_commands` | `[str]`（≤500） | 否 | 3.0.x 增量：Agent 最近已收到的指令 `id`；这些指令不会让长轮询提前返回 |
 
 响应：
 
@@ -299,6 +301,7 @@
 - 有可领取的运行：立即返回，`run` 非空。一次只返回一个；Agent 仍有空槽时立即再次调用。
 - 等到超时仍没有：`{"run": null, "redelivered": false, "drain": false}`。
 - 服务器排空中（第 10.2 节）：立即返回 `{"run": null, "redelivered": false, "drain": true}`，Agent 应改为只发心跳，`drain` 变回 false 后再领取。
+- 3.0.x：请求带 `want_commands=true` 时，响应另带 `commands`（与心跳响应同一套、同一 `id`，见 9.1、6.4）；此时排空中**不**立即返回，照常等指令，响应 `drain: true`。
 - 未 hello：409 `hello_required`。版本不达标：426。
 - 重试：网络错误、超时直接再调；若上次其实已经领到（响应丢失），这次会以 `redelivered: true` 返回同一个运行（6.3）。
 - 客户端断开时服务端停止等待（不会在断开后继续领取）。
@@ -422,6 +425,24 @@ UPDATE task_instance
 - 未确认的运行不参与"少报 → LOST"的对账；如果 Agent 一直不确认，由准备超时（`RUN_PREPARE_TIMEOUT_SECONDS`，默认 900 s，自 `claimed_at` 或最近一次 `preparing` 事件起算）判 FAILED(`prepare_timeout`)。
 
 ---
+
+### 6.4 指令随 claim 下发（3.0.x 增量，向后兼容）
+
+停止 / 强杀 / 暂停 / 恢复 / cluster 指令原先只随心跳下发（间隔 15 s），停止最长约 15 s 才生效。3.0.x 起指令也随 claim 长轮询下发：
+
+- 请求带 `want_commands: true`（与可选 `seen_commands`）时，每次重查都同时按 9.1 推导本服务器的 `commands`；
+  出现**不在 `seen_commands` 里**的指令即提前返回（`run` 可为 null）。响应总带 `commands`（可能为空）。
+- 运行的 `desired_state` 变化（停止、停止并保留断点、暂停、恢复、暂停超时转停止、项目删除转停止）时，
+  控制面在事务提交后**唤醒本进程内**该运行所在服务器（分布式为各 worker 所在服务器）挂起中的长轮询，立即重查；
+  长轮询挂在其他 API 副本上时，靠 `AGENT_CLAIM_POLL_INTERVAL_SECONDS`（默认 2 s）的数据库轮询兜底。
+  因此指令下发时延：单副本约为一次查库，多副本 ≤ 轮询间隔。
+- 确认仍走 heartbeat 的 `acks`（9.1），claim 不处理确认；未确认的指令在 claim 与心跳里都会重发同一 `id`，
+  Agent 按 `id` 去重（本地 `handled_cmds`），两条通道收到同一指令只执行一次。
+- Agent 不能领新任务（槽位满、排空、`--once` 已领过）但本机有运行中的任务时，仍以 `slots_free=0` 发 claim 长轮询收指令
+  （控制面不会分配新任务，只会重发本机已领取未确认的运行）。
+- 兼容：旧 Agent 不带 `want_commands`，响应没有 `commands` 字段，行为与之前完全一致；新 Agent 连旧控制面时，
+  响应里没有 `commands` 字段即判定不支持，不再用 claim 收指令（只靠心跳）。
+- `kill` 升级（STOPPING 超过 `grace_s + heartbeat_interval_s`）是按时间推导的，不触发唤醒，由轮询兜底下发。
 
 ## 7. run spec
 
@@ -628,7 +649,7 @@ argv = [<python>  或  "bash"（interpreter=bash 时）, <file>] + args
 
 ### 9.1 commands（需要确认）
 
-由运行的 `desired_state` 推导，出现在 hello / heartbeat 响应的 `commands` 里；**在 Agent 确认（heartbeat 的 `acks`）之前每次都重发同一个 `id`**。
+由运行的 `desired_state` 推导，出现在 hello / heartbeat 响应的 `commands` 里（3.0.x 起也出现在 `want_commands=true` 的 claim 响应里，见 6.4）；**在 Agent 确认（heartbeat 的 `acks`）之前每次都重发同一个 `id`**。
 
 ```json
 {"id": "stop:123:1:1765760400", "type": "stop", "run_id": 123, "attempt": 1,
@@ -754,7 +775,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | `AGENT_LOST_GRACE_SECONDS` | 1800 | 离线多久判其上运行 LOST |
 | `AGENT_MISSING_REPORTS_TO_LOST` | 2 | 对账连续未上报次数 |
 | `AGENT_CLAIM_MAX_WAIT_SECONDS` | 25 | 长轮询上限 |
-| `AGENT_CLAIM_POLL_INTERVAL_SECONDS` | 2.0 | 长轮询重查间隔（每次单独开关会话） |
+| `AGENT_CLAIM_POLL_INTERVAL_SECONDS` | 2.0 | 长轮询重查间隔（每次单独开关会话）；也是多 API 副本时指令随 claim 下发的时延上限（6.4） |
 | `AGENT_ENROLL_TOKEN_TTL_SECONDS` | 3600 | 注册令牌有效期 |
 | `AGENT_TOKEN_ROTATE_GRACE_SECONDS` | 600 | 旧令牌宽限 |
 | `AGENT_RUN_LOG_MAX_BYTES` | 209715200 | 单任务日志上限 |
@@ -763,6 +784,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 | `RUN_STOP_GRACE_SECONDS` | 60 | STOPPING 宽限；stop 指令的 `grace_s` = 其一半（至少 5） |
 | `RUN_PREPARE_TIMEOUT_SECONDS` | 900 | 准备超时 |
 | `RUN_PAUSE_MAX_SECONDS` | 86400 | 暂停上限（见 9.4）；超过由控制面下发 stop；0 = 不限 |
+| `DISTRIBUTED_SPREAD_WAIT_SECONDS` | 30 | 3.0.x 分布式 worker 打散（16.1）：已持有该运行 worker 的服务器，等这么久仍无其他服务器领取才可再领；0 = 不打散 |
 
 ---
 
@@ -849,6 +871,7 @@ hello / heartbeat 对账得出：Agent 上报了、但控制面不认的运行�
 - 响应丢失重发按 worker 粒度：已分配给本服务器但尚无任何事件的 `(run_id, attempt, worker_id)` 会原样重发；
   一个 Agent 可在本地同时持有同一运行的不同 worker（互不占用同一槽位，每个 worker 占 1 个槽位）。
 - 分布式 worker 归属校验按 `run_worker.server_id`（同一 run 的 worker 可以落在不同服务器）。
+- 打散（3.0.x）：服务器已持有某运行的 worker 时，该运行的其余 worker 优先留给其他服务器——该运行最近一次被任何服务器领取 worker（没有则按排队时间）之后等待 `DISTRIBUTED_SPREAD_WAIT_SECONDS`（默认 30，0 = 不打散）仍没有其他服务器领取，本服务器才可再领一个；只有一台服务器时等待后也能领完。运行明确指定到某台服务器时不打散。
 - Agent 本地目录：单机保持 `runs/<run_id>-<attempt>/`；分布式使用 `runs/<run_id>-<attempt>-<worker_id>/`，
   每个 worker 独立进程组、独立日志、独立事件 seq（`events.jsonl` / `run.json` 都在各自目录）。
 

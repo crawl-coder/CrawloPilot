@@ -148,7 +148,7 @@ class NodeService:
         Returns:
             更新后的 Node 对象，不存在返回 None
         """
-        node = self.db.query(Node).get(node_id)
+        node = self.db.get(Node, node_id)
         if not node:
             return None
         
@@ -202,7 +202,7 @@ class NodeService:
         Returns:
             连接测试结果
         """
-        node = self.db.query(Node).get(node_id)
+        node = self.db.get(Node, node_id)
         if not node:
             raise ValueError(f"Node {node_id} not found")
         
@@ -381,7 +381,7 @@ class NodeService:
     
     def update_heartbeat(self, node_id: int) -> bool:
         """更新节点心跳"""
-        node = self.db.query(Node).get(node_id)
+        node = self.db.get(Node, node_id)
         if not node:
             return False
         
@@ -470,7 +470,7 @@ class NodeService:
         Returns:
             是否成功
         """
-        node = self.db.query(Node).get(node_id)
+        node = self.db.get(Node, node_id)
         if not node:
             return False
         
@@ -502,7 +502,7 @@ class NodeService:
     
     def activate_node(self, node_id: int) -> bool:
         """激活节点（必须先通过连接测试，避免"假在线"）"""
-        node = self.db.query(Node).get(node_id)
+        node = self.db.get(Node, node_id)
         if not node:
             raise ValueError("节点不存在")
 
@@ -523,7 +523,7 @@ class NodeService:
     
     def get_node(self, node_id: int) -> Optional[Node]:
         """获取节点详情"""
-        return self.db.query(Node).get(node_id)
+        return self.db.get(Node, node_id)
     
     def get_nodes(
         self,
@@ -557,7 +557,7 @@ class NodeService:
         Returns:
             是否成功
         """
-        node = self.db.query(Node).get(node_id)
+        node = self.db.get(Node, node_id)
         if not node:
             return False
 

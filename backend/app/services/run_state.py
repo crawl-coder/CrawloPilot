@@ -205,6 +205,10 @@ def transition(db, run_id, from_set, to, *, commit: bool = True, event: Optional
     if event:
         payload.update(event)
     db.add(EventOutbox(type=f"run.{to.value}", payload=payload, created_at=now))
+    if "desired_state" in values:
+        # 3.0.x：停止等意图变化 → 提交后唤醒持有该运行的服务器挂起中的 claim 长轮询（指令随 claim 响应下发）
+        from app.services import agent_wake
+        agent_wake.mark_run(db, rid)
     if commit:
         db.commit()
     logger.info(f"[run {rid}] {_status_value(prev)} → {to.value}")

@@ -206,7 +206,7 @@ def list_revision_events(
 
 @router.post("/{project_id}/revisions/{revision_id}/publish")
 @audit_action("code.publish", "project")
-@requires(Perm.CODE_WRITE)
+@requires(Perm.PROJECT_WRITE)
 def publish_project_revision(
     project_id: int,
     revision_id: int,
@@ -215,8 +215,11 @@ def publish_project_revision(
     current_user: Principal = Depends(get_current_user),
     audit: AuditContext = Depends(get_audit),
 ):
-    """把某版本设为项目当前版本（指回旧版本即回滚）；同步 spider 表并写 revision_event。"""
-    project = get_project_for_user(db, current_user, project_id, Perm.CODE_WRITE)
+    """把某版本设为项目当前版本（指回旧版本即回滚）；同步 spider 表并写 revision_event。
+
+    发布 / 回滚直接改变线上运行的代码，要求 project:write（maintainer 及以上）；
+    上传 / 同步 / 发现只要 code:write（developer 也可以）。"""
+    project = get_project_for_user(db, current_user, project_id, Perm.PROJECT_WRITE)
     audit.set_team(project.team_id)
     rev = _get_revision(db, project.id, revision_id)
     action = body.action if body and body.action in ("publish", "rollback") else None

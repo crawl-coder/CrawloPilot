@@ -87,6 +87,7 @@
             <el-radio-group v-model="projectForm.source_mode">
               <el-radio-button value="git">Git 仓库</el-radio-button>
               <el-radio-button value="upload">上传代码包</el-radio-button>
+              <el-radio-button value="template">从模板创建</el-radio-button>
               <el-radio-button value="empty">先建空项目</el-radio-button>
             </el-radio-group>
           </el-form-item>
@@ -99,8 +100,30 @@
               <el-input v-model="projectForm.git_ref" placeholder="默认 main（可填分支 / tag / commit）" />
             </el-form-item>
           </template>
+          <template v-if="projectForm.source_mode === 'template'">
+            <el-form-item label="包名" prop="package">
+              <el-input v-model="projectForm.package" placeholder="Python 包名，如 news_site（小写字母开头，不以数字结尾）" />
+            </el-form-item>
+            <el-form-item label="示例爬虫名" prop="spider_name">
+              <el-input v-model="projectForm.spider_name" placeholder="如 news" />
+            </el-form-item>
+            <el-form-item label="起始 URL" prop="start_url">
+              <el-input v-model="projectForm.start_url" placeholder="https://example.com/" />
+            </el-form-item>
+            <el-form-item label="自动发布">
+              <el-switch v-model="projectForm.publish" />
+              <span class="muted" style="margin-left: 8px; font-size: 12px">生成后设为当前版本并同步出示例爬虫</span>
+            </el-form-item>
+            <el-alert type="info" :closable="false" show-icon style="margin-bottom: 16px">
+              <template #title>内置最小 Crawlo 项目模板（同 <code>crawlo startproject &lt;包名&gt; minimal</code>）</template>
+              <div style="font-size: 12px; line-height: 1.7">
+                生成 crawlo.cfg、run.py、settings / items / pipelines / middlewares 与一个示例爬虫，作为项目的第 1 个版本；
+                控制面只渲染模板、不执行代码。之后可在项目工作台上传新版本或配置 Git。
+              </div>
+            </el-alert>
+          </template>
           <el-alert
-            v-if="projectForm.source_mode !== 'git'"
+            v-if="projectForm.source_mode === 'upload' || projectForm.source_mode === 'empty'"
             type="info"
             :closable="false"
             show-icon
@@ -135,7 +158,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { notifyError } from '@/api/request'
 import { Plus } from '@element-plus/icons-vue'
-import { getProjects, createProject, updateProject, deleteProject } from '@/api/project'
+import { getProjects, createProject, createProjectFromTemplate, updateProject, deleteProject } from '@/api/project'
 import { getRevision } from '@/api/revision'
 import { useUserStore } from '@/stores/user'
 import { formatDateTime } from '@/utils/common'
@@ -162,10 +185,40 @@ const projectForm = reactive({
   team_id: null,
   source_mode: 'git',
   git_url: '',
-  git_ref: 'main'
+  git_ref: 'main',
+  package: '',
+  spider_name: '',
+  start_url: '',
+  publish: true
 })
 
+// 模板参数（与后端 project_template 的校验一致；服务端仍会校验）
+const IDENT_RE = /^[a-z][a-z0-9_]*$/
+const URL_RE = /^https?:\/\/[^\s'"\\]+$/i
+const templateRule = (check) => [{
+  trigger: 'blur',
+  validator: (rule, value, callback) => {
+    if (editingProject.value || projectForm.source_mode !== 'template') return callback()
+    const msg = check((value || '').trim())
+    return msg ? callback(new Error(msg)) : callback()
+  }
+}]
+
 const rules = {
+  package: templateRule((v) => {
+    if (!v) return '请输入包名'
+    if (!IDENT_RE.test(v)) return '包名应以小写字母开头，只能包含小写字母、数字和下划线'
+    if (/\d$/.test(v)) return '包名不应以数字结尾'
+    return ''
+  }),
+  spider_name: templateRule((v) => {
+    if (!v) return '请输入示例爬虫名'
+    return IDENT_RE.test(v) ? '' : '爬虫名应以小写字母开头，只能包含小写字母、数字和下划线'
+  }),
+  start_url: templateRule((v) => {
+    if (!v) return '请输入起始 URL'
+    return URL_RE.test(v) ? '' : '请输入 http:// 或 https:// 开头的完整地址'
+  }),
   name: [{ required: true, message: '请输入项目名称', trigger: 'blur' }],
   team_id: [{ required: true, message: '请选择团队', trigger: 'change' }],
   git_url: [{
@@ -257,6 +310,22 @@ const handleSubmit = async () => {
         description: projectForm.description || null,
         team_id: projectForm.team_id
       }
+      if (projectForm.source_mode === 'template') {
+        const res = await createProjectFromTemplate({
+          ...payload,
+          package: projectForm.package.trim(),
+          spider_name: projectForm.spider_name.trim(),
+          start_url: projectForm.start_url.trim(),
+          publish: projectForm.publish
+        })
+        ElMessage.success(res.published
+          ? `已从模板创建并发布（示例爬虫：${(res.spiders || []).join('、') || '无'}）`
+          : '已从模板创建（版本 #1 未发布）')
+        showCreateDialog.value = false
+        resetProjectForm()
+        loadProjects()
+        return
+      }
       if (projectForm.source_mode === 'git') {
         payload.source_type = 'git'
         payload.git_url = projectForm.git_url.trim()
@@ -316,7 +385,11 @@ const resetProjectForm = () => {
     team_id: defaultTeamId(),
     source_mode: 'git',
     git_url: '',
-    git_ref: 'main'
+    git_ref: 'main',
+    package: '',
+    spider_name: '',
+    start_url: '',
+    publish: true
   })
 }
 </script>

@@ -3,6 +3,7 @@ from typing import Optional
 import anyio.from_thread
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.core.audit import AuditContext, audit_action, diff_changes, get_audit
 from app.core.database import get_db
@@ -195,6 +196,67 @@ def create_project(
     db.commit()
     db.refresh(new_project)
     return new_project
+
+
+class ProjectFromTemplate(BaseModel):
+    team_id: int
+    name: str = Field(min_length=1, max_length=100)
+    description: Optional[str] = None
+    package: str = Field(min_length=1, max_length=50, description="Python 包名（crawlo startproject 的项目名）")
+    spider_name: str = Field(min_length=1, max_length=64, description="示例爬虫名")
+    start_url: str = Field(min_length=1, max_length=2048, description="示例爬虫的起始 URL")
+    publish: bool = Field(True, description="生成后自动发布为当前版本（同步出示例爬虫）")
+    runtime: Optional[dict] = None
+
+
+@router.post("/from-template", status_code=status.HTTP_201_CREATED)
+@audit_action("project.create", "project")
+@requires(Perm.PROJECT_WRITE, Perm.CODE_WRITE)
+def create_project_from_template(
+    body: ProjectFromTemplate,
+    db: Session = Depends(get_db),
+    current_user: Principal = Depends(get_principal),
+    audit: AuditContext = Depends(get_audit),
+):
+    """从内置模板创建项目（3.0.x）：最小 Crawlo 项目（同 crawlo startproject <包名> minimal + 示例爬虫），
+    渲染后作为项目第 1 个版本（source=template，不执行用户代码）；publish=true 时自动发布并同步爬虫。
+    需要所选团队的 project:write 与 code:write。"""
+    from app.services import project_template
+    from app.services.project_revisions import publish_revision, revision_detail
+
+    ensure_team_permission(db, current_user, body.team_id, Perm.PROJECT_WRITE)
+    ensure_team_permission(db, current_user, body.team_id, Perm.CODE_WRITE)
+    try:
+        ctx = project_template.template_context(body.package, body.spider_name, body.start_url)
+    except project_template.TemplateError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    data = {"team_id": body.team_id, "name": body.name.strip(), "description": body.description,
+            "source_type": "upload"}
+    if body.runtime is not None:
+        data["runtime"] = body.runtime
+    _validate_project_params(data)
+    _validate_source_fields(db, data, actor=current_user)
+    project = Project(**data)
+    db.add(project)
+    db.flush()
+    audit.log(resource=project, detail=(f"template={project_template.TEMPLATE_NAME} package={ctx['package']} "
+                                        f"spider={ctx['spider_name']} publish={body.publish}"),
+              changes={k: {"from": None, "to": v} for k, v in data.items() if v is not None})
+    db.commit()
+    db.refresh(project)
+    rev, _ = project_template.create_template_revision(
+        db, project, ctx, created_by=getattr(current_user, "id", None), actor=current_user)
+    published = None
+    if body.publish and rev.status == "ready":
+        published = publish_revision(db, project, rev, actor=current_user)
+    db.refresh(project)
+    return {
+        "project": ProjectInDB.model_validate(project).model_dump(mode="json"),
+        "revision": revision_detail(rev, project.current_revision_id),
+        "published": published is not None,
+        "spiders": [s.get("name") for s in (rev.spiders or []) if isinstance(s, dict)],
+        "template": project_template.TEMPLATE_NAME,
+    }
 
 
 @router.get("/{project_id}", response_model=ProjectInDB)

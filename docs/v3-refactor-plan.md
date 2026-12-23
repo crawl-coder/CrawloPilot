@@ -576,10 +576,10 @@ P0–P5 完成后，按本计划逐条对照代码复核（两路独立只读审
 | 事项 | 去向 |
 |---|---|
 | API 路由同步化（`async def` → `def`，R2） | 3.0.x |
-| 停止指令随 claim 响应下发（当前随心跳，最长约 15 秒） | 3.0.x |
-| 分布式 worker 默认打散到不同服务器；运行中进度（读 Redis 或 Crawlo 周期快照） | 3.0.x |
+| 停止指令随 claim 响应下发（当前随心跳，最长约 15 秒） | 3.0.x（已完成：协议 6.4，进程内唤醒 + 轮询兜底） |
+| 分布式 worker 默认打散到不同服务器；运行中进度（读 Redis 或 Crawlo 周期快照） | 3.0.x（打散已完成：`DISTRIBUTED_SPREAD_WAIT_SECONDS`；运行中进度未做） |
 | 缺统计记录时的成败判定（当前只看退出码） | 3.0.x，待 Crawlo 侧第 10 节 #1、#2 |
-| `crawlo startproject` 项目模板、预览最终命令 | 3.0.x |
+| `crawlo startproject` 项目模板、预览最终命令 | 3.0.x（已完成：`POST /projects/from-template`、`POST /runs/preview`） |
 | Agent 自升级与失败回滚；任务以另一用户运行（双用户）、cgroup v2 | 3.1 |
 | 运行中增加 worker | 3.1 |
 | 审计导出、登录日志保留期与并入安全审计页、按 IP 登录限流 | 3.1 |

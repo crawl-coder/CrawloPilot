@@ -27,6 +27,12 @@ REDIS_SECRET = "s3cret-pass"
 REDIS_URL = f"redis://:s3cret-pass@10.0.0.5:6380/2"
 
 
+@pytest.fixture(autouse=True)
+def _no_spread(monkeypatch):
+    """本文件的用例由一台服务器领完全部 worker，关掉打散（打散见 test_v30x.py）"""
+    monkeypatch.setattr(settings, "DISTRIBUTED_SPREAD_WAIT_SECONDS", 0)
+
+
 # ---------------------------------------------------------------------------
 # 工具
 # ---------------------------------------------------------------------------

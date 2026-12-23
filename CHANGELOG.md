@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+### 变更：发布 / 回滚要求 project:write
+
+- 发布 / 回滚接口由 `code:write` 改为 `project:write`（maintainer 及以上），与界面一致：发布直接改变线上运行的代码；上传 / 同步 / 发现仍只要 `code:write`。此前 developer 界面上看不到按钮，但可直接调接口发布。旧接口 `POST /spiders/{id}/upload` 在项目无当前版本时，只有调用者具备 `project:write` 才自动发布。
+- 旧通道列表"服务器"列正确显示关联的服务器（`NodeResponse` 增加 `server_id`）；编辑 SSH 旧通道的端口时一并更新 `ssh_port`。
+
+### 3.0.x：停止更快生效、分布式打散、模板建项目、预览命令
+
+- **停止指令 1~2 秒内生效**：停止 / 强杀 / 暂停 / 恢复 / cluster 指令除随心跳（15 秒）下发外，也随 `runs/claim` 长轮询下发（协议 6.4，向后兼容）。claim 请求新增可选 `want_commands`、`seen_commands`，响应新增 `commands`（与心跳同一套、同一 id）；运行的 desired_state 变化时，提交后唤醒本进程内该服务器挂起中的长轮询，多 API 副本时由 `AGENT_CLAIM_POLL_INTERVAL_SECONDS`（默认 2 秒）的轮询兜底。Agent 槽位已满时仍以 `slots_free=0` 长轮询收指令，claim 与心跳收到同一指令只执行一次；旧 Agent / 旧控制面行为不变。实测停止请求到进程组结束约 0.2 秒（心跳间隔 15 秒）。
+- **分布式 worker 打散**：服务器已持有某分布式运行的 worker 时，其余 worker 优先留给其他服务器；该运行连续 `DISTRIBUTED_SPREAD_WAIT_SECONDS`（新配置，默认 30，0 = 不打散）无其他服务器领取后才允许再领，只有一台服务器时也能领完。运行明确指定到某台服务器时不打散。
+- **从模板创建项目**：新建项目对话框新增"从模板创建"（项目名、包名、示例爬虫名、起始 URL、自动发布）。控制面内置与 Crawlo 1.8 `crawlo startproject <name> minimal` 结构一致的最小项目模板（`backend/app/templates/crawlo_project/`），渲染后作为项目第 1 个版本（来源"模板"），只渲染与打包、不执行代码；接口 `POST /api/v1/projects/from-template`。
+- **预览最终执行命令**：运行对话框新增"预览命令"，显示 Agent 将执行的 argv（`${RUN_DIR}` 等占位符原样）、四层合并后的 settings / 爬虫参数 / 环境变量与运行环境；密钥引用只显示 `secret:<名称>` 与是否可用，不解析真实值；分布式的 REDIS_URL 只显示集群连接引用。接口 `POST /api/v1/runs/preview`（权限同运行 `task:run`，不创建运行、不记审计）。
+- **SQLAlchemy 2.0 写法**：`Query.get()` 全部改为 `Session.get()`，后端测试中的 `LegacyAPIWarning` 清零；pytest 把 `sqlalchemy.exc.LegacyAPIWarning` 设为错误，防止回退。
 ### 测试：按角色的按钮显隐与界面细节
 
 - 端到端测试 129 → 250 个用例，覆盖矩阵已覆盖 69% → 84%（未覆盖 91 → 26，剩余项需旧执行器 / Docker / 大量数据等）。新增 `role-visibility.spec`：admin / owner / maintainer / developer / viewer 逐页断言写操作按钮的显示与隐藏，隐藏的操作直接调接口确认 403、跨团队 404，受限作用域 API Token 的"无权查看"提示；新增 projects / spiders / tasks / servers / admin 五个界面细节 spec（返回、刷新、对话框校验与取消、调度子表单、趋势图、实时跟随、旧通道、剪贴板复制等）。
