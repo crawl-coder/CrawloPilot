@@ -389,6 +389,64 @@ def test_log_output_masks_secret_values(client, admin_token, agent_factory, code
     assert detail.json()["env"]["TOKEN"] == "******" and "log-secret-abc" not in detail.text
 
 
+def test_log_mask_survives_secret_rotation_and_deletion(client, admin_token, agent_factory, coded_spider,
+                                                        no_legacy_dispatch, seed, db_session):
+    """方案 A：领取时保存密钥值快照。密钥轮换、删除后，旧运行日志里的旧值仍打码；
+    快照加密保存，不出现明文。"""
+    from app.models import TaskInstance
+
+    spider = coded_spider(token=admin_token)
+    created = client.post(f"{API}/secrets", json={"team_id": seed["team_a"], "name": "ROT_TOKEN",
+                                                  "value": "old-secret-111"}, headers=auth(admin_token))
+    assert created.status_code == 201, created.text
+    secret_id = created.json()["id"]
+    agent = agent_factory()
+    resp = _post_run(client, admin_token, spider_id=spider["id"], target={"server_id": agent.server_id},
+                     env={"TOKEN": "secret:ROT_TOKEN"})
+    assert resp.status_code == 201, resp.text
+    rid = resp.json()["id"]
+    _claim_run(agent)
+    data = b"2026-12-23 10:00:00,000 - [root] - INFO: token=old-secret-111 ok\n"
+    assert agent.logs(rid, 0, data, attempt=1).status_code == 200
+
+    db_session.expire_all()
+    snap = db_session.get(TaskInstance, rid).secret_values_enc
+    assert snap and "old-secret-111" not in snap  # 加密保存
+
+    def page_text():
+        page = client.get(f"{API}/runs/{rid}/logs", params={"worker": "w0", "offset": "0", "direction": "forward"},
+                          headers=auth(admin_token))
+        assert page.status_code == 200, page.text
+        return page.text
+
+    # 轮换：密钥改为新值后，旧日志中的旧值仍打码
+    rot = client.patch(f"{API}/secrets/{secret_id}", json={"value": "new-secret-222"}, headers=auth(admin_token))
+    assert rot.status_code == 200, rot.text
+    text = page_text()
+    assert "old-secret-111" not in text and "******" in text
+    dl = client.get(f"{API}/runs/{rid}/logs/download", params={"worker": "w0"}, headers=auth(admin_token))
+    assert "old-secret-111" not in gzip.decompress(dl.content).decode("utf-8")
+
+    # 删除密钥后同样打码
+    assert client.delete(f"{API}/secrets/{secret_id}", headers=auth(admin_token)).status_code in (200, 204)
+    text = page_text()
+    assert "old-secret-111" not in text and "******" in text
+
+
+def test_secret_snapshot_merge_and_legacy_runs():
+    """快照只增不减（多次领取期间轮换时新旧值都保留）；没有快照的旧运行快照为空。"""
+    from types import SimpleNamespace
+    from app.services.run_params import record_secret_snapshot, snapshot_secret_values
+
+    run = SimpleNamespace(secret_values_enc=None)
+    assert snapshot_secret_values(run) == []
+    assert record_secret_snapshot(run, ["a-1"]) is True
+    assert record_secret_snapshot(run, ["a-1"]) is False  # 无变化不改写
+    assert record_secret_snapshot(run, ["b-2", ""]) is True
+    assert sorted(snapshot_secret_values(run)) == ["a-1", "b-2"]
+    assert record_secret_snapshot(run, []) is False
+
+
 # ---------------------------------------------------------------------------
 # 5. Git 凭据：作用域、host 校验、个人凭据表
 # ---------------------------------------------------------------------------

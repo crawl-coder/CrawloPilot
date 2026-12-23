@@ -27,7 +27,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from app.core.crypto import decrypt_text
+import json
+
+from app.core.crypto import decrypt_text, encrypt_text
 from app.models import Project, Schedule, Secret, Spider
 
 SECRET_REF_PREFIX = "secret:"
@@ -173,9 +175,39 @@ def resolve_run_env(db, run, env: Optional[dict] = None) -> Dict[str, str]:
     return out
 
 
+def snapshot_secret_values(run) -> List[str]:
+    """运行上保存的密钥值快照（领取时记录；解密失败视为空）。"""
+    token = getattr(run, "secret_values_enc", None)
+    if not token:
+        return []
+    try:
+        data = json.loads(decrypt_text(token) or "[]")
+    except (ValueError, TypeError):
+        return []
+    return [str(v) for v in data if v]
+
+
+def record_secret_snapshot(run, values: Iterable[str]) -> bool:
+    """把本次领取解析出的密钥值并入运行的快照（加密保存）。返回是否有变化（调用方负责提交）。
+
+    快照只增不减：同一运行多次领取（重发、分布式多个 worker）期间密钥被轮换时，新旧值都保留，
+    日志里出现的任一值都能被打码。"""
+    new = {str(v) for v in values if v}
+    if not new:
+        return False
+    current = set(snapshot_secret_values(run))
+    if new <= current:
+        return False
+    run.secret_values_enc = encrypt_text(json.dumps(sorted(current | new), ensure_ascii=False))
+    return True
+
+
 def secret_values_for_run(db, run) -> List[str]:
-    """运行 env 中引用的密钥真实值列表（供日志读取时掩码；停用密钥也掩码，解析失败忽略）。"""
-    values: List[str] = []
+    """运行日志需要打码的密钥值：领取时的快照 + 引用密钥的当前值（停用密钥也掩码，解析失败忽略）。
+
+    只用当前值的话，密钥轮换或删除后旧日志里的旧值会以明文显示；快照保证"运行当时用过的值"始终被打码。
+    没有快照的旧运行（快照功能上线前领取的）仍按当前值打码。"""
+    values: List[str] = list(snapshot_secret_values(run))
     team_id, project_id = _run_scope(run)
     for value in (getattr(run, "env", None) or {}).values():
         name = secret_ref_name(value)

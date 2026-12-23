@@ -213,7 +213,7 @@ def _alembic(engine, fn, rev):
 
 def test_migration_p5_fixes_backfill_and_downgrade(tmp_path):
     from alembic.script import ScriptDirectory
-    assert ScriptDirectory.from_config(migrate.alembic_config()).get_current_head() == "p5_fixes"
+    assert ScriptDirectory.from_config(migrate.alembic_config()).get_revision("p5_fixes") is not None
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'p5f.sqlite'}")
     _alembic(engine, command.upgrade, "p5_governance")
     with engine.begin() as conn:

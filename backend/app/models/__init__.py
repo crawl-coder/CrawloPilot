@@ -582,6 +582,8 @@ class TaskInstance(Base):
     resume_from_run_id = Column(BigInteger, nullable=True)  # 断点续爬来源运行（后续任务使用）
     checkpoint_dir = Column(String(512), nullable=True)  # 节点上检查点目录标识（仅记录）
     has_checkpoint = Column(Boolean, nullable=False, default=False, server_default=false())  # 终态时是否留有可续断点
+    # 领取时解析出的密钥值快照（加密的 JSON 列表）：日志读取时按它打码，密钥轮换 / 删除后旧日志仍不泄露
+    secret_values_enc = Column(Text, nullable=True)
     memory_limit = Column(String(16), nullable=True)  # Docker 内存限制，如 "512m" / "1g"
     cpu_limit = Column(Float, nullable=True)  # Docker CPU 配额（核数）
     workspace = Column(String(512))  # SSH模式服务器工作目录

@@ -966,8 +966,12 @@ def build_run_spec(db, run: TaskInstance, worker_id: Optional[str] = None) -> di
     timeout = int(run.timeout_seconds or 0)
     # V3 P3：env 里的 secret:<name> 引用在构造 run spec（领取时）解析为真实值；
     # 只放进发往 Agent 的 spec，不写回 run.env。解析失败抛 ValueError（_spec_or_fail 记为 env_error）。
-    from app.services.run_params import resolve_run_env
+    from app.services.run_params import record_secret_snapshot, resolve_run_env, secret_ref_name
     env = resolve_run_env(db, run)
+    # 方案 A：把本次解析出的密钥值加密存进运行记录，日志读取时按快照打码（密钥轮换 / 删除后旧日志仍打码）
+    used = [env[str(k)] for k, v in (run.env or {}).items() if secret_ref_name(v) is not None and str(k) in env]
+    if record_secret_snapshot(run, used):
+        db.commit()
     env.update({
         "CRAWLOPILOT_RUN_ID": str(run.id),
         "CRAWLOPILOT_RUN_ATTEMPT": str(run.attempt or 1),
